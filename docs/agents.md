@@ -21,7 +21,8 @@ project also read SUNA's `FIGURES.md` (the `suna` skill says where).
 | native text angle | `style.json` `rotation` (counter-clockwise); distinct from common `rotate` | degrees | panel redraw |
 | gaps between axes / empty margin | `style.json` `layout` {hspace_mm, wspace_mm, pad_mm} / `trim`, `trim_mm` | mm | panel redraw |
 | tick marks of an axis | `style.json` on the axis part: `tickdir`, `ticklength`, `tickwidth` | pt | panel redraw |
-| marks over the figure (arrows, brackets, boxes, text) | `figure.json` `annotations` | mm, anchored to parts/data | recompose |
+| a script line's vertices (drag an end, add or move a bend; idofig ≥ 0.15) | `style.json` `vertices` on a line part: `{"0": [dx, dy], "-1": […], "1.5": […]}` — `"i"` moves point i (`"-1"` the last), `"i.f"` inserts one at fraction .f of segment i→i+1; relative to the script's points; the manifest's `vertices` lists each drawn vertex and its key | mm, y down, parent space as drawn | panel redraw |
+| marks over the figure (arrows, brackets, boxes, text) | `figure.json` `annotations`; an arrow's or a line's bend points are `via: [anchor, …]` (idofig ≥ 0.15, schema 4) | mm, anchored to parts/data | recompose |
 
 ## Rules
 

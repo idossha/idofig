@@ -151,6 +151,72 @@ _ROTATE = _num(unit="deg")
 TICK_MARKS = ("tickdir", "ticklength", "tickwidth")
 # A 3D axes' view (0.11.0), applied before layout; an editor that orients a mesh writes them.
 VIEW = ("elev", "azim", "roll", "zoom", "proj")
+# A line's vertices (0.15.0): key → [dx_mm, dy_mm], y down, in the line's parent space as drawn
+# (after its own scale, rotate and move), so a vertex lands exactly that far from where the
+# script's points put it. "i" moves point i ("-1" the last, so the end stays the end when a
+# script adds points); "i.f" inserts a vertex at fraction .f along the script's segment i → i+1.
+# Relative to the script's points, so new data keeps the bend and nothing rewrites a script.
+VERTICES = "vertices"
+_INT_KEY = re.compile(r"-?(?:0|[1-9][0-9]*)")
+_FRACTION_KEY = re.compile(r"(?:0|[1-9][0-9]*)\.[0-9]*[1-9]")
+
+
+def vertex_key(key: Any) -> tuple[int, float] | None:
+    """``(point or segment, fraction)`` a vertices key stands for (fraction 0: an existing point),
+    or None when it is no key. "1.0" and "01" are refused, so one place has one spelling."""
+    if not isinstance(key, str):
+        return None
+    if _INT_KEY.fullmatch(key):
+        return int(key), 0.0
+    if _FRACTION_KEY.fullmatch(key):
+        whole, frac = key.split(".")
+        return int(whole), float("0." + frac)
+    return None
+
+
+def vertices_problem(v: Any, *, patch: bool = False) -> str | None:
+    """Why ``v`` is no ``vertices`` value, or None. In an edit (``patch``) a null removes a key."""
+    if not isinstance(v, dict):
+        return 'must be an object mapping a vertex ("0", "-1", "1.5") to [dx_mm, dy_mm]'
+    for key, off in v.items():
+        if vertex_key(key) is None:
+            return f'key {key!r} is not a vertex: an index ("2", "-1" the last) or a point along a segment ("1.5")'
+        if off is None and patch:
+            continue
+        if not (isinstance(off, list) and len(off) == 2 and all(is_finite_number(x) for x in off)):
+            return f"[{key!r}] must be [dx_mm, dy_mm], finite millimetres"
+    return None
+
+
+def vertex_plan(n: int, vertices: dict) -> tuple[list[tuple[str, int, float, float, float]], list[str]]:
+    """The vertices a line of ``n`` script points draws, in order, as ``(key, point or segment,
+    fraction, dx_mm, dy_mm)``, and the keys that address nothing at ``n`` (detached: kept in the
+    file, applied to nothing). An existing point's key is the one style.json uses for it ("2" and
+    "-1" of 3 points both apply, and add), else "-1" for the last, so an editor writes the end as
+    the end. Insertions on one segment go in the order of their fractions."""
+    detached = []
+    inserted: dict[int, list[tuple[float, str]]] = {}
+    moved: dict[int, list[str]] = {}
+    for key in vertices:
+        i, frac = vertex_key(key)  # type: ignore[misc]  # validated
+        if frac and 0 <= i < n - 1:
+            inserted.setdefault(i, []).append((frac, key))
+        elif not frac and -n <= i < n:
+            moved.setdefault(i % n, []).append(key)
+        else:
+            detached.append(key)
+    drawn: list[tuple[str, int, float, float, float]] = []
+    for i in range(n):
+        keys = moved.get(i, [])
+        if keys:
+            key = str(i) if str(i) in keys else keys[0]
+        else:
+            key = "-1" if i == n - 1 and n > 1 else str(i)
+        drawn.append((key, i, 0.0, sum(vertices[k][0] for k in keys), sum(vertices[k][1] for k in keys)))
+        for frac, k in sorted(inserted.get(i, [])):
+            drawn.append((k, i, frac, *vertices[k]))
+    return drawn, sorted(detached)
+
 
 PROPS: dict[str, dict[str, Callable[[Any], str | None]]] = {
     "text": {
@@ -160,6 +226,7 @@ PROPS: dict[str, dict[str, Callable[[Any], str | None]]] = {
     "line": {
         "color": _color, "linewidth": _WIDTH, "linestyle": _enum(LINESTYLES), "alpha": _ALPHA, "visible": _bool,
         "marker": _enum(MARKERS), "markersize": _num(0, 100, "pt"), "markerfacecolor": _color, "markeredgecolor": _color,
+        VERTICES: _described(lambda v: vertices_problem(v, patch=True), type="vertices", unit="mm"),
     },
     "patch": {
         "facecolor": _color, "edgecolor": _color, "color": _color, "linewidth": _WIDTH,
@@ -182,7 +249,7 @@ PROPS: dict[str, dict[str, Callable[[Any], str | None]]] = {
 }
 
 # Properties that only make sense on one artist, never on a group or a wildcard.
-SINGLE_ONLY = {"text", "title"}
+SINGLE_ONLY = {"text", "title", VERTICES}  # vertices: a key indexes one line's points
 
 # Geometry is available for every artist; only unsupported matplotlib setters are refused.
 REFUSED_BY_ROLE = {

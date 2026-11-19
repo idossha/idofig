@@ -1,4 +1,4 @@
-"""figure.json (schema 2 or 3) and style.json (schema 1 or 2): validation, loading, and edits.
+"""figure.json (schema 2, 3 or 4) and style.json (schema 1 or 2): validation, loading, and edits.
 
 Both files are sources of truth that people, agents and the canvas edit. Every write
 re-reads the file from disk, applies the change to that fresh copy, validates the
@@ -20,7 +20,7 @@ from .errors import NotJSONError, SpecError
 from .fsutil import read_json, write_json
 from .project import ID_RE
 from .props import _num as _num_check
-from .props import is_color, is_finite_number
+from .props import VERTICES, is_color, is_finite_number, vertices_problem
 
 FIGURE_SCHEMA = 2  # a new figure's; see figure_schema
 STYLE_SCHEMA = 1  # a new style's; see style_schema
@@ -38,6 +38,7 @@ ANCHOR_POSITIONS = {
 }
 PART_NAME_RE = re.compile(r"^[^\s\"'<>&]+$")
 LETTER_KEYS = {"show", "case", "weight", "size_pt", "offset_mm", "wrapper", "color"}
+MAX_VIA = 64  # an annotation's bend points: a hand-drawn path, not a data series
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -123,6 +124,16 @@ def validate_annotation(a: Any, i: int, panel_ids: set[str]) -> list[str]:
     else:
         p += validate_anchor(a.get("from"), f"{where}.from", panel_ids)
         p += validate_anchor(a.get("to"), f"{where}.to", panel_ids)
+    if "via" in a:
+        # Bend points (0.15.0): the path runs from → via… → to.
+        via = a["via"]
+        if t not in {"arrow", "line"}:
+            p.append(f"{where}.via is only for an arrow or a line")
+        elif not isinstance(via, list) or len(via) > MAX_VIA:
+            p.append(f"{where}.via must be a list of at most {MAX_VIA} anchors")
+        else:
+            for j, anchor in enumerate(via):
+                p += validate_anchor(anchor, f"{where}.via[{j}]", panel_ids)
     if t in {"arrow", "line"} and not _one_of(a.get("head", "end" if t == "arrow" else "none"),
                                               {"end", "start", "both", "none"}):
         p.append(f"{where}.head must be end, start, both or none")
@@ -163,11 +174,11 @@ def validate_figure(doc: Any, *, expected_id: str | None = None) -> list[str]:
         return ["this is a figure.json from SUNA 1.x (no \"schema\": 2). idofig does not convert it: "
                 "rebuild the figure with producers (see docs/producers.md); its figure.svg keeps working "
                 "in the manuscript until then"]
-    # Either schema is read whatever the keys (a 0.3 development build wrote the 0.3 keys under
+    # Any schema is read whatever the keys (a 0.3 development build wrote the 0.3 keys under
     # 2, and so does a hand edit); a write gives the file the one it needs (figure_schema), and
-    # compose warns about a 2 that needs a 3 until then.
-    if doc.get("schema") not in (2, 3):
-        p.append(f"schema must be 2 or 3 (found {doc.get('schema')!r})")
+    # compose warns about a number lower than it needs until then.
+    if doc.get("schema") not in (2, 3, 4):
+        p.append(f"schema must be 2, 3 or 4 (found {doc.get('schema')!r})")
     fid = doc.get("id")
     if not _id_ok(fid):
         p.append("id must be a figure id (lowercase letters, digits, - _ .)")
@@ -311,7 +322,11 @@ def figure_schema(doc: dict) -> int:
     would ignore without a word (a panel's `letter_offset_mm`, `letters.color`; 0.4's
     `fit_margin_mm`), else 2. Under
     2, two 0.2.2 servers left running redrew five figures' letters at the figure-wide place, in
-    black, and called them fresh; 0.2.x refuses a 3. A key like those goes on this list."""
+    black, and called them fresh; 0.2.x refuses a 3. A key like those goes on this list.
+    4 (0.15.0) when an annotation has bend points (`via`): 0.3–0.14 check no annotation key they
+    do not know and would draw the arrow straight, calling figure.svg fresh; they refuse a 4."""
+    if any(isinstance(a, dict) and "via" in a for a in doc.get("annotations", [])):
+        return 4
     uses_3 = ("color" in doc.get("letters", {}) or "fit_margin_mm" in doc
               or any("letter_offset_mm" in pn for pn in doc.get("panels", [])))
     return 3 if uses_3 else 2
@@ -425,8 +440,7 @@ def _scale_layout(doc: dict, r: float) -> None:
                 place[k] = round(float(place[k]) * r, 3)
         pn["place"] = place
     for a in doc.get("annotations", []):
-        for key in ("at", "from", "to"):
-            anchor = a.get(key)
+        for anchor in [a.get(key) for key in ("at", "from", "to")] + list(a.get("via", [])):
             if isinstance(anchor, dict) and "x" in anchor and "part" not in anchor and "data" not in anchor:
                 anchor["x"] = round(float(anchor["x"]) * r, 3)
 
@@ -549,7 +563,7 @@ def update_figure(path: Path | str, ops: list[dict],
     problems = validate_figure(after, expected_id=path.parent.name)
     if problems:
         raise SpecError(path, problems)
-    after["schema"] = figure_schema(after)  # on a valid figure; 2 or 3 is valid either way
+    after["schema"] = figure_schema(after)  # on a valid figure; any of 2, 3 and 4 is valid either way
     if after != before:
         write_json(path, after)
     return before, after
@@ -575,7 +589,12 @@ def validate_style(doc: Any) -> list[str]:
             p.append(f"parts[{name!r}] must be a non-empty object of properties")
             continue
         for k, v in props.items():
-            if not isinstance(v, (str, int, float, bool)):
+            if k == VERTICES:
+                # The one value that is an object (0.15.0); an older idofig refuses the file
+                # ("must be a string, number or boolean") rather than draw the line unbent.
+                if why := vertices_problem(v):
+                    p.append(f"parts[{name!r}].vertices {why}")
+            elif not isinstance(v, (str, int, float, bool)):
                 p.append(f"parts[{name!r}].{k} must be a string, number or boolean")
             elif not isinstance(v, (str, bool)) and not is_finite_number(v):
                 # Here, where every write passes (the property check runs only on a part the
@@ -692,6 +711,16 @@ def update_style(path: Path | str, part: str, props: dict | None) -> tuple[dict,
     else:
         cur = dict(parts.get(part, {}))
         for k, v in props.items():
+            if k == VERTICES and isinstance(v, dict):
+                # merged key by key, a null removing one, as `layout` is: an edit of one vertex
+                # keeps the others, whoever wrote them since
+                merged = dict(cur.get(k) or {}) if isinstance(cur.get(k), dict) else {}
+                for vk, off in v.items():
+                    if off is None:
+                        merged.pop(vk, None)
+                    else:
+                        merged[vk] = off
+                v = merged or None
             if v is None:
                 cur.pop(k, None)
             else:

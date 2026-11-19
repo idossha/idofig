@@ -207,8 +207,10 @@ def _set_view(ax, key: str, value: Any) -> None:
 
 
 def get_props(artist: Any, kind: str) -> dict:
-    """Style values and the common post-layout geometry contract."""
-    return {**_get_props(artist, kind), **_offsets(artist), **_transform(artist)}
+    """Style values and the common post-layout geometry contract; a line's ``vertices`` only when
+    a style set them (absent, a manifest keeps the bytes it had before 0.15.0)."""
+    bent = getattr(artist, "_idofig_vertices", None)
+    return {**_get_props(artist, kind), **_offsets(artist), **_transform(artist), **({P.VERTICES: bent} if bent else {})}
 
 
 def svg_offset(part) -> bool:
@@ -250,6 +252,8 @@ def _all_stroke(coll: Any) -> bool:
 def _set(artist: Any, kind: str, key: str, value: Any) -> None:
     if key in _MOVES:  # recorded now, applied once the layout is frozen (apply_offsets, axes_transforms)
         setattr(artist, f"_idofig_{key}", float(value))
+    elif key == P.VERTICES:  # recorded now, applied once the layout is frozen (apply_vertices)
+        artist._idofig_vertices = dict(value)
     elif kind == "text":
         axis = _axis3d_of(artist) if key == "rotation" else None
         if axis is not None:
@@ -475,7 +479,7 @@ def forget_offsets(table: PartTable) -> None:
     script draws it."""
     for part in table.parts.values():
         for artist in part.artists:
-            for key in _MOVES:
+            for key in (*_MOVES, P.VERTICES, "script_xy", "vertex_keys"):
                 vars(artist).pop(f"_idofig_{key}", None)
 
 
@@ -549,6 +553,101 @@ def _move_axes(ax, dx_in: float, dy_in: float, fig, undo: Undo, moved: set[int])
     ax._set_position(drawn.translated(dx_in / w_in, dy_in / h_in), "both")  # its twins too
 
 
+def _flat_line(artist) -> bool:
+    """A 2D ``Line2D``: what ``vertices`` bends (a 3D line's points are projected at each draw)."""
+    from matplotlib.lines import Line2D
+
+    return isinstance(artist, Line2D) and getattr(getattr(artist, "axes", None), "name", None) != "3d"
+
+
+def bent_lines(table: PartTable) -> bool:
+    """Whether a style bends a line (``apply`` recorded its ``vertices``)."""
+    return any(getattr(p.artists[0], "_idofig_vertices", None) for p in table.parts.values()
+               if not p.group and p.kind == "line")
+
+
+def apply_vertices(table: PartTable, report: StyleReport, undo: Undo) -> None:
+    """Bend each line a style gives ``vertices`` (0.15.0), on a figure whose layout is frozen: its
+    points as the script drew them, moved and with points inserted, set on the line for this save
+    (``undo`` puts the script's back). An offset is in the line's parent space as drawn, after its
+    own ``scale``/``rotate`` (undone here: a vertex of a turned, scaled line lands exactly
+    ``(dx, dy)`` mm from where it was) and its ``dx_mm``/``dy_mm`` (a translation, the same
+    everywhere). The line still turns about the centre of the script's points (``artist_transforms``
+    reads them back): about its bent box, moving one end moved the whole line. A key that addresses
+    no point of this line is detached, ``"<part> vertices[<key>]"``: reported, kept, applied to
+    nothing."""
+    for name, part in table.parts.items():
+        if part.group or part.kind != "line":
+            continue
+        artist = part.artists[0]
+        bend = getattr(artist, "_idofig_vertices", None)
+        if not bend:
+            continue
+        if not _flat_line(artist):
+            entry = {"part": name, "prop": P.VERTICES, "reason": "only a 2D line's vertices move"}
+            if entry not in report.invalid:
+                report.invalid.append(entry)
+            continue
+        xy = np.asarray(artist.get_xydata(), dtype=float)
+        plan, detached = P.vertex_plan(len(xy), bend)
+        for key in detached:
+            if f"{name} vertices[{key}]" not in report.detached:
+                report.detached.append(f"{name} vertices[{key}]")
+        artist._idofig_vertex_keys = [key for key, *_ in plan]
+        if all(not (frac or dx or dy) for _, _, frac, dx, dy in plan):
+            continue
+        trans = artist.get_transform()
+        disp = trans.transform(xy)
+        s, r = (float(v) for v in _transform(artist).values())
+        cos, sin = math.cos(math.radians(r)), math.sin(math.radians(r))
+        px_per_mm = artist.figure.dpi / MM_PER_IN
+        out = []
+        for _, i, frac, dx, dy in plan:
+            x, y = disp[i] + frac * (disp[i + 1] - disp[i]) if frac else disp[i]
+            # (s·R)⁻¹ of the offset, R clockwise in y down as the SVG turns; display's y is up
+            qx, qy = (cos * dx + sin * dy) / s, (-sin * dx + cos * dy) / s
+            out.append((x + qx * px_per_mm, y - qy * px_per_mm))
+        out = np.array(out)
+        new = trans.inverted().transform(out)
+        if not np.isfinite(new[np.isfinite(out).all(axis=1)]).all():  # a gap (NaN) stays a gap
+            raise ValueError(f"{name}: vertices move a point outside finite data coordinates")
+        undo.callback(artist.set_data, *artist.get_data(orig=True))
+        artist._idofig_script_xy = xy
+        artist.set_data(new[:, 0], new[:, 1])
+
+
+def _script_box(artist, box_of: Callable[[Any], list[float] | None]) -> list[float] | None:
+    """``box_of(artist)``, a bent line's measured with the script's points, which it turns about."""
+    xy = getattr(artist, "_idofig_script_xy", None)
+    if xy is None:
+        return box_of(artist)
+    bent = artist.get_data(orig=True)
+    artist.set_data(xy[:, 0], xy[:, 1])
+    try:
+        return box_of(artist)
+    finally:
+        artist.set_data(*bent)
+
+
+MAX_VERTICES = 64  # a line with more points is data, not a path drawn by hand: no handles
+
+
+def drawn_vertices(artist, height_pt: float) -> list[tuple[str, float, float]] | None:
+    """A line's vertices as drawn, ``(key, x, y)`` in the panel's points (y down, before any SVG
+    matrix), each with the ``vertices`` key that addresses it; None for a line that is not a 2D
+    ``Line2D`` or has more than ``MAX_VERTICES`` points. A point that is not finite is left out."""
+    if not _flat_line(artist):
+        return None
+    xy = np.asarray(artist.get_xydata(), dtype=float)
+    if not 0 < len(xy) <= MAX_VERTICES:
+        return None
+    keys = getattr(artist, "_idofig_vertex_keys", None) or [k for k, *_ in P.vertex_plan(len(xy), {})[0]]
+    pt_per_px = 72 / artist.figure.dpi
+    disp = artist.get_transform().transform(xy)
+    return [(key, float(x) * pt_per_px, height_pt - float(y) * pt_per_px)
+            for key, (x, y) in zip(keys, disp) if math.isfinite(x) and math.isfinite(y)]
+
+
 def axes_transforms(fig) -> dict[int, tuple[Any, tuple[float, ...], float]]:
     """``{id(ax): (ax, matrix, scale)}`` for every axes a style scales or rotates, its twins
     included (they share its box, and take the first sibling's values that are not identity).
@@ -585,7 +684,7 @@ def artist_transforms(table: PartTable, box_of: Callable[[Any], list[float] | No
             dx, dy = _offsets(artist).values() if svg_offset(part) else (0, 0)
             if (scale, rotate, dx, dy) == (1, 0, 0, 0):
                 continue
-            box = box_of(artist)
+            box = _script_box(artist, box_of)
             if box:
                 m = _about((box[0] + box[2]) / 2, (box[1] + box[3]) / 2, scale, rotate)
                 m = (*m[:4], m[4] + dx * 72 / MM_PER_IN, m[5] + dy * 72 / MM_PER_IN)

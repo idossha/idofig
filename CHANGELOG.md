@@ -4,6 +4,28 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.15.0] — unreleased
+
+### Added
+
+- **A line a script drew can be bent and stretched from its ends.** style.json `vertices` on a line
+  moves its points and adds new ones, in mm: `"lead.1": {"vertices": {"0": [0, 0.4], "1.5": [1, 0]}}`
+  moves the first point 0.4 mm down and adds a bend halfway along the second segment, 1 mm right.
+  `"-1"` is the last point, so the end stays the end when the script adds points. The offsets are
+  relative to the script's points, so new data keeps the bend, and a turned or scaled line's vertex
+  still lands exactly where it was asked to. The script is never edited. Each line of up to 64
+  points lists its vertices in manifest.json, so an editor can put a handle on each.
+- **An arrow or a line over the figure can bend.** An annotation's `via: [anchor, …]` routes it
+  through bend points, each anchored like its ends (a point, a part, a data coordinate); its heads
+  follow the first and last segments. A figure that uses it is written as schema 4, which older
+  idofig releases refuse rather than drawing the arrow straight.
+
+### Changed
+
+- **Panels are rebuilt once after upgrading.** The vertices are written into each panel's
+  manifest when it is drawn, so every panel reads as stale until its next build. Nothing is drawn
+  differently.
+
 ## [0.14.0] — unreleased
 
 ### Added

@@ -556,12 +556,14 @@ def _save_one(ctx: Context, pid: str, fig, report: SaveReport) -> tuple[str, str
         styling.apply(table, style, sreport, final=True)
 
         moves = styling.offsets(table)
-        if moves:
+        if moves or styling.bent_lines(table):
             # Parts move within the layout a save computes, frozen: `fig.canvas.draw()` measures
             # text otherwise, and frozen after it the axes sat 0.68 pt off. A panel with no
-            # offset is saved once, as before (tests/golden/).
+            # offset is saved once, as before (tests/golden/). A line is bent in that layout too:
+            # a vertex goes where its axes is drawn.
             _svg(fig)
             styling.apply_offsets(fig, moves, undo)
+            styling.apply_vertices(table, sreport, undo)
         _instrument(table, undo)
         svg_text = _svg(fig)
         svg_text = svgpost.wrap_images(svg_text, [n for n, p in table.parts.items() if p.kind == "image" and not p.group])
@@ -688,6 +690,8 @@ def _trim(parts: dict, axes: dict, width_pt: float, height_pt: float, margin_pt:
         for axis, origin in (("x", x0), ("y", y0)):
             if axis in entry.get("anchors", {}):
                 entry["anchors"][axis] = [[v, r(pt - origin)] for v, pt in entry["anchors"][axis]]
+        for v in entry.get("vertices", []):
+            v["at"] = [r(v["at"][0] - x0), r(v["at"][1] - y0)]
     return {"x_pt": x0, "y_pt": y0, "w_pt": r(x1 - x0), "h_pt": r(y1 - y0)}
 
 
@@ -731,6 +735,13 @@ def _measure(fig, table, sreport, height_pt: float, mats: dict, hosts: dict) -> 
                     entry["bbox"] = styling.map_box(entry["bbox"], host[0])
                 if host[1] != 1:
                     entry["effective_scale"] = round(host[1], 6)
+            vertices = styling.drawn_vertices(artist, height_pt) if part.kind == "line" and artist._idofig_drawn else None
+            if vertices:
+                # Where a canvas draws a handle per vertex, through every SVG matrix the line is in,
+                # with the style.json key that moves it ("1.5": a vertex a style inserted).
+                m = host[0] if host is not None else (1, 0, 0, 1, 0, 0)
+                entry["vertices"] = [{"key": k, "at": [round(m[0] * x + m[2] * y + m[4], 3), round(m[1] * x + m[3] * y + m[5], 3)]}
+                                     for k, x, y in vertices]
             if part.kind == "axis" and not artist._idofig_drawn:
                 # An axis has no box, drawn or not, so this says it was not (an axes turned off
                 # with axis("off"), a hidden axes): its tick marks were held to the line weight.

@@ -64,11 +64,11 @@ figure is the `figure=` it passes, else the `figures/<id>/` it sits in, else the
 whose producer `run` names it; `idofig.save()` then publishes in place, records the panels
 in the lock (those a declared producer draws) and recomposes `figure.svg`.
 
-## figure.json — schema 2 and 3
+## figure.json — schema 2, 3 and 4
 
 | key | owner | required | value |
 |---|---|---|---|
-| `schema` | idofig | yes | `2`, or `3` when the figure uses a key idofig 0.3 added (below) |
+| `schema` | idofig | yes | `2`, or `3` when the figure uses a key idofig 0.3 added (below), or `4` when an annotation has `via` (0.15.0) |
 | `id` | idofig | yes | equals the directory name |
 | `width` | idofig | yes | `{"preset": "single"\|"onehalf"\|"double"}` or `{"mm": n}`: the column, the figure's **maximum** width (below) |
 | `height` | idofig | no | `{"mm": n}`: a **maximum** height; absent → only the journal's `maxHeightMm`, if it states one |
@@ -115,6 +115,14 @@ and until then `compose`, `status` and `check` warn: `figure.json uses letter_of
 letters.color under "schema": 2, which an idofig older than 0.3 reads and draws without them:
 set "schema": 3`. Adding either key by hand, set `"schema": 3` with it.
 
+**Schema 4** (0.15.0) is schema 3 plus an annotation's `via`: idofig 0.3–0.14 check no
+annotation key they do not know and would draw a bent arrow straight, calling figure.svg fresh,
+so an edit writes `4` when any annotation has `via` (and 3 or 2 otherwise, as above), and those
+releases refuse it ("schema must be 2 or 3"). idofig reads 2, 3 and 4 whatever the keys; under a
+lower number than its keys need, `compose`, `status` and `check` warn: `figure.json gives an
+annotation bend points (via) under "schema": 3, which an idofig older than 0.15 reads and draws
+straight: set "schema": 4`.
+
 **Producer** — `{id, run, inputs?, panels, cost?, timeout_s?}`
 
 * `run`: argv list. `"python"`/`"python3"` as the first element means "the interpreter
@@ -142,8 +150,15 @@ set "schema": 3`. Adding either key by hand, set `"schema": 3` with it.
 | type | fields |
 |---|---|
 | `text` | `at`, `text`, `align: start\|middle\|end` |
-| `arrow` | `from`, `to`, `head: end\|start\|both\|none` (default `end`) |
-| `line` | `from`, `to`, `head` (default `none`) |
+| `arrow` | `from`, `to`, `via?`, `head: end\|start\|both\|none` (default `end`) |
+| `line` | `from`, `to`, `via?`, `head` (default `none`) |
+
+`via` (0.15.0, schema 4): a list of at most 64 anchors, the bend points of an arrow or a line —
+its path runs `from` → each `via` in order → `to`, straight between them. An end's head points
+along its own segment (the last for `end`, the first for `start`), and the box compose fits the
+figure to covers every point. A `via` anchor takes every form an end does and is validated the
+same way; one that no longer resolves detaches the annotation, as an end does. Any other type
+refuses `via`.
 | `bracket` | `from`, `to`, `label?`, `side: above\|below`; the bar clears the outer anchor by `gap_mm`, both legs are `leg_mm` |
 | `box` | `from`, `to` (opposite corners) |
 
@@ -154,7 +169,7 @@ one-letter name in lower case only, a longer one in any case, and nothing around
 are composed into figure.svg as the hex they stand for, `C0`–`C9` as matplotlib's default
 cycle. So is `letters.color`.
 
-**Anchor** (`at`, `from`, `to`), plus optional `offset: [dx_mm, dy_mm]`:
+**Anchor** (`at`, `from`, `to`, each of `via`), plus optional `offset: [dx_mm, dy_mm]`:
 
 | form | meaning |
 |---|---|
@@ -231,7 +246,7 @@ geometry properties described below. Other properties by part kind:
 | kind | properties |
 |---|---|
 | text | text, fontsize, fontweight, fontstyle, fontfamily, color, alpha, visible, rotation, dx_mm, dy_mm |
-| line | color, linewidth, linestyle, alpha, visible, marker, markersize, markerfacecolor, markeredgecolor |
+| line | color, linewidth, linestyle, alpha, visible, marker, markersize, markerfacecolor, markeredgecolor, vertices (below) |
 | patch | facecolor, edgecolor, color, linewidth, linestyle, alpha, visible, hatch |
 | collection | facecolor, edgecolor, color, linewidth, alpha, visible, size, cmap, vmin, vmax |
 | image | alpha, visible, cmap, vmin, vmax |
@@ -314,6 +329,44 @@ and gridline names (manifest.json, *Data*) — nothing is drawn differently. `te
 holds such a panel, whose panel.svg is 0.2.2's to the byte but for its three bars' data
 attributes, and a test checks under any matplotlib that the draws a save wraps (tracking what
 was drawn, naming rasterized parts) add no byte.
+
+**A line's vertices (0.15.0).** `vertices` on a single line part (a 2D `Line2D`; never a group
+or a pattern, and a 3D line refuses it as invalid) moves its points and inserts new ones, so an
+editor can drag either end of a leader line back onto a box, or bend it, without the script
+changing — the offsets are relative to the script's points, so new data keeps the bend:
+
+```json
+"lead.1": { "rotate": 2.8, "vertices": { "0": [0.06, 0.37], "-1": [0, -1.2], "1.5": [0.8, 0] } }
+```
+
+* A key `"i"` (an integer, `-1` the last point, `-n` the first) moves point *i*; a key
+  `"i.f"` (a non-negative integer, a point, and a fraction with no trailing zero: `"1.5"`,
+  `"0.25"`, never `"1.0"`) inserts a vertex at fraction .f along the script's segment *i* →
+  *i + 1*, then offsets it. Several insertions on one segment are drawn in the order of their
+  fractions; `"2"` and `"-1"` on a line of three points are one point, and both apply (they add).
+* The value is `[dx_mm, dy_mm]`, finite millimetres, y down, in the line's **parent space as
+  drawn**: after its own `scale`, `rotate` and `dx_mm`/`dy_mm`, before the transforms of the
+  groups it is in — the same space as `dx_mm`/`dy_mm`. A vertex lands exactly that far from where
+  it would be drawn; idofig maps the offset through the inverse of the line's own scale and turn
+  into its data coordinates. The line still scales and turns about the centre of the script's
+  points (about its bent box, moving an end would move the whole line).
+* It is applied after the layout, which is frozen first as for a move, and lasts one save, like
+  every geometry property; the script's points are put back once the panel is written.
+* A key that addresses no point of the current line (`"7"` on three points; `"2.5"` when there is
+  no segment 2 → 3) is **detached**: reported in the manifest's `style.detached` as
+  `"<part> vertices[<key>]"` (a part name has no space, so a consumer splits on the first), kept in
+  the file, applied to nothing. The other keys of the entry still apply.
+* An edit (`update_style`, `idofig style`) merges `vertices` key by key, a `null` removing one
+  (`{"vertices": {"1.5": null}}`); `"vertices": null` removes them all. style.json holds the one
+  object-valued property; an idofig older than 0.15 refuses such a file ("must be a string, number
+  or boolean") rather than drawing the line unbent, so the style schema stays 1 or 2.
+
+The manifest entry of every drawn 2D line of at most 64 points (`MAX_VERTICES`) has
+`vertices: [{key, at: [x, y]}, …]`: each vertex as drawn, in drawing order, in the panel's points
+through every SVG matrix the line is in (crop-adjusted when trimmed), with the key an editor writes
+to move it — an existing point's key is the one style.json uses for it, else `"-1"` for the last
+and `"i"` for the others, and a key with a point is a vertex a style inserted. A longer line (a
+data trace) has none. Its `props` carry `vertices` as set, only when a style sets them.
 
 **Tick marks.** `tickdir` sets the direction of an axis' major and minor tick marks;
 `ticklength` and `tickwidth` set its major ones. They are applied with `tick_params` before
@@ -410,7 +463,7 @@ one, like any part that is not drawn, has no id in the SVG.
 ## manifest.json — schema 1
 
 `{schema, figure, panel, render, size{w_pt,h_pt,w_mm,h_mm}, trim?{x_pt,y_pt,w_pt,h_pt}, parts{name: {kind, role,
-stability, parent?, group?, members?, bbox, drawn?, props?, thinnest_pt?, effective_scale?, base?, data?, series?, mesh?}},
+stability, parent?, group?, members?, bbox, drawn?, props?, thinnest_pt?, effective_scale?, base?, data?, series?, mesh?, vertices?}},
 axes{name: {bbox, frame?, matrix?, xscale, yscale, xlim, ylim, anchors?, categories?}}, build[{stage, parts, entrance}],
 style{applied, detached, invalid}, warnings}` — `render` is the `build.RENDER` of
 the idofig that drew the panel (absent: 0.2.x). `trim` (a trimmed panel only) is the crop in

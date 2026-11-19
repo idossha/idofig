@@ -291,21 +291,33 @@ def _annotation(a: dict, anchors: _Anchors, journal: dict
     if s.get("dash"):
         stroke += "; stroke-dasharray: " + " ".join(fmt(x) for x in s["dash"])
     if t in {"arrow", "line"}:
+        # from → via… → to (0.15.0); a via point that no longer resolves detaches it, as an end does
+        via = [anchors.resolve(v) for v in a.get("via", [])]
+        for p in via:
+            if isinstance(p, str):
+                return None, p, None
+        pts = [(x1, y1), *via, (x2, y2)]  # type: ignore[list-item]
         head = a.get("head", "end" if t == "arrow" else "none")
         size = max(3.0, w * 5)
-        sx1, sy1, sx2, sy2 = x1, y1, x2, y2
-        L = math.hypot(x2 - x1, y2 - y1) or 1.0
-        ux, uy = (x2 - x1) / L, (y2 - y1) / L
+        ends = [list(pts[0]), list(pts[-1])]
         parts = []
+        # each head points along its own segment: the last for the end, the first for the start
+        (ax_, ay_), (bx_, by_) = pts[-2], pts[-1]
+        L = math.hypot(bx_ - ax_, by_ - ay_) or 1.0
         if head in {"end", "both"}:
-            sx2, sy2 = x2 - ux * size * 0.8, y2 - uy * size * 0.8
-            parts.append(_arrowhead(x1, y1, x2, y2, size, color))
+            ends[1] = [bx_ - (bx_ - ax_) / L * size * 0.8, by_ - (by_ - ay_) / L * size * 0.8]
+            parts.append(_arrowhead(ax_, ay_, bx_, by_, size, color))
+        (ax_, ay_), (bx_, by_) = pts[1], pts[0]
+        L = math.hypot(bx_ - ax_, by_ - ay_) or 1.0
         if head in {"start", "both"}:
-            sx1, sy1 = x1 + ux * size * 0.8, y1 + uy * size * 0.8
-            parts.append(_arrowhead(x2, y2, x1, y1, size, color))
-        line = f'<path d="M {fmt(sx1)} {fmt(sy1)} L {fmt(sx2)} {fmt(sy2)}" style="{stroke}"/>'
+            ends[0] = [bx_ - (bx_ - ax_) / L * size * 0.8, by_ - (by_ - ay_) / L * size * 0.8]
+            parts.append(_arrowhead(ax_, ay_, bx_, by_, size, color))
+        drawn = [ends[0], *pts[1:-1], ends[1]]
+        d = "M " + " L ".join(f"{fmt(x)} {fmt(y)}" for x, y in drawn)
+        line = f'<path d="{d}" style="{stroke}"/>'
         r = size * 0.45 if head != "none" else w / 2
-        box = (min(x1, x2) - r, min(y1, y2) - r, max(x1, x2) + r, max(y1, y2) + r)
+        xs, ys = [x for x, _ in pts], [y for _, y in pts]
+        box = (min(xs) - r, min(ys) - r, max(xs) + r, max(ys) + r)
         return f'<g id="{aid}" data-idofig-annotation="{t}">{line}{"".join(parts)}</g>', None, box
     if t == "bracket":
         gap = s["gap_mm"] * PT_PER_MM
@@ -347,7 +359,12 @@ def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeR
     letters = J.letter_style(journal, doc.get("letters"))
     out_path = project.figure_dir(figure_id) / "figure.svg"
     warnings: list[str] = []
-    if doc["schema"] < S.figure_schema(doc):
+    needed = S.figure_schema(doc)
+    if needed == 4 and doc["schema"] < 4:
+        warnings.append('figure.json gives an annotation bend points (via) under "schema": '
+                        f'{doc["schema"]}, which an idofig older than 0.15 reads and draws straight: '
+                        'set "schema": 4')
+    elif doc["schema"] < needed:
         # Written by hand (or by a 0.3 development build): 0.2.x reads it too, and composed such
         # letters at the figure-wide place, in black, calling figure.svg fresh.
         warnings.append('figure.json uses letter_offset_mm or letters.color under "schema": 2, which an '

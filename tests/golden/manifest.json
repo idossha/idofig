@@ -2,7 +2,7 @@
   "schema": 1,
   "figure": "fig-1",
   "panel": "a",
-  "render": 7,
+  "render": 8,
   "size": {
     "w_pt": 249.449,
     "h_pt": 170.079,
@@ -528,6 +528,29 @@
         70.146
       ],
       "offset_in_matrix": true,
+      "vertices": [
+        {
+          "key": "0",
+          "at": [
+            68.976,
+            70.146
+          ]
+        },
+        {
+          "key": "1",
+          "at": [
+            138.847,
+            32.78
+          ]
+        },
+        {
+          "key": "-1",
+          "at": [
+            208.718,
+            45.235
+          ]
+        }
+      ],
       "props": {
         "color": "#d55e00",
         "linewidth": 1.0,

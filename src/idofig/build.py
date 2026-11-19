@@ -62,8 +62,10 @@ LOCK_SCHEMA = 1
 # annotation's arrow, what a script draws on the figure itself and an inset axes with everything
 # in it are parts — their groups in panel.svg take ids and the manifest lists them, so a panel
 # with any of them is drawn otherwise with no input changed (and only a rebuild gives a canvas
-# their names).
-RENDER = 7
+# their names). 8, 0.15.0: a line of at most 64 points lists its drawn `vertices` in the manifest
+# (where a canvas puts a handle on each): every panel with such a line has another manifest with
+# no input changed.
+RENDER = 8
 
 
 def drawn_under(manifest: dict) -> int:
