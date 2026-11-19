@@ -479,7 +479,7 @@ def forget_offsets(table: PartTable) -> None:
     script draws it."""
     for part in table.parts.values():
         for artist in part.artists:
-            for key in (*_MOVES, P.VERTICES, "script_xy", "vertex_keys"):
+            for key in (*_MOVES, P.VERTICES, "script_xy", "vertex_keys", "vertex_count"):
                 vars(artist).pop(f"_idofig_{key}", None)
 
 
@@ -594,6 +594,7 @@ def apply_vertices(table: PartTable, report: StyleReport, undo: Undo) -> None:
             if f"{name} vertices[{key}]" not in report.detached:
                 report.detached.append(f"{name} vertices[{key}]")
         artist._idofig_vertex_keys = [key for key, *_ in plan]
+        artist._idofig_vertex_count = len(xy)
         if all(not (frac or dx or dy) for _, _, frac, dx, dy in plan):
             continue
         trans = artist.get_transform()
@@ -632,20 +633,23 @@ def _script_box(artist, box_of: Callable[[Any], list[float] | None]) -> list[flo
 MAX_VERTICES = 64  # a line with more points is data, not a path drawn by hand: no handles
 
 
-def drawn_vertices(artist, height_pt: float) -> list[tuple[str, float, float]] | None:
-    """A line's vertices as drawn, ``(key, x, y)`` in the panel's points (y down, before any SVG
-    matrix), each with the ``vertices`` key that addresses it; None for a line that is not a 2D
-    ``Line2D`` or has more than ``MAX_VERTICES`` points. A point that is not finite is left out."""
+def drawn_vertices(artist, height_pt: float) -> tuple[int, list[tuple[str, float, float]]] | None:
+    """A line's script point count and its vertices as drawn, ``(key, x, y)`` in the panel's
+    points (y down, before any SVG matrix), each with the ``vertices`` key that addresses it; None
+    for a line that is not a 2D ``Line2D`` or has more than ``MAX_VERTICES`` points. A point that
+    is not finite is left out — so the count is given too: a gap's keys skip (0, 1, 3, -1), and an
+    editor that counted the keys took "-1" for point 3 and failed."""
     if not _flat_line(artist):
         return None
     xy = np.asarray(artist.get_xydata(), dtype=float)
     if not 0 < len(xy) <= MAX_VERTICES:
         return None
     keys = getattr(artist, "_idofig_vertex_keys", None) or [k for k, *_ in P.vertex_plan(len(xy), {})[0]]
+    count = getattr(artist, "_idofig_vertex_count", len(xy))
     pt_per_px = 72 / artist.figure.dpi
     disp = artist.get_transform().transform(xy)
-    return [(key, float(x) * pt_per_px, height_pt - float(y) * pt_per_px)
-            for key, (x, y) in zip(keys, disp) if math.isfinite(x) and math.isfinite(y)]
+    return count, [(key, float(x) * pt_per_px, height_pt - float(y) * pt_per_px)
+                   for key, (x, y) in zip(keys, disp) if math.isfinite(x) and math.isfinite(y)]
 
 
 def axes_transforms(fig) -> dict[int, tuple[Any, tuple[float, ...], float]]:

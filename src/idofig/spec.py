@@ -325,7 +325,7 @@ def figure_schema(doc: dict) -> int:
     black, and called them fresh; 0.2.x refuses a 3. A key like those goes on this list.
     4 (0.15.0) when an annotation has bend points (`via`): 0.3–0.14 check no annotation key they
     do not know and would draw the arrow straight, calling figure.svg fresh; they refuse a 4."""
-    if any(isinstance(a, dict) and "via" in a for a in doc.get("annotations", [])):
+    if any(isinstance(a, dict) and a.get("via") for a in doc.get("annotations", [])):
         return 4
     uses_3 = ("color" in doc.get("letters", {}) or "fit_margin_mm" in doc
               or any("letter_offset_mm" in pn for pn in doc.get("panels", [])))
@@ -409,6 +409,7 @@ OP_FIELDS: dict[str, set[str]] = {
     "annotation.add": {"annotation"},
     "annotation.update": {"id", "patch"},
     "annotation.remove": {"id"},
+    "annotation.via": {"id", "index", "anchor", "insert"},
     "width": {"preset", "mm", "scale_panels"},
     "height": {"mm"},
     "letters": {"patch"},
@@ -510,6 +511,23 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
         elif kind == "annotation.remove":
             _find(out["annotations"], op["id"], "annotation")
             out["annotations"] = [a for a in out["annotations"] if a.get("id") != op["id"]]
+        elif kind == "annotation.via":
+            # One bend point by index, on the fresh read (rule 6): a whole `via` sent by an editor
+            # from what it last read put back a bend another writer had moved since.
+            a = _find(out["annotations"], op["id"], "annotation")
+            via = list(a.get("via") or [])
+            i = op.get("index")
+            insert = op.get("insert", False)
+            if isinstance(i, bool) or not isinstance(i, int) or not 0 <= i <= len(via) - (0 if insert else 1):
+                raise SpecError("figure.json", [f"annotation {op['id']!r} has no bend point {i!r} "
+                                                f"(it has {len(via)})"])
+            if insert:
+                via.insert(i, copy.deepcopy(op.get("anchor")))
+            elif op.get("anchor") is None:
+                via.pop(i)
+            else:
+                via[i] = copy.deepcopy(op["anchor"])
+            a["via"] = via
         elif kind == "width":
             # A figure made narrower keeps its layout: panels are scaled to the new width
             # (and redrawn at it) unless the caller places them itself (scale_panels: false).
@@ -551,6 +569,10 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
                 out[key] = copy.deepcopy(op["value"])
         else:
             raise SpecError("figure.json", [f"unknown operation {kind!r}"])
+    for a in out["annotations"]:
+        # no bend points is no `via`: kept empty, it wrote schema 4 for an arrow that does not bend
+        if isinstance(a, dict) and a.get("via") == []:
+            del a["via"]
     return out
 
 

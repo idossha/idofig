@@ -152,15 +152,15 @@ straight: set "schema": 4`.
 | `text` | `at`, `text`, `align: start\|middle\|end` |
 | `arrow` | `from`, `to`, `via?`, `head: end\|start\|both\|none` (default `end`) |
 | `line` | `from`, `to`, `via?`, `head` (default `none`) |
+| `bracket` | `from`, `to`, `label?`, `side: above\|below`; the bar clears the outer anchor by `gap_mm`, both legs are `leg_mm` |
+| `box` | `from`, `to` (opposite corners) |
 
 `via` (0.15.0, schema 4): a list of at most 64 anchors, the bend points of an arrow or a line —
 its path runs `from` → each `via` in order → `to`, straight between them. An end's head points
 along its own segment (the last for `end`, the first for `start`), and the box compose fits the
 figure to covers every point. A `via` anchor takes every form an end does and is validated the
 same way; one that no longer resolves detaches the annotation, as an end does. Any other type
-refuses `via`.
-| `bracket` | `from`, `to`, `label?`, `side: above\|below`; the bar clears the outer anchor by `gap_mm`, both legs are `leg_mm` |
-| `box` | `from`, `to` (opposite corners) |
+refuses `via`. An empty `via` is no `via`: an edit drops it (and the schema it would need).
 
 `style`: `color`, `fill`, `width_pt`, `size_pt`, `weight: normal|bold`, `dash: [pt…]`,
 `gap_mm`, `leg_mm`, `rotate`. A colour is hex, a name or `none`, as matplotlib takes them — a
@@ -198,6 +198,7 @@ before the atomic write. A field an operation does not take is an error, never i
 | `annotation.add` | `annotation` | add an annotation |
 | `annotation.update` | `id`, `patch` | merge `patch` into an annotation; a `null` value removes that field |
 | `annotation.remove` | `id` | remove an annotation |
+| `annotation.via` | `id`, `index`, `anchor`, `insert?` | one bend point of an arrow or a line, on the fresh read (0.15.0): `anchor` sets `via[index]`, `null` removes it, `insert: true` inserts `anchor` before `index` (`index` may be the list's length); an index the list has not got is an error. An editor sends this, not a whole `via` from what it last read, so a bend another writer moved since is kept |
 | `width` | `preset` or `mm`, `scale_panels?` | set the column (the maximum width); the layout is scaled to it (panels' `x`/`w`, point anchors' `x`) unless `scale_panels: false` |
 | `height` | `mm` | set a maximum height; `null` removes it (the journal's `maxHeightMm` still caps) |
 | `letters` | `patch` | merge into `letters`; a `null` value removes that field |
@@ -362,7 +363,9 @@ changing — the offsets are relative to the script's points, so new data keeps 
   or boolean") rather than drawing the line unbent, so the style schema stays 1 or 2.
 
 The manifest entry of every drawn 2D line of at most 64 points (`MAX_VERTICES`) has
-`vertices: [{key, at: [x, y]}, …]`: each vertex as drawn, in drawing order, in the panel's points
+`vertex_count` — how many points the script drew, so `"-1"` is known to be point `vertex_count - 1`
+even when a point that is not finite (a NaN gap) has no vertex and the keys skip (`0, 1, 3, -1`) —
+and `vertices: [{key, at: [x, y]}, …]`: each vertex as drawn, in drawing order, in the panel's points
 through every SVG matrix the line is in (crop-adjusted when trimmed), with the key an editor writes
 to move it — an existing point's key is the one style.json uses for it, else `"-1"` for the last
 and `"i"` for the others, and a key with a point is a vertex a style inserted. A longer line (a
@@ -463,7 +466,7 @@ one, like any part that is not drawn, has no id in the SVG.
 ## manifest.json — schema 1
 
 `{schema, figure, panel, render, size{w_pt,h_pt,w_mm,h_mm}, trim?{x_pt,y_pt,w_pt,h_pt}, parts{name: {kind, role,
-stability, parent?, group?, members?, bbox, drawn?, props?, thinnest_pt?, effective_scale?, base?, data?, series?, mesh?, vertices?}},
+stability, parent?, group?, members?, bbox, drawn?, props?, thinnest_pt?, effective_scale?, base?, data?, series?, mesh?, vertex_count?, vertices?}},
 axes{name: {bbox, frame?, matrix?, xscale, yscale, xlim, ylim, anchors?, categories?}}, build[{stage, parts, entrance}],
 style{applied, detached, invalid}, warnings}` — `render` is the `build.RENDER` of
 the idofig that drew the panel (absent: 0.2.x). `trim` (a trimmed panel only) is the crop in

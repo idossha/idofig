@@ -200,3 +200,41 @@ def test_via_is_validated_and_detaches_like_an_end(project):
     doc["annotations"][0]["via"] = [{"x": 20, "y": 5}]
     path.write_text(json.dumps(doc))
     assert any('set "schema": 4' in w for w in compose(project, "fig-1", write=False).warnings)
+
+
+def test_a_line_with_a_gap_says_how_many_points_the_script_drew(tmp_path, monkeypatch):
+    """A NaN point has no vertex, so the keys skip (0, 1, 3, -1): the manifest says 5 points, and
+    "-1" is point 4. Regression: a canvas that counted the keys took "-1" for point 3 and crashed."""
+    gap = LEAD.replace('ax.plot(range(100)', 'ax.plot([1, 3, float("nan"), 7, 9], [9, 6, float("nan"), 6, 9], gid="gap")\nax.plot(range(100)')
+    project = _project(tmp_path, monkeypatch, gap)
+    _build(project)
+    part = _manifest(project)["parts"]["gap"]
+    assert part["vertex_count"] == 5
+    assert [v["key"] for v in part["vertices"]] == ["0", "1", "3", "-1"]
+    assert _manifest(project)["parts"]["lead"]["vertex_count"] == 3
+
+
+def test_one_bend_point_is_edited_by_index_on_the_fresh_read(project):
+    """`annotation.via` edits one bend point of what is in the file now, so a bend another writer
+    moved meanwhile is kept (a whole `via` from an editor's older read put it back)."""
+    _arrow_project(project, [{"x": 30, "y": 10}])
+    path = project.figure_json("fig-1")
+    S.update_figure(path, [{"op": "annotation.via", "id": "bend", "index": 1, "anchor": {"x": 30, "y": 20}, "insert": True}])
+    S.update_figure(path, [{"op": "annotation.via", "id": "bend", "index": 0, "anchor": {"x": 25, "y": 10}}])
+    assert json.loads(path.read_text())["annotations"][0]["via"] == [{"x": 25, "y": 10}, {"x": 30, "y": 20}]
+    with pytest.raises(SpecError, match="no bend point 2"):
+        S.update_figure(path, [{"op": "annotation.via", "id": "bend", "index": 2, "anchor": {"x": 1, "y": 1}}])
+    S.update_figure(path, [{"op": "annotation.via", "id": "bend", "index": 0, "anchor": None}])
+    S.update_figure(path, [{"op": "annotation.via", "id": "bend", "index": 0, "anchor": None}])
+    doc = json.loads(path.read_text())
+    # the last bend gone: no `via` left, and the schema it needed goes with it
+    assert "via" not in doc["annotations"][0] and doc["schema"] == 2
+
+
+def test_an_empty_via_is_no_via(project):
+    path = project.figure_json("fig-1")
+    S.update_figure(path, [{"op": "annotation.add", "annotation": {
+        "id": "flat", "type": "line", "from": {"x": 1, "y": 1}, "to": {"x": 5, "y": 5}, "via": []}}])
+    doc = json.loads(path.read_text())
+    assert "via" not in doc["annotations"][0] and doc["schema"] == 2
+    assert S.figure_schema({**doc, "annotations": [{**doc["annotations"][0], "via": []}]}) == 2

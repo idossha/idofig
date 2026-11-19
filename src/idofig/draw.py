@@ -735,13 +735,15 @@ def _measure(fig, table, sreport, height_pt: float, mats: dict, hosts: dict) -> 
                     entry["bbox"] = styling.map_box(entry["bbox"], host[0])
                 if host[1] != 1:
                     entry["effective_scale"] = round(host[1], 6)
-            vertices = styling.drawn_vertices(artist, height_pt) if part.kind == "line" and artist._idofig_drawn else None
-            if vertices:
+            drawn = styling.drawn_vertices(artist, height_pt) if part.kind == "line" and artist._idofig_drawn else None
+            if drawn and drawn[1]:
                 # Where a canvas draws a handle per vertex, through every SVG matrix the line is in,
-                # with the style.json key that moves it ("1.5": a vertex a style inserted).
+                # with the style.json key that moves it ("1.5": a vertex a style inserted), and how
+                # many points the script drew (a NaN point has no vertex; "-1" is still the last).
                 m = host[0] if host is not None else (1, 0, 0, 1, 0, 0)
+                entry["vertex_count"] = drawn[0]
                 entry["vertices"] = [{"key": k, "at": [round(m[0] * x + m[2] * y + m[4], 3), round(m[1] * x + m[3] * y + m[5], 3)]}
-                                     for k, x, y in vertices]
+                                     for k, x, y in drawn[1]]
             if part.kind == "axis" and not artist._idofig_drawn:
                 # An axis has no box, drawn or not, so this says it was not (an axes turned off
                 # with axis("off"), a hidden axes): its tick marks were held to the line weight.
