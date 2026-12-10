@@ -411,10 +411,10 @@ class Server:
         if files is not None:
             if path is not None:
                 raise IdofigError("restore takes path, text and expect_sha, or files, not both")
-            figures, overwritten = restore_files(self.project, files, overwrite=overwrite)
-            return {"restored": [f["path"] for f in files], "overwritten": overwritten, "compose": {
-                fid: compose(self.project, fid, write=True).to_json() for fid in figures
-                if self.project.figure_json(fid).is_file()}}
+            figures, overwritten, warnings = restore_files(self.project, files, overwrite=overwrite)
+            return {"restored": [f["path"] for f in files], "overwritten": overwritten, "warnings": warnings,
+                    "compose": {fid: self._compose_after(fid) for fid in figures
+                                if self.project.figure_json(fid).is_file()}}
         if overwrite is not False:
             raise IdofigError("overwrite is for a transfer's undo (files); one file is restored only while unchanged")
         if path is None:
@@ -474,8 +474,16 @@ class Server:
                 raise SpecError(path, problems)
             write_atomic(target, text)
         fid = where[0]
-        composed = compose(self.project, fid, write=True).to_json() if target.name == "figure.json" else None
+        composed = self._compose_after(fid) if target.name == "figure.json" else None
         return {"restored": path, "sha": sha256_file(target), "previous": previous, "compose": composed}
+
+    def _compose_after(self, fid: str) -> dict:
+        """A figure composed after its files were written: one that fails is ``{error}`` in the answer,
+        never the method's error, which a client reads as "nothing written" (0.23.0)."""
+        try:
+            return compose(self.project, fid, write=True).to_json()
+        except IdofigError as exc:
+            return {"error": str(exc)}
 
     def m_new_figure(self, rid, figure, width=None, extra=None):
         path = scaffold.new_figure(self.project, figure, width=width, extra=extra)
@@ -496,10 +504,7 @@ class Server:
         for fid in dict.fromkeys([result["to"], figure]):
             # The files are written: a compose that fails is reported in the answer, which still
             # carries `undo`. Raised, the client saw a failed transfer that had happened, with no undo.
-            try:
-                result["compose"][fid] = compose(self.project, fid, write=True).to_json()
-            except IdofigError as exc:
-                result["compose"][fid] = {"error": str(exc)}
+            result["compose"][fid] = self._compose_after(fid)
         return result
 
     def m_check(self, rid, figures=None, run=True):

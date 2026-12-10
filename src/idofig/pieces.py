@@ -298,6 +298,9 @@ def prune(inner: str, prefix: str, parts: dict, names: set[str]) -> str:
     printed the ink of every part-cut neighbour under it a second time."""
     index = groups(inner)
     loose = any((parts.get(n) or {}).get("bbox") and not index.get(f"{prefix}::{n}") for n in names)
+    # Where a group of ``names`` starts inside another part's group (a legend drawn in its axes' group):
+    # that holder is kept, its own ink and other parts dropped, or the piece printed nothing (0.23.0).
+    holds = {s for n in names if (v := index.get(f"{prefix}::{n}")) for s, _, _ in v[1]}
     out: list[str] = []
     skip, pos = 0, 0  # open elements of a skipped element; where the markup not yet copied starts
     stack: list[tuple[bool, bool]] = []  # per open element: (undrawn, in a group of names)
@@ -324,7 +327,8 @@ def prune(inner: str, prefix: str, parts: dict, names: set[str]) -> str:
         if skip:
             skip += not empty
             continue
-        if not undrawn and ((name in parts and name not in names) or (not loose and not mine and tag in _INK)):
+        if not undrawn and ((name in parts and name not in names and m.start() not in holds)
+                            or (not loose and not mine and tag in _INK)):
             skip = int(not empty)
             continue
         kept = " ".join(f'{k}="{v}"' for k, v in attrs if k != "id")

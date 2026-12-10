@@ -22,7 +22,8 @@ must not change a byte of it. Which source draws it depends on why it is regener
 
 It writes ``panel.svg``, ``manifest.json`` and ``versions.json`` (the idofig that drew them,
 and the matplotlib and numpy the bytes depend on) beside itself. The committed files were
-drawn by idofig 0.22.0 (render 11, which changes only its manifest's ``render``: twins re-box as
+drawn by idofig 0.23.0 (render 12, which changes only its manifest's ``render``: an explicit 0
+on one of two twins is a value; 0.22.0's render 11: twins re-box as
 one frame, and what does not follow a re-box is warned of; 0.21.0's render 10: a re-boxed
 ``idofig.image`` keeps its aspect; 0.20.0's render 9: re-boxed axes of
 fixed aspect, insets and colorbars following a re-box and limits as lowest/highest; 0.15.0's render

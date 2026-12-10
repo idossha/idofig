@@ -324,11 +324,11 @@ resolve unchanged. Refused, with nothing written:
 |---|---|
 | a producer whose `run` names no script, or more than one, inside A's directory | a script elsewhere is shared by every figure that names it, and moving it changes its depth below the root |
 | a script with an `input` inside A's directory, or a module it imports from there — read from its text (0.18.0: `import helpers` with `helpers.py` beside it, any relative import), and from the lock's `discovered` when its last build ran the same command | the copy would read A's file, and A's edits would change B's panel. Read from the text, a producer never built is checked too: 0.17 read only the lock, so one never built passed unchecked |
-| a script whose `__file__` may read beside it (0.18.0): `Path(__file__)` whose `.parent`/`.parents[n]` chain stops inside A's directory, any other use of `__file__` (`os.path.dirname(__file__)`, `.with_name(…)`), or `sys.argv[0]` | `Path(__file__).parent / "data.csv"` reads A's file from the copy. A chain that climbs out of the figure (`Path(__file__).resolve().parents[2]`, the project root) reaches the same place from the copy, at the same depth, and is accepted; what idofig cannot follow it refuses rather than guesses |
-| a string or path the script builds that reaches into A's directory (0.20.0): `figures/<A>/` in a string literal or an f-string's text, a `+`, a `/` or `os.path.join`/`Path(…)` of literals that spells it, or `figures/` followed by a value idofig cannot read (`f"figures/{fid}/x.csv"`, `Path("figures") / FID`) | the working directory is the project root under `build` and a direct run alike, so `np.loadtxt("figures/A/data.csv")` reads A's file from the copy. A string that merely equals an id (`"a"`, a category label) is no path and is not refused (0.18–0.19 refused it). With figures at the project root a computed `f"{fid}/x.csv"` is not seen |
+| a script whose `__file__` may read beside it (0.18.0): a path built from `__file__` that is used and lands inside A's directory — other than the script itself — (`Path(__file__).parent / "data.csv"`, `open(Path(__file__).with_suffix(".csv"))`, `os.path.join(os.path.dirname(__file__), "x")`), the script's own path handed to a call idofig cannot follow (`load(__file__)`: what it reads beside it cannot be told), or `sys.argv[0]` | `Path(__file__).parent / "data.csv"` reads A's file from the copy. **`__file__` is followed as a path (0.23.0)** through `Path(…)`, `.resolve()`/`.absolute()`, `.parent`, `.parents[n]`, `.joinpath`, `/`, `os.path.abspath`/`realpath`/`normpath`/`dirname`/`join` (`..` normalized) and names a plain assignment binds to them: a chain that climbs out of the figure (`Path(__file__).resolve().parents[2]`, `HERE = Path(__file__).resolve(); HERE.parents[2]`, `os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")`) reaches the same place from the copy, at the same depth, and is accepted. The script naming itself reads nothing of A — its copy's `__file__` is the copy — so `Path(__file__).stem`/`.name`/`.suffix`, `print(__file__)` and `open(__file__)` travel, and binding the script's own path or its folder to a name (`HERE = Path(__file__).parent`) is checked where the name is used, not where it is bound. 0.18–0.22 followed only `Path(__file__)` chains written inline, so those idioms were refused (`Path(__file__) climbs 0`, `uses __file__ in a way idofig cannot follow`); what idofig cannot follow it still refuses rather than guesses |
+| a string or path the script builds that reaches into A's directory (0.20.0): `figures/<A>/` in a string literal or an f-string's text, a `+`, a `/` or `os.path.join`/`Path(…)` of literals that spells it, or `figures/` followed by a value idofig cannot read (`f"figures/{fid}/x.csv"`, `Path("figures") / FID`, and — 0.23.0 — `"figures/%s/x.csv" % fid`, `"figures/{}/x.csv".format(fid)`) | the working directory is the project root under `build` and a direct run alike, so `np.loadtxt("figures/A/data.csv")` reads A's file from the copy. A string that merely equals an id (`"a"`, a category label) is no path and is not refused (0.18–0.19 refused it). With figures at the project root a computed `f"{fid}/x.csv"` is not seen |
 | an import by name or a run of another file (0.20.0): `importlib.import_module`/`__import__` of a module beside the script or of a name only known at run time, `runpy`, `exec`, `spec_from_file_location`; a `sys.path` assignment, or a `sys.path.insert`/`append` of a folder that is not a literal path or one climbing from `Path(__file__)` out of the figure (`sys.path.insert(0, str(ROOT / "code"))` is accepted, and — 0.22.0 — so is a name built from such a path: `CODE = ROOT / "code"`, an annotated `ROOT: Path = …` or a tuple `ROOT, X = …, …`, the chain written inline, `.parent`/`.parents[n]`/`.resolve()`/`str()`/`Path()` of it; a name bound twice to different values, or by a loop, `+=` or `:=`, is not followed, and is refused with its line) | each can load code from A's directory, as `import helpers` beside it does. 0.20–0.21 followed only a name assigned straight from `Path(__file__)`, and refused the common `CODE = ROOT / "code"; sys.path.insert(0, str(CODE))` |
-| a script that may name its figure (0.20.0, read from its syntax tree): `figure=` or `**kwargs` passed to idofig's `panels`/`panel`/`save`/`resolve_context` — under any alias it is imported as, and (0.22.0) any name a plain assignment binds to idofig or one of those (`fn = idf.panels`, `m = idf`) — a positional figure given to `resolve_context`, `getattr` on idofig (0.22.0), `figure=` or `**kwargs` passed to a call idofig cannot follow (0.22.0: a parameter, a name bound by a loop, a call's result; not an import's, a `def`'s, a builtin's or a method of another name, such as `ax.plot(**kw)`), or the text `IDOFIG_FIGURE` (and the other `IDOFIG_*` variables a run is told its figure by) | it draws into A wherever it runs: the copy would overwrite A's panels. 0.18–0.19 matched `figure =` anywhere in the text, so a comment, a docstring or a variable called `figure` refused a copy, while `idf.panels(sorted(x), **kw)` passed; 0.20–0.21 let `fn = idf.panels; fn(figure=…)` and `getattr(idf, "panels")(**kw)` through |
-| a script idofig cannot analyse (0.22.0): an expression nested more than 100 deep, or one the parser gives up on | refused in words (`… could not be analysed …`): 0.21 recursed past Python's limit on a 1000-term sum and the server answered a traceback |
+| a script that may name its figure (0.20.0, read from its syntax tree): `figure=` or `**kwargs` passed to idofig's `panels`/`panel`/`save`/`resolve_context` — under any alias it is imported as, and (0.22.0) any name a plain assignment binds to idofig or one of those (`fn = idf.panels`, `m = idf`) — a positional figure given to `resolve_context`, `getattr` on idofig (0.22.0), one of those functions handed with `figure=` or `**kwargs` to another call (0.23.0: `functools.partial(idf.panels, figure="x")`; `from idofig import *` makes them names), `figure=` or `**kwargs` passed to a call idofig cannot follow **where idofig or one of those functions is handed around as a value** (0.23.0; a parameter, a name bound by a loop, a call's result, `obj.save(…)`/`.panel(…)`/`.panels(…)` on an object idofig cannot name; never an import's, a `def`'s, a builtin's or a method of another name, such as `ax.plot(**kw)`), or the text `IDOFIG_FIGURE` (and the other `IDOFIG_*` variables a run is told its figure by) | it draws into A wherever it runs: the copy would overwrite A's panels. 0.18–0.19 matched `figure =` anywhere in the text, so a comment, a docstring or a variable called `figure` refused a copy, while `idf.panels(sorted(x), **kw)` passed; 0.20–0.21 let `fn = idf.panels; fn(figure=…)` and `getattr(idf, "panels")(**kw)` through; 0.22 refused every call it could not follow with `**kwargs` — PIL's `im.save(path, **opts)`, a callback parameter, anything from a star import — though nothing of idofig's could reach it |
+| a script idofig cannot analyse (0.22.0): an expression nested more than 100 deep other than a chain of `+`, `/` or `%`, or one the parser gives up on | refused in words (`… could not be analysed …`): 0.21 recursed past Python's limit on a 1000-term sum and the server answered a traceback. A chain is long, not deep (0.23.0): it is read in a loop, each link once, so a 1000-term string or numeric sum travels; 0.22 refused it as "nested more than 100 deep", and re-read every link's chain |
 | a figure directory (A's or B's) that is a link out of the project's figures folder (0.20.0) | 0.19 wrote through the link, and the undo then refused every path there: a transfer that could not be undone |
 | a panel no producer draws, a `move` within one figure (that is `place`), a `mode` other than `move`/`copy`, a figure or panel that does not exist, an `id` B has, a `place` key other than `x`, `y`, `w`, `h` | nothing to carry, or nothing to do |
 
@@ -341,7 +341,11 @@ refused such a script as unreadable).
 A duplicate is refused for neither the figure-local reads nor `figure=`: its copy stays beside what it
 reads, in the figure it names. Comments, docstrings and bare string statements never count, and every
 refusal names its line and what to change (`figures/fig-1/make.py cannot be copied out of
-figures/fig-1/ as it is …: line 12: reads a path in figures/fig-1/ …`).
+figures/fig-1/ as it is …: line 12: reads a path in figures/fig-1/ …`). **A refusal is one bounded line
+(0.23.0):** the problems are joined with `; ` (the first six, then `(and N more)`), and anything quoted from
+the script or the request — the `run` argument, a module name, a parser message — has its control
+characters replaced and is cut at 60–200 characters; the caller still escapes it, but is never handed a
+multi-line payload (0.22 joined the problems with newlines and quoted `run` as written).
 
 On a move, A then removes the panel as `panel.remove` does: its producer marks it `unplaced` (with
 `panels: []` when nothing of it stays placed). A's script and `panels/<id>/` are never deleted, and A's annotations
@@ -398,8 +402,16 @@ the error's `data.reason` is `used` (taken already), `expired` (past the 64 newe
 (never issued here, or forgotten); a used or expired record leaves an empty mark (`<key>.used`,
 `<key>.expired`) for a month (at most 1024), so a GUI whose history still holds the step can say which —
 0.21 answered one error for all three. An `overwrite: true` that replaced later work is also recorded in
-the engine's journal (`.idofig/journal.jsonl`: `{"at", "event": "undo.overwrite", "undo", "files"}`), not
-only in the answer a client may drop. So what an undo may delete or
+the engine's journal (`.idofig/journal.jsonl`: `{"at", "event": "undo.overwrite", "undo", "files": [{path,
+sha256}]}` — 0.23.0: each overwritten file with the sha256 of what the overwrite replaced), not
+only in the answer a client may drop. **An undo is claimed before a byte is written (0.23.0):** the record
+is renamed `<key>.claim` (one rename only one server can win: the other is refused `used`), the files are
+checked again and written, then the claim becomes `<key>.used`; a write that fails puts the record back,
+usable. 0.22 marked the record used after writing, so two servers could both pass the check and both write
+(the loser raising after it had written), and a crash between the write and the mark left the undo live for a
+second application. Once the files are written nothing answers that they were not: a mark or journal line
+that cannot be written is in the answer's `warnings`, and a figure that fails to compose is `{error}` in its
+`compose` (0.22 answered either as the method's error). So what an undo may delete or
 write is what the engine decided when it wrote the files, never what a request says: a request is
 untrusted (a GUI and agents send them), and 0.17 deleted any file under `figures/` named with its
 sha — a figure.json too — and made a figure.json or style.json wherever asked. A figure.json is never
@@ -460,7 +472,9 @@ lettered and moved alone, while its script runs once and is never edited.
   drawing without any other part's group and without ids (0.21.0: 0.19 `<use>`d the whole drawing,
   so a part-cut neighbour's ink under the rectangle printed twice); ink in no part's group is kept
   only when one of its own parts has no group (that ink may be it), so two rectangles over the
-  same loose ink print it twice only then.
+  same loose ink print it twice only then. A group of another part that **holds** a group of the
+  piece's own (a legend drawn inside its axes' group) is kept around it, its own ink and its other
+  parts dropped (0.23.0: 0.22 dropped the holder whole, and a box-cut legend piece printed nothing).
   **An id is referenced as written (0.21.0)**, html-escaped: `xlink:href="#<of>::<part>"`, and
   `groups` reads ids unescaped. Percent-encoding is not one encoding — rsvg reads `#a%20b` as the id
   `a%20b`, a browser as `a b` — so a part whose id holds `#`, `%` or a space is cut as a box, with the
@@ -555,7 +569,10 @@ lettered and moved alone, while its script runs once and is never edited.
   rendered pixels agree within antialiasing where rsvg-convert is installed; only the fitted size
   can shrink by the source panel's empty margin, as fit measures what is drawn. Refused for a panel
   not built yet (no manifest to cut from), a piece, an image panel, or a panel that already has
-  pieces or is hidden.
+  pieces or is hidden, and (0.23.0) for a panel drawn under a render no piece is cut from — before
+  render 7 (0.14) or by a newer idofig — naming the rebuild that fixes it (`idofig build --force
+  <figure>`): its pieces would be `stale`, never drawn, and the hidden source with them, so the panel
+  vanished from the figure (0.22).
 * **`implode {panel, discard?}`** puts the panel back together: removes its pieces and un-hides it.
   An annotation anchored to a part or an axes of one of them is re-anchored to the source (the same
   part, where the source draws it); one anchored to a point of a piece is kept, detached. Explode
@@ -566,7 +583,10 @@ lettered and moved alone, while its script runs once and is never edited.
   duplicate: `a piece explode does not make (of 'right.title')`), and each annotation it detaches.
   A move is put back without asking: implode means "put it back together", and the caller holds the
   undo (the answer's `before`). **Only a detached piece refuses** — its part no longer drawn, the
-  piece is the one record of what it showed — naming each, until `discard: true`. 0.19 refused any
+  piece is the one record of what it showed — naming each, until `discard: true`; with the source not
+  built (no manifest or panel.svg), whether a piece still resolves cannot be told, so every piece counts
+  as one implode cannot check, and it is refused the same way (0.23.0: 0.22 checked only with a build,
+  and dropped a detached piece of an unbuilt source unasked). 0.19 refused any
   piece unlike explode's of the moment: after an ordinary rebuild (new data, wider tick labels, a
   rounding) every untouched piece read as moved, and the only way out, `discard`, dropped real moves,
   letters and hand-added pieces without a word. Refusing or listing, rather than keeping a record
@@ -800,7 +820,9 @@ move (the layout is frozen: a larger axes may overlap one — move it, or give a
 where two twins set one key to different values, the first twin in drawing order wins and the manifest's
 `warnings` say so (`main and right are twins and share one frame, but set w_mm to 30 and 40: 30 (main's)
 applies to all of them`). 0.21 moved the group with the first twin it came to, and a `w_mm` set only on the
-other was dropped without a word. What follows a re-box
+other was dropped without a word. **An explicit 0 is a value (0.23.0, render 12):** `dx_mm: 0` says "this
+frame stays", so with `dx_mm: 5` on the other twin they disagree — the first's applies and it is said.
+0.22 filtered zeros out and moved the frame 5 mm unsaid. What follows a re-box
 (0.20.0; 0.18–0.19 said so of an inset and did not do it, and left a colorbar under a grown axes):
 
 * **an inset** keeps its place and proportion in its host's new frame — as matplotlib's own locator
@@ -1130,6 +1152,10 @@ build fails`, and gives the same step. The lock does not see that upgrade, so th
 reads fresh; `check`, which runs the producer, then reports ``drawn by idofig 0.2.2 (render
 1); its producer now draws with render 2 — `idofig build --force <fig>` redraws it`` rather
 than "not reproducible".
+
+**Upgrading to 0.23.0.** Render 12: an explicit `dx_mm`/`dy_mm` of 0 on one of two twins disagrees with a
+move on the other (the first twin's applies, a warning says so). Every panel is stale once; a panel without
+that disagreement is drawn as before but for its manifest's `render`.
 
 **Upgrading to 0.22.0.** Render 11: a re-boxed axes with a twin is drawn from both twins' keys, and a
 manifest says what does not follow a re-box (a shared colorbar, an inset placed in a host with a locator of

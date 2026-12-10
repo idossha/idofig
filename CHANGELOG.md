@@ -4,6 +4,30 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.23.0] — unreleased
+
+### Fixed
+
+- **A legend or other part drawn inside its axes is no longer lost when its piece is cut as a rectangle.**
+  The piece printed nothing; it now prints its part, without the axes' own ink.
+- **Exploding a panel drawn by an idofig no piece can be cut from is refused**, naming the rebuild that fixes
+  it, instead of hiding the panel behind pieces that are never drawn.
+- **Imploding a panel that is not built never drops a piece unasked.** Whether its pieces still show their
+  parts cannot be told, so implode asks for `discard: true`, as for a detached piece.
+- **More scripts can be moved or copied to another figure.** `HERE = Path(__file__).resolve()` then
+  `HERE.parents[2]`, `Path(__file__).stem`, `os.path.dirname(os.path.abspath(__file__))` with `os.path.join`,
+  a 1000-term sum, and `**kwargs` passed to calls that cannot be idofig's (an image's `save`, a callback, a
+  star import) no longer refuse a copy. A path beside the script is still refused however it is spelled, and
+  `"figures/%s/x.csv" % fid`, `.format(fid)` and `functools.partial(idf.panels, figure=…)` are now caught.
+- **A refused move or copy says why on one line**, whatever the script or its `run` holds.
+- **An undo cannot be applied twice.** It is claimed before any file is written, so two editors pressing
+  Undo at once restore once, and a crash mid-undo leaves it usable. Once files are restored, a later hiccup
+  (the journal, a figure that fails to compose) is reported as a warning, never as "nothing restored". An
+  undo that overwrote later work records what it replaced.
+- **`dx_mm: 0` on one of two twin axes is honoured.** It disagreed silently with a move on the other twin;
+  the first twin's value now applies and the panel's warnings say so. Every panel is rebuilt once after
+  updating.
+
 ## [0.22.0] — unreleased
 
 ### Added

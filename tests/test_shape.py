@@ -570,3 +570,16 @@ def test_an_inset_in_an_inset_of_its_own_size_is_said_to_be_placed_against_a_fra
     _style(follow, "nest", main={"w_mm": None})  # nothing around it changed: nothing to say
     assert build(follow).ok
     assert not any("keeps its own locator" in w for w in _man(follow, "nest")["warnings"])
+
+
+def test_an_explicit_zero_on_one_twin_is_a_value_and_a_disagreement_is_said(follow):
+    """0.23.0 (review of d009495): `dx_mm: 0` on main and 5 on its twin merged to 5 with no warning —
+    zeros were filtered out. An explicit 0 says "this frame stays": the twins disagree, the first twin's
+    value applies (as for any disagreement), and it is said."""
+    assert build(follow).ok
+    x0 = _frames(follow, "twin")["main"][0]
+    _style(follow, "twin", main={"dx_mm": 0}, right={"dx_mm": 5})
+    assert build(follow).ok
+    assert _frames(follow, "twin")["main"][0] == pytest.approx(x0, abs=0.01)
+    assert any(w.startswith("main and right are twins and share one frame, but set dx_mm to 0 and 5: 0 (main's)")
+               for w in _man(follow, "twin")["warnings"]), _man(follow, "twin")["warnings"]

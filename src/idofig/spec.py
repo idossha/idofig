@@ -592,6 +592,18 @@ def _exploded(out: dict, pid: str, built: tuple[dict, str] | None) -> list[dict]
     if not built:
         raise SpecError("figure.json", [f"panel {pid!r} has not been built: build it, then explode it"])
     manifest, svg = built
+    from .build import RENDER, drawn_under  # build imports this module
+
+    render = drawn_under(manifest)
+    if not PC.FIRST_CUT_RENDER <= render <= RENDER:
+        # Its pieces would be `stale`, never drawn, and the hidden source with them: the panel vanished
+        # from a figure explode promises looks as it did (0.22.0).
+        raise SpecError("figure.json", [
+            f"panel {pid!r} was drawn under render {render}, which no piece can be cut from (this idofig cuts "
+            f"renders {PC.FIRST_CUT_RENDER}–{RENDER}): " + (
+                "rebuild it with an idofig of 0.14 or later where its producer runs (`idofig build --force "
+                "<figure>`), then explode it" if render < PC.FIRST_CUT_RENDER
+                else "upgrade the idofig that edits, or rebuild it with this one (`idofig build --force <figure>`)")])
     try:
         names = PC.explode_parts(manifest, svg)
     except ValueError as exc:  # a drawn part in no piece or in two: refused, never lost
@@ -663,10 +675,15 @@ def _implode(out: dict, pid: str, built: tuple[dict, str] | None, discard: bool,
     pieces = [q for q in out["panels"] if q.get("id") in gone]
     manifest, svg = built if built else ({}, None)
     inside = PC.nesting(svg, "", manifest.get("parts", {})) if svg is not None else {}
-    lost = {q["id"]: why for q in pieces if built and isinstance(why := PC.region(manifest, pid, q["piece"]["part"], 0, inside), str)}
+    # Unbuilt, no piece can be shown still to resolve: each counts as one implode cannot check (0.23.0:
+    # 0.22 computed this only with a build, and dropped a detached piece of an unbuilt source unasked).
+    lost = {q["id"]: why for q in pieces if isinstance(why := PC.region(manifest, pid, q["piece"]["part"], 0, inside)
+                                                       if built else f"panel {pid!r} is not built, so whether it "
+                                                       "still draws this part cannot be told", str)}
     if lost and not discard:
         raise SpecError("figure.json", [
-            f"imploding {pid!r} would drop detached pieces, the one record of what each showed: "
+            f"imploding {pid!r} would drop {'detached pieces' if built else 'pieces it cannot check'}, the one "
+            "record of what each showed: "
             + "; ".join(f"{q} ({why})" for q, why in lost.items())
             + " — re-attach them (the piece op) or remove them, or implode with discard: true"])
     try:
@@ -678,7 +695,7 @@ def _implode(out: dict, pid: str, built: tuple[dict, str] | None, discard: bool,
     for q in pieces:
         part, said = q["piece"]["part"], []
         if q["id"] in lost:
-            said.append(f"detached ({lost[q['id']]})")
+            said.append(f"{'detached' if built else 'not checked'} ({lost[q['id']]})")
         elif part not in made or part in seen:
             said.append(f"a piece explode does not make (of {part!r})")
         else:

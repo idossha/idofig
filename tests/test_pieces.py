@@ -1091,3 +1091,51 @@ def test_an_arrow_only_annotation_is_no_piece_of_its_own():
     parts = {"main": {"role": "axes", "bbox": box}, "note": {"kind": "text", "props": {"text": ""}, "bbox": box},
              "note.arrow": {"role": "arrow", "parent": "main", "bbox": box}}
     assert PC.explode_parts({"parts": parts}, '<g id="main"><g id="note.arrow"/></g>') == ["main"]
+
+
+# ----------------------------------------------------------------------------- 0.23.0: review of 13c1a9e
+# Each test below failed on 0.22.0 (7131bd2); the comment says how.
+
+
+def test_a_box_cut_piece_keeps_its_part_drawn_inside_another_parts_group():
+    """A legend drawn inside its axes' group, cut as a rectangle: 0.22 dropped the axes' whole group,
+    the legend with it, and the piece printed nothing (its only warning: cut as a rectangle)."""
+    from idofig import pieces as PC
+
+    box = [0, 0, 10, 10]
+    parts = {"main": {"role": "axes", "bbox": box}, "main.legend": {"kind": "legend", "bbox": box},
+             "main.xlabel": {"kind": "text", "bbox": box}}
+    inner = ('<g id="p::main"><path d="M0 0H9"/><g id="p::main.legend"><text>KEY</text></g>'
+             '<g id="p::main.xlabel"><text>TIME</text></g></g>')
+    kept = PC.prune(inner, "p", parts, {"main.legend"})
+    root = ET.fromstring(f"<svg>{kept}</svg>")  # read back by ElementTree, not by idofig's own scanner
+    assert [t.text for t in root.iter("text")] == ["KEY"], kept  # its ink, and not its neighbour's
+    assert not list(root.iter("path")), kept  # nor the holding axes' own ink, which its piece prints
+
+
+def test_explode_refuses_a_drawing_no_piece_can_be_cut_from_naming_the_rebuild(grid):
+    """0.22 exploded a panel drawn under render 6: the source hidden, every piece `stale` and not drawn,
+    so the panel vanished from the figure although explode promises it looks as it did."""
+    path = grid.panel_dir("fig-1", "grid") / "manifest.json"
+    man = json.loads(read(path))
+    man["render"] = 6
+    path.write_text(json.dumps(man), encoding="utf-8")
+    before = read(grid.figure_json("fig-1"))
+    reply = _rpc(Server(grid, out=io.StringIO()), "update_figure", figure="fig-1", ops=[{"op": "explode", "panel": "grid"}])
+    message = json.dumps(reply["error"])
+    assert "render 6" in message and "idofig build --force" in message, message
+    assert read(grid.figure_json("fig-1")) == before
+
+
+def test_implode_of_an_unbuilt_source_never_drops_a_piece_it_cannot_check(grid):
+    """0.22 computed `lost` only with a build: with the source's panel.svg gone, a detached piece was
+    dropped without discard: true."""
+    _edit(grid, {"op": "explode", "panel": "grid"})
+    (grid.panel_dir("fig-1", "grid") / "panel.svg").unlink()
+    path = grid.figure_json("fig-1")
+    before = read(path)
+    reply = _rpc(Server(grid, out=io.StringIO()), "update_figure", figure="fig-1", ops=[{"op": "implode", "panel": "grid"}])
+    assert "not built" in json.dumps(reply["error"]) and "discard" in json.dumps(reply["error"]), reply
+    assert read(path) == before
+    res = _edit(grid, {"op": "implode", "panel": "grid", "discard": True})
+    assert [p["id"] for p in res["doc"]["panels"]] == ["grid"]

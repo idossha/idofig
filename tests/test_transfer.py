@@ -323,7 +323,7 @@ def test_the_undo_puts_both_figures_back_in_one_step_and_refuses_after_another_w
     with pytest.raises(IdofigError, match="not an undo this project's idofig issued"):
         T.restore_files(project, fresh)
     # Losing the later edit is the caller's explicit choice, and the answer names what it replaced.
-    assert T.restore_files(project, stale, overwrite=True) == (["fig-1", "fig-2"], ["figures/fig-2/figure.json"])
+    assert T.restore_files(project, stale, overwrite=True) == (["fig-1", "fig-2"], ["figures/fig-2/figure.json"], [])
     assert {f: _files(project.figure_dir(f)) for f in ("fig-1", "fig-2")} == before
     assert not project.panel_dir("fig-2", "a").exists()  # no empty panels/a/ is left behind
     with pytest.raises(IdofigError, match="was used already"):  # one undo, once
@@ -333,7 +333,7 @@ def test_the_undo_puts_both_figures_back_in_one_step_and_refuses_after_another_w
 def test_an_unchanged_undo_restores_and_records_neither_pile_up_nor_outlive_a_week(project):
     _new_figure(project)
     res = T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")
-    assert T.restore_files(project, res["undo"]) == (["fig-2"], [])
+    assert T.restore_files(project, res["undo"]) == (["fig-2"], [], [])
     d = project.state_dir / "undo"
     assert list(d.glob("*.json")) == []  # used up
     undos = [T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2", new_id=f"c{i}")["undo"]
@@ -510,8 +510,9 @@ GOOD_ROOT = "from pathlib import Path\nROOT = Path(__file__).resolve().parents[2
 
 
 @pytest.mark.parametrize("prefix, message", [
-    ('from pathlib import Path\nX = (Path(__file__).parent / "data.csv")\n', "reads from its own directory"),
-    ("import os\nHERE = os.path.dirname(__file__)\n", "uses __file__ in a way idofig cannot follow"),
+    ('from pathlib import Path\nX = (Path(__file__).parent / "data.csv")\n', "line 2: reads a path in figures/fig-1/"),
+    ('import os\nHERE = os.path.dirname(__file__)\nX = os.path.join(HERE, "data.csv")\n',
+     "line 3: reads a path in figures/fig-1/"),
     ("import sys\nHERE = sys.argv[0]\n", r"reads sys\.argv\[0\]"),
     ('FID = "x"\nimport idofig\nidofig.save(None, figure=FID) if False else None\n', "names its figure"),
     ('KW = {}\nimport idofig\nidofig.panels(**KW) if False else None\n', "names its figure"),
@@ -770,7 +771,9 @@ def test_a_name_chain_idofig_cannot_resolve_or_that_reaches_the_figure_is_refuse
     ('import idofig as idf\nm = idf\nKW = {}\nif False: m.save(**KW)', "line 4: names its figure"),
     ('import idofig as idf\nKW = {}\nif False: getattr(idf, "panels")(**KW)', "line 3: reaches idofig by getattr"),
     ('from idofig import panels as p\nKW = {}\nif False: p(**KW)', "line 3: names its figure"),
-    ('KW = {}\ndef run(fn): fn(**KW)', "line 2: passes figure= or \\*\\*kwargs to a call idofig cannot follow"),
+    # 0.23.0: only where idofig's function is handed around as a value (see the test after)
+    ('import idofig as idf\nKW = {}\ndef run(fn): fn(**KW)\nif False: run(idf.panels)',
+     "line 3: passes figure= or \\*\\*kwargs to a call idofig cannot follow"),
 ])
 def test_idofig_reached_under_an_alias_or_by_a_call_idofig_cannot_follow_is_refused(project, line, message):
     write(project.figure_dir("fig-1") / "make.py", line + "\n" + PRODUCER.format(panels=("a", "b")))
@@ -788,15 +791,16 @@ def test_ordinary_calls_with_keyword_splats_travel(project):
     assert T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")["script"] == "figures/fig-2/make.py"
 
 
-def test_a_script_too_deep_to_analyse_is_refused_in_words_through_the_server(project):
-    # 0.21 recursed past Python's limit on a 1000-term sum; the server answered a RecursionError's traceback
-    write(project.figure_dir("fig-1") / "make.py",
-          "X = " + " + ".join(['"a"'] * 1000) + "\n" + PRODUCER.format(panels=("a", "b")))
+def test_a_long_chain_of_terms_travels_and_is_read_once(project):
+    # 0.21 recursed past Python's limit on a 1000-term sum and answered a traceback; 0.22 refused the whole
+    # script as "nested more than 100 deep" and re-read every link's chain (quadratic). A chain is long,
+    # not deep: read in a loop, once.
+    write(project.figure_dir("fig-1") / "make.py", "X = " + " + ".join(['"a"'] * 1000) + "\nN = "
+          + " + ".join(["1"] * 1000) + "\n" + PRODUCER.format(panels=("a", "b")))
     _new_figure(project)
-    err = _rpc(Server(project, out=io.StringIO()), "transfer_panel",
-               {"figure": "fig-1", "panel": "a", "mode": "copy", "to": "fig-2"})["error"]
-    assert "could not be analysed" in err["message"] and "traceback" not in err["data"]
-    assert sorted(_files(project.figure_dir("fig-2"))) == ["figure.json"]
+    reply = _rpc(Server(project, out=io.StringIO()), "transfer_panel",
+                 {"figure": "fig-1", "panel": "a", "mode": "copy", "to": "fig-2"})
+    assert reply["result"]["script"] == "figures/fig-2/make.py", reply
 
 
 def test_a_script_saved_with_a_byte_order_mark_travels(project):
@@ -835,7 +839,8 @@ def test_an_undo_that_cannot_be_taken_says_why_and_an_overwrite_is_journalled(pr
     err = _rpc(srv, "restore", {"files": undo})["error"]
     assert err["data"]["reason"] == "used" and "used already" in err["message"]
     lines = [json.loads(x) for x in read(project.state_dir / "journal.jsonl").splitlines()]
-    assert [(x["event"], x["files"]) for x in lines] == [("undo.overwrite", ["figures/fig-2/figure.json"])]
+    assert [(x["event"], [f["path"] for f in x["files"]]) for x in lines] == [("undo.overwrite", ["figures/fig-2/figure.json"])]
+    assert all(len(f["sha256"]) == 64 for f in lines[0]["files"])  # what the overwrite replaced (0.23.0)
     undos = [T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2", new_id=f"c{i}")["undo"]
              for i in range(T.UNDO_KEPT + 1)]
     err = _rpc(srv, "restore", {"files": undos[0]})["error"]
@@ -852,3 +857,103 @@ def test_a_style_undo_works_while_the_figure_json_is_broken(project):
         S.load_figure(fig)
     assert _rpc(srv, "restore", {"path": res["path"], "text": None, "expect_sha": res["after_sha"]})["result"]
     assert not (project.panel_dir("fig-1", "a") / "style.json").exists()
+
+
+# ----------------------------------------------------------------------------- 0.23.0: review of d009495
+# Each case below was refused, or passed, wrongly on 0.22.0 (7131bd2); the comment says how.
+
+@pytest.mark.parametrize("line", [
+    # its own path, named and climbed out of through a name: 0.22 refused "climbs 0, not out of figures/fig-1/"
+    'from pathlib import Path\nHERE = Path(__file__).resolve()\nROOT = HERE.parents[2]\nX = ROOT / "data" / "values.json"',
+    'from pathlib import Path\nHERE = Path(__file__).resolve().parent\nROOT = HERE.parents[1]\nX = ROOT / "data"',
+    'from pathlib import Path\nNAME = Path(__file__).stem\nOUT = Path(__file__).name\nX = f"results/{NAME}.csv"',
+    'print(__file__)\nSRC = open(__file__).read()',
+    # os.path: 0.22 refused "uses __file__ in a way idofig cannot follow"
+    'import os\nHERE = os.path.dirname(os.path.abspath(__file__))\nROOT = os.path.join(HERE, "..", "..")\n'
+    'X = os.path.join(ROOT, "data", "values.json")',
+    'import os, sys\nsys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "code"))',
+    # calls that cannot be idofig's, with **kwargs: 0.22 refused each
+    'OPTS = {}\nclass Im:\n    def save(self, *a, **k): pass\nim = Im()\nif False: im.save("x.png", **OPTS)',
+    'KW = {}\nfor fn in (print, len):\n    if False: fn(**KW)',
+    'KW = {}\ndef run(fn): fn(**KW)',
+    'from json import *\nKW = {}\nif False: dumps({}, **KW)',
+])
+def test_idioms_that_read_nothing_beside_the_script_travel(project, line):
+    write(project.figure_dir("fig-1") / "make.py", line + "\n" + PRODUCER.format(panels=("a", "b")))
+    _new_figure(project)
+    assert T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")["script"] == "figures/fig-2/make.py"
+
+
+@pytest.mark.parametrize("line, message", [
+    # a path built by % or format(): 0.22 saw neither
+    ('FID = "fig-1"\nX = "figures/%s/x.csv" % FID', "line 2: builds a path into figures/"),
+    ('FID = "fig-1"\nX = "figures/{}/x.csv".format(FID)', "line 2: builds a path into figures/"),
+    # idofig's function handed to partial with figure=: 0.22 passed it
+    ('import functools\nimport idofig as idf\nP = functools.partial(idf.panels, figure="fig-1")', "line 3: names its figure"),
+    ('from idofig import *\nKW = {}\nif False: panels(**KW)', "line 3: names its figure"),
+    # a file beside it, reached from its own path however spelled, is still refused
+    ('from pathlib import Path\nD = Path(__file__).parent\nX = D / "data.csv"', "line 3: reads a path in figures/fig-1/"),
+    ('from pathlib import Path\nX = open(Path(__file__).with_suffix(".csv"))', "line 2: reads a path in figures/fig-1/"),
+    ('from pathlib import Path\nHERE = Path(__file__).resolve()\nX = HERE.parent / "x.csv"', "line 3: reads a path in"),
+    ('def cfg(p): return p\nX = cfg(__file__)', r"line 2: passes its own path \(__file__\) to cfg"),
+])
+def test_paths_beside_the_script_and_figure_names_spelled_otherwise_are_refused(project, line, message):
+    write(project.figure_dir("fig-1") / "make.py", line + "\n" + PRODUCER.format(panels=("a", "b")))
+    _new_figure(project)
+    with pytest.raises(IdofigError, match=message):
+        T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")
+    assert sorted(_files(project.figure_dir("fig-2"))) == ["figure.json"]
+
+
+def test_a_refusal_is_one_bounded_line_whatever_the_script_and_the_request_hold(project):
+    """0.22 joined a script's problems with newlines and quoted the `run` argument as written."""
+    many = "\n".join(f'X{i} = "figures/fig-1/x{i}.csv"' for i in range(20))
+    write(project.figure_dir("fig-1") / "make.py", many + "\n" + PRODUCER.format(panels=("a", "b")))
+    _new_figure(project)
+    with pytest.raises(IdofigError) as err:
+        T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")
+    assert "\n" not in str(err.value) and "(and 14 more)" in str(err.value) and len(str(err.value)) < 3000
+    doc = _doc(project)
+    doc["producers"][0]["run"] = ["python", "figures/fig-1/make.py", "x\ny" * 200]
+    write(project.figure_json("fig-1"), json.dumps(doc))
+    S.update_figure(project.figure_json("fig-1"), [{"op": "producer.set", "id": "make", "run": ["python", "nowhere\n.py"]}])
+    with pytest.raises(IdofigError) as err:
+        T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")
+    assert "\n" not in str(err.value) and len(str(err.value)) < 600, str(err.value)
+
+
+def test_an_undo_is_claimed_before_a_byte_is_written_and_restored_files_are_never_reported_otherwise(project, monkeypatch):
+    """0.22 marked the record used after writing: a second server passed the same check and wrote too
+    (the loser raising after writing), a crash between left the record live, and a journal failure after
+    the write answered an error although the files were restored."""
+    undo = _undo_of_a_transfer(project)
+    real = T.commit
+    raced = []
+
+    def second_server_meanwhile(changes):
+        with pytest.raises(T.UndoUnavailable) as err:
+            T.restore_files(project, undo)
+        raced.append(err.value.reason)
+        return real(changes)
+    monkeypatch.setattr(T, "commit", second_server_meanwhile)
+    assert T.restore_files(project, undo)[0] == ["fig-2"]
+    assert raced == ["used"]  # the record was the first server's before it wrote
+
+    undo = _undo_of_a_transfer(project)
+
+    def dies(changes):
+        raise OSError("disk gone")
+    monkeypatch.setattr(T, "commit", dies)
+    with pytest.raises(OSError):
+        T.restore_files(project, undo)
+    monkeypatch.setattr(T, "commit", real)  # nothing was written: the undo is still there to take
+    write(project.figure_json("fig-2"), read(project.figure_json("fig-2")).replace('"annotations"', '"annotations" '))
+
+    def no_journal(*a, **kw):
+        raise OSError("read-only journal")
+    monkeypatch.setattr(T, "journal", no_journal)
+    srv = Server(project, out=io.StringIO())
+    reply = _rpc(srv, "restore", {"files": undo, "overwrite": True})
+    assert reply["result"]["overwritten"] == ["figures/fig-2/figure.json"], reply
+    assert any("could not be journalled" in w for w in reply["result"]["warnings"])
+    assert S.panel_entry(_doc(project, "fig-2"), "a") is None  # restored, as the answer says

@@ -73,7 +73,9 @@ LOCK_SCHEMA = 1
 # re-boxed under 9 was stretched to the box, with no input changed. 11, 0.22.0: twins re-box as one
 # frame (a w_mm on the second twin was dropped), and a manifest warns of a shared colorbar or an inset
 # that does not follow a re-box: such a panel is drawn, or described, otherwise with no input changed.
-RENDER = 11
+# 12, 0.23.0: an explicit `dx_mm`/`dy_mm` of 0 on one of two twins is a value — the twins disagree, the
+# first's applies and a warning says so (11 dropped the 0 and applied the other twin's move unsaid).
+RENDER = 12
 
 
 def drawn_under(manifest: dict) -> int:

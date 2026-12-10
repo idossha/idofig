@@ -618,8 +618,9 @@ def apply_offsets(fig, moves: list[tuple[Any, float, float]], undo: Undo,
         rep_of.update((id(t), rep) for t in twins)
         merged = []
         for i, key in enumerate(("dx_mm", "dy_mm", "w_mm", "h_mm")):
-            vals = [(t, v) for t in twins if id(t) in by_axes
-                    and (v := (by_axes[id(t)][1:] if i < 2 else size[id(t)])[i % 2])]
+            # Every twin that sets the key, an explicit 0 included (0.23.0): 0 says "this frame stays", so
+            # `dx_mm: 0` on one twin and 5 on the other disagree. 0.22 dropped zeros, applied 5 unsaid.
+            vals = [(t, float(getattr(t, f"_idofig_{key}"))) for t in twins if hasattr(t, f"_idofig_{key}")]
             if len({v for _, v in vals}) > 1:
                 notes.append(f"{' and '.join(name_of(t) for t in twins)} are twins and share one frame, but set {key} "
                              f"to {' and '.join(f'{v:g}' for _, v in vals)}: {vals[0][1]:g} ({name_of(vals[0][0])}'s) "
