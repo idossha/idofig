@@ -266,3 +266,19 @@ def test_compose_reuses_a_panels_namespaced_markup_until_its_bytes_change(projec
     assert sorted(calls) == ["a", "a", "b"]
     # the same bytes under another panel id are namespaced for that id, not served from a's entry
     assert C._namespaced(after, "z")[1] != C._namespaced(after, "a")[1]
+
+
+def test_a_refused_journal_or_width_writes_nothing(project):
+    # update_figure wrote figure.json, then failed composing it with the unknown journal: the
+    # edit answered an error, yet the file kept the journal and every later compose failed.
+    build(project)
+    srv = Server(project, out=io.StringIO())
+    before = read(project.figure_json("fig-1"))
+    for ops in ([{"op": "journal", "journal": "no-such-journal"}],
+                [{"op": "place", "panel": "a", "x": 3}, {"op": "journal", "journal": "no-such-journal"}],
+                [{"op": "width", "preset": "onehalf", "scale_panels": False}]):  # Nature: no 1.5 column
+        reply, _ = _rpc(srv, "update_figure", figure="fig-1", ops=ops)
+        assert "error" in reply, ops
+        assert read(project.figure_json("fig-1")) == before, ops
+    reply, _ = _rpc(srv, "compose", figure="fig-1")
+    assert "result" in reply

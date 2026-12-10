@@ -685,6 +685,11 @@ def update_figure(path: Path | str, ops: list[dict],
     if problems:
         raise SpecError(path, problems)
     after["schema"] = figure_schema(after)  # on a valid figure; any of 2, 3 and 4 is valid either way
+    if width_of is not None:
+        # The journal and the column resolve before anything is written: an unknown `journal`
+        # was written, then failed the compose after it, so the refused edit stuck and every
+        # later compose of the figure failed.
+        width_of(after)
     if after != before:
         write_json(path, after)
     return before, after

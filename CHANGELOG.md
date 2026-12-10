@@ -4,6 +4,14 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.17.0] — unreleased
+
+### Fixed
+
+- **A figure edit that names an unknown journal, or a column the journal does not state, now writes
+  nothing.** The edit answered an error but had already saved the journal, so every later compose of
+  that figure failed until figure.json was fixed by hand. Valid edits are unchanged.
+
 ## [0.16.0] — unreleased
 
 ### Added
