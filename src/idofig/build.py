@@ -220,7 +220,8 @@ class PanelStatus:
     piece: dict | None = None  # a piece's {of, part} (0.17.0)
     unused: bool | None = None  # hidden and shown by no piece: it runs for nothing (0.19.0)
     cost: str | None = None  # the producer's: cheap (apps may rebuild it automatically) or expensive
-    reasons: list[str] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)  # the words (kept for older readers)
+    causes: list[dict] = field(default_factory=list)  # the contract (0.23.0): {code, text}, one per reason
     detached_styles: list[str] = field(default_factory=list)
     invalid_styles: list[dict] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -228,6 +229,19 @@ class PanelStatus:
 
     def to_json(self) -> dict:
         return {k: v for k, v in self.__dict__.items() if v not in (None, [], {})} | {"id": self.id, "state": self.state}
+
+    def why(self, code: str, text: str) -> None:
+        """One reason it is not fresh: the words, and the code a GUI matches instead (``CAUSES``)."""
+        assert code in CAUSES, code
+        self.reasons.append(text)
+        self.causes.append({"code": code, "text": text})
+
+
+# Every reason a panel is not fresh, one code each (SPEC.md, figure.lock.json, *Why a panel is stale*).
+CAUSES = ("not-built", "never-built", "no-producer", "image-missing", "script-changed", "input-changed",
+          "input-added", "input-dropped", "input-missing", "command-changed", "journal-changed", "unplaced-changed",
+          "inputs-older", "resized", "style-changed", "draws-changed", "svg-edited", "render", "failed-changed",
+          "piece-detached", "piece-missing", "piece-stale")
 
 
 @dataclass
@@ -287,20 +301,22 @@ def _fingerprint(shared: str, own: dict[str, dict]) -> str:
     return sha256_json({"shared": shared, "own": own})
 
 
-def _describe(before: dict, now: dict) -> list[str]:
+def _describe(before: dict, now: dict, scripts: set[str] = frozenset()) -> list[tuple[str, str]]:
+    """What changed between two producers' file fingerprints, as ``(code, text)``; ``scripts`` are the
+    files its ``run`` names (a change there is ``script-changed``)."""
     reasons = []
     for f in sorted(set(before) | set(now)):
         a, b = before.get(f), now.get(f)
         if a == b:
             continue
         if f not in before:
-            reasons.append(f"new input {f}")
+            reasons.append(("input-added", f"new input {f}"))
         elif f not in now:
-            reasons.append(f"{f} is no longer an input")
+            reasons.append(("input-dropped", f"{f} is no longer an input"))
         elif b is None:
-            reasons.append(f"{f} is missing")
+            reasons.append(("input-missing", f"{f} is missing"))
         else:
-            reasons.append(f"{f} changed")
+            reasons.append(("script-changed" if f in scripts else "input-changed", f"{f} changed"))
     return reasons
 
 
@@ -329,8 +345,10 @@ def figure_status(project: Project, fid: str) -> FigureStatus:
             continue
         if "image" in pn:
             ok = (project.root / pn["image"]).is_file()
-            st.panels.append(PanelStatus(pid, "image" if ok else "missing",
-                                         reasons=[] if ok else [f"{pn['image']} not found"]))
+            ps = PanelStatus(pid, "image" if ok else "missing")
+            if not ok:
+                ps.why("image-missing", f"{pn['image']} not found")
+            st.panels.append(ps)
             continue
         pr = S.producer_of(doc, pid)
         ps = PanelStatus(pid, "fresh", producer=pr["id"] if pr else None,
@@ -341,7 +359,7 @@ def figure_status(project: Project, fid: str) -> FigureStatus:
         entry = lock["panels"].get(pid)
         if pr is None:
             ps.state = "orphan" if svg_sha else "missing"
-            ps.reasons.append("no producer draws this panel")
+            ps.why("no-producer", "no producer draws this panel")
         elif pr["id"] in failures:
             failure = failures[pr["id"]]
             ps.error = failure["error"]
@@ -352,42 +370,45 @@ def figure_status(project: Project, fid: str) -> FigureStatus:
         if pr is not None and ps.state == "fresh":
             if svg_sha is None:
                 ps.state = "missing"
-                ps.reasons.append("not built yet")
+                ps.why("not-built", "not built yet")
             elif entry is None:
                 ps.state = "stale"
-                ps.reasons.append("never built by idofig")
+                ps.why("never-built", "never built by idofig")
             else:
                 files = current_files[pr["id"]]
                 if _shared(pr, files, journal_sha) != entry.get("shared"):
                     ps.state = "stale"
                     before = lock["producers"].get(pr["id"], {}).get("files", {})
-                    why = _describe(before, files)
+                    scripts = {rel((project.root / a).resolve(), project.root) for a in pr.get("run", [])[1:]
+                               if (project.root / a).is_file() and project.root in (project.root / a).resolve().parents}
+                    why = _describe(before, files, scripts)
                     if lock["producers"].get(pr["id"], {}).get("run") != pr.get("run"):
-                        why.insert(0, "the producer's command changed")
+                        why.insert(0, ("command-changed", "the producer's command changed"))
                     if lock["producers"].get(pr["id"], {}).get("journal") != journal_sha:
-                        why.insert(0, "the journal preset changed")
+                        why.insert(0, ("journal-changed", "the journal preset changed"))
                     if lock["producers"].get(pr["id"], {}).get("unplaced") != pr.get("unplaced"):
-                        why.insert(0, "the producer's unplaced panels changed")
-                    ps.reasons.extend(why or ["built from older inputs than the rest of its producer"])
+                        why.insert(0, ("unplaced-changed", "the producer's unplaced panels changed"))
+                    for code, text in why or [("inputs-older", "built from older inputs than the rest of its producer")]:
+                        ps.why(code, text)
                 own = _panel_own(project, fid, doc, pid)
                 if own["size"] != entry.get("size"):
                     ps.state = "stale"
-                    ps.reasons.append(f"resized to {own['size'][0]:g}×{own['size'][1]:g} mm")
+                    ps.why("resized", f"resized to {own['size'][0]:g}×{own['size'][1]:g} mm")
                 if own["style"] != entry.get("style"):
                     ps.state = "stale"
-                    ps.reasons.append("style.json changed")
+                    ps.why("style-changed", "style.json changed")
                 if own.get("draws") != entry.get("draws"):
                     ps.state = "stale"
-                    ps.reasons.append(f"now draws its script's {own.get('draws', pid)!r}")
+                    ps.why("draws-changed", f"now draws its script's {own.get('draws', pid)!r}")
                 if svg_sha != entry.get("svg"):
                     ps.state = "stale"
-                    ps.reasons.append("panel.svg was changed outside idofig")
+                    ps.why("svg-edited", "panel.svg was changed outside idofig")
                 drawn = drawn_under(entry)  # a lock without one was written by 0.2.x
                 if drawn != RENDER:
                     who = _drawn_by(entry)
                     if entry.get("builder_render", drawn) != RENDER:  # see RENDER
                         ps.state = "stale"
-                        ps.reasons.append(f"drawn by {who}; idofig {__version__} may draw it differently")
+                        ps.why("render", f"drawn by {who}; idofig {__version__} may draw it differently")
                     else:
                         # After that idofig is upgraded the panel still reads fresh (the lock
                         # cannot see it), so the step names the forced build that redraws it. 0.2.x
@@ -404,7 +425,7 @@ def figure_status(project: Project, fid: str) -> FigureStatus:
                 if ps.state == "fresh":
                     ps.error = None  # the inputs went back to what the published panel was built from
                 else:
-                    ps.reasons.append("changed since the last failed build")
+                    ps.why("failed-changed", "changed since the last failed build")
         try:
             man = read_json(pdir / "manifest.json")
             ps.detached_styles = list(man.get("style", {}).get("detached", []))
@@ -437,7 +458,7 @@ def figure_status(project: Project, fid: str) -> FigureStatus:
         for ps in st.panels:
             if ps.piece is not None and by_piece[ps.id]["state"] != "placed":
                 ps.state = by_piece[ps.id]["state"]
-                ps.reasons.append(by_piece[ps.id]["reason"])
+                ps.why(f"piece-{ps.state}", by_piece[ps.id]["reason"])
         try:
             on_disk = (project.figure_dir(fid) / "figure.svg").read_text(encoding="utf-8")
             st.figure_svg = "fresh" if on_disk == result.svg else "stale"

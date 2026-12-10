@@ -26,7 +26,7 @@ from pathlib import Path
 from . import pieces as PC
 from . import spec as S
 from .errors import IdofigError, SpecError
-from .fsutil import dump_json, loads, rel, sha256_file, sha256_json, write_atomic
+from .fsutil import dump_json, loads, rel, sha256_bytes, sha256_file, sha256_json, write_atomic
 from .project import Project, check_id
 
 MODES = ("move", "copy")
@@ -607,14 +607,27 @@ def _sizes(doc: dict, producer: dict) -> dict:
     return out
 
 
+ORIGIN_MAX = 80  # an undo's `origin`: who asked, in a few words ("canvas", "agent")
+
+
+def _origin(origin) -> str | None:
+    if origin is None:
+        return None
+    if not isinstance(origin, str):
+        raise IdofigError("origin must be a short text (who asked: \"canvas\", \"agent\")")
+    return _clip(origin, ORIGIN_MAX).strip() or None
+
+
 def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str | None = None,
-                   new_id: str | None = None, place: dict | None = None) -> dict:
+                   new_id: str | None = None, place: dict | None = None, origin: str | None = None) -> dict:
     """Move or copy panel ``pid`` of figure ``fid`` to figure ``to`` (default: ``fid``, a duplicate).
 
     ``new_id`` names the panel in ``to`` (default: its id, suffixed ``-2``… when taken there);
-    ``place`` merges into its place (default: where it was; a duplicate 5 mm right and down)."""
+    ``place`` merges into its place (default: where it was; a duplicate 5 mm right and down);
+    ``origin`` (0.23.0) is kept in the undo record and listed with it (`undo_list`)."""
     if mode not in MODES:
-        raise IdofigError(f"mode must be move or copy (got {mode!r})")
+        raise IdofigError(f"mode must be move or copy (got {_clip(mode, 40)!r})")
+    origin = _origin(origin)
     to = to or fid
     if to == fid and mode == "move":
         raise IdofigError("a panel moves within its figure with the place operation, not a transfer")
@@ -756,10 +769,20 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
     result["created"] = [rel(p, project.root) for p, _ in changes]
     changes += [(path, dump_json(doc)) for path, _, doc in docs]
     # The undo, in the order to apply it: each file as it was (text None: it did not exist; only
-    # figure.json existed before, so every one is text), guarded by the sha this step left.
-    result["undo"] = [{"path": rel(path, project.root), "text": None if before is None else before.decode("utf-8"),
-                       "expect_sha": sha256_file(path)} for path, before in reversed(commit(changes))]
-    _issue(project, result["undo"])
+    # figure.json existed before, so every one is text), guarded by the sha this step leaves. Recorded
+    # before the first file changes (0.23.0): a watcher that sees a figure file change finds its undo
+    # listed (`undo_list`) already; a write that fails takes the record back.
+    result["undo"] = [{"path": rel(path, project.root),
+                       "text": path.read_text(encoding="utf-8") if path.exists() else None,
+                       "expect_sha": sha256_bytes(content.encode("utf-8") if isinstance(content, str) else content)}
+                      for path, content in reversed(changes)]
+    record = _issue(project, result["undo"], kind="transfer", mode=mode if to != fid else "duplicate",
+                    figures=list(dict.fromkeys([fid, to])), origin=origin)
+    try:
+        commit(changes)
+    except BaseException:
+        record.unlink(missing_ok=True)
+        raise
     # Annotations anchored to a panel that left are kept, detached, and reported (never deleted).
     result["detached_annotations"] = [] if a2 is None else [
         an["id"] for an in a.get("annotations", [])
@@ -779,16 +802,31 @@ UNDO_KEPT = 64  # the newest records; an older undo is not a step an editor stil
 UNDO_MAX_AGE_S = 7 * 24 * 3600  # nor one a week old: its files have moved on, and nothing would say so
 
 
-class UndoConflict(IdofigError):
+class RestoreRefused(IdofigError):
+    """Why ``restore`` put nothing back, as a code a GUI matches instead of the words (0.23.0; SPEC.md, The
+    server, *Why restore refuses*): ``reason`` is one of ``RESTORE_REASONS``, ``changed`` the files that
+    changed since, when that is why."""
+
+    def __init__(self, reason: str, message: str, changed: list[str] | None = None):
+        assert reason in RESTORE_REASONS, reason
+        self.reason, self.changed = reason, changed
+        super().__init__(message)
+
+
+# Every way `restore` refuses, one code each (SPEC.md lists them with their words).
+RESTORE_REASONS = ("invalid", "outside", "no-figure", "no-panel", "no-style", "never-deletes", "invalid-content",
+                   "changed", "used", "expired", "unknown", "error")
+
+
+class UndoConflict(RestoreRefused):
     """An undo whose files changed since the step it reverses; ``changed`` names them."""
 
     def __init__(self, changed: list[str]):
-        self.changed = changed
-        super().__init__(f"{', '.join(changed)} changed since this edit: undo would overwrite that work. Nothing "
-                         "restored; send overwrite: true to put the files back anyway")
+        super().__init__("changed", f"{', '.join(changed)} changed since this edit: undo would overwrite that work. Nothing "
+                         "restored; send overwrite: true to put the files back anyway", changed)
 
 
-class UndoUnavailable(IdofigError):
+class UndoUnavailable(RestoreRefused):
     """An undo the engine cannot take, and why (0.22.0): ``reason`` is ``used`` (taken already),
     ``expired`` (past the 64 newest or a week old) or ``unknown`` (never issued here, or forgotten)."""
 
@@ -801,8 +839,7 @@ class UndoUnavailable(IdofigError):
     }
 
     def __init__(self, reason: str):
-        self.reason = reason
-        super().__init__(self.MESSAGES[reason])
+        super().__init__(reason, self.MESSAGES[reason])
 
 
 # A used or expired record leaves a mark (`<key>.used`, `<key>.expired`, empty) so a GUI whose history
@@ -847,14 +884,53 @@ def _prune(d: Path) -> None:
             mark.unlink(missing_ok=True)
 
 
-def _issue(project: Project, undo: list[dict]) -> None:
+def _issue(project: Project, undo: list[dict], **meta) -> Path:
+    """Record ``undo`` as one the engine issued, with what `undo_list` says of it (``kind``, ``mode``,
+    ``figures``, ``origin``; 0.23.0 — 0.22 records were the bare list, read as kind ``transfer``)."""
+    import time
+
     d = project.state_dir / "undo"
     d.mkdir(exist_ok=True)
     key = _undo_key(undo)
     for mark in (".used", ".expired", ".claim"):  # the same step issued again is a new undo
         (d / f"{key}{mark}").unlink(missing_ok=True)
-    write_atomic(d / f"{key}.json", dump_json(undo))
+    record = {"files": undo, "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+              **{k: v for k, v in meta.items() if v is not None}}
+    write_atomic(d / f"{key}.json", dump_json(record))
     _prune(d)
+    return d / f"{key}.json"
+
+
+def undo_list(project: Project, figure: str | None = None) -> list[dict]:
+    """The undo records still usable, newest first (0.23.0, rpc ``undo_list``): ``{undo, kind, mode?,
+    figures, files, at, origin?}`` — ``undo`` is what ``restore {files}`` takes, ``files`` its paths — so a
+    GUI never reads ``.idofig/undo/`` itself. With ``figure``, those that touch it."""
+    from .fsutil import read_json
+
+    d = project.state_dir / "undo"
+    if not d.is_dir():
+        return []
+    _prune(d)
+    out = []
+    for _, path in reversed(_aged(d, "*.json")):
+        try:
+            rec = read_json(path)
+        except (FileNotFoundError, ValueError):
+            continue  # claimed or pruned by another server meanwhile, or not a record
+        if isinstance(rec, list):  # a 0.22 record: the files alone
+            rec = {"files": rec, "kind": "transfer"}
+        files = rec.get("files") if isinstance(rec, dict) else None
+        if not isinstance(files, list) or _undo_key(files) != path.stem:
+            continue
+        paths = [f.get("path") for f in files if isinstance(f, dict)]
+        figs = rec.get("figures") or sorted({p.split("/")[-2] for p in paths
+                                             if isinstance(p, str) and p.endswith("/figure.json")})
+        if figure is not None and figure not in figs:
+            continue
+        out.append({"undo": files, "kind": rec.get("kind", "transfer"), **({"mode": rec["mode"]} if "mode" in rec else {}),
+                    "figures": figs, "files": paths, "at": rec.get("at"),  # null for a 0.22 record
+                    **({"origin": rec["origin"]} if rec.get("origin") else {})})
+    return out
 
 
 def journal(project: Project, event: str, **fields) -> None:
@@ -870,6 +946,12 @@ def journal(project: Project, event: str, **fields) -> None:
         fh.write(line + "\n")
 
 
+def _invalid(exc: SpecError) -> SpecError:
+    """A restore refused for what it would write: a SpecError (``data.problems``) with its code."""
+    exc.reason = "invalid-content"
+    return exc
+
+
 def restore_files(project: Project, files: list[dict], *, overwrite: bool = False
                   ) -> tuple[list[str], list[str], list[str]]:
     """Put back several files as one step (the ``undo`` a transfer answered), all or nothing. Only
@@ -879,12 +961,12 @@ def restore_files(project: Project, files: list[dict], *, overwrite: bool = Fals
     touched, the files whose later changes ``overwrite`` replaced, and what went wrong after the
     files were restored (they stay restored). Redo is the transfer again."""
     if not isinstance(files, list) or not files:
-        raise IdofigError("files must be a non-empty list of {path, text, expect_sha}")
+        raise RestoreRefused("invalid", "files must be a non-empty list of {path, text, expect_sha}")
     for f in files:
         if not isinstance(f, dict) or set(f) != {"path", "text", "expect_sha"} or not isinstance(f["path"], str):
-            raise IdofigError("each file is {path, text, expect_sha}")
+            raise RestoreRefused("invalid", "each file is {path, text, expect_sha}")
     if not isinstance(overwrite, bool):
-        raise IdofigError("overwrite must be true or false")
+        raise RestoreRefused("invalid", "overwrite must be true or false")
     d = project.state_dir / "undo"
     if d.is_dir():
         _prune(d)
@@ -897,21 +979,22 @@ def restore_files(project: Project, files: list[dict], *, overwrite: bool = Fals
     for f in files:
         target = (project.root / f["path"]).resolve()
         if figures_dir not in target.parents:
-            raise IdofigError(f"{_clip(f['path'])} is not inside this project's figures")
+            raise RestoreRefused("outside", f"{_clip(f['path'])} is not inside this project's figures")
         text = f["text"]
         if target.name == "figure.json" and text is None:
-            raise IdofigError(f"{_clip(f['path'])}: restore never deletes a figure.json")
+            raise RestoreRefused("never-deletes", f"{_clip(f['path'])}: restore never deletes a figure.json")
         if target.name in {"figure.json", "style.json"} and text is not None:
             try:
                 doc = loads(text)
             except ValueError as exc:
-                raise SpecError(f["path"], [f"not valid JSON: {exc}"]) from None
+                raise _invalid(SpecError(f["path"], [f"not valid JSON: {exc}"])) from None
             problems = (S.validate_figure(doc, expected_id=target.parent.name) if target.name == "figure.json"
                         else S.validate_style(doc))
             if problems:
-                raise SpecError(f["path"], problems)
+                raise _invalid(SpecError(f["path"], problems))
         elif text is not None:
-            raise IdofigError(f"{_clip(f['path'])}: restore only deletes a file a transfer created (text null)")
+            raise RestoreRefused("invalid-content", f"{_clip(f['path'])}: restore only deletes a file a transfer "
+                                 "created (text null)")
         changes.append((target, text))
 
     def changed_now() -> dict[str, str | None]:  # each changed file's sha now: what an overwrite replaces

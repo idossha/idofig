@@ -939,6 +939,7 @@ def test_an_undo_is_claimed_before_a_byte_is_written_and_restored_files_are_neve
     assert T.restore_files(project, undo)[0] == ["fig-2"]
     assert raced == ["used"]  # the record was the first server's before it wrote
 
+    monkeypatch.setattr(T, "commit", real)
     undo = _undo_of_a_transfer(project)
 
     def dies(changes):
@@ -957,3 +958,86 @@ def test_an_undo_is_claimed_before_a_byte_is_written_and_restored_files_are_neve
     assert reply["result"]["overwritten"] == ["figures/fig-2/figure.json"], reply
     assert any("could not be journalled" in w for w in reply["result"]["warnings"])
     assert S.panel_entry(_doc(project, "fig-2"), "a") is None  # restored, as the answer says
+
+
+# ----------------------------------------------------------------------------- 0.23.0: machine-readable answers
+# A GUI matched restore's words and parsed .idofig/undo/ itself; a wording change broke it silently.
+
+
+def test_every_refusal_of_restore_carries_a_code_from_the_documented_list(project, monkeypatch):
+    srv = Server(project, out=io.StringIO())
+    style = '{"schema": 1, "parts": {"main.title": {"color": "#cc0000"}}}'
+    fig1 = "figures/fig-1/figure.json"
+    sha1 = sha256_file(project.figure_json("fig-1"))
+    S.update_figure(project.figure_json("fig-1"), [{"op": "panel.add", "id": "img", "image": "figures/fig-1/make.py",
+                                                    "place": {"x": 0, "y": 80, "w": 10, "h": 10}}])
+    _new_figure(project)
+    undo = _rpc(srv, "transfer_panel", {"figure": "fig-1", "panel": "a", "mode": "copy", "to": "fig-2"})["result"]["undo"]
+    cases = [
+        ("invalid", {"files": "x"}), ("invalid", {"files": undo, "path": fig1}), ("invalid", {"bogus": 1}),
+        ("invalid", {"path": fig1, "text": None, "expect_sha": None, "overwrite": True}), ("invalid", {}),
+        ("outside", {"path": "idofig.toml", "text": "x", "expect_sha": None}),
+        ("outside", {"path": "figures/Zz/figure.json", "text": "{}", "expect_sha": None}),
+        ("no-figure", {"path": "figures/fig-9/figure.json", "text": "{}", "expect_sha": None}),
+        ("never-deletes", {"path": fig1, "text": None, "expect_sha": sha256_file(project.figure_json("fig-1"))}),
+        ("no-panel", {"path": "figures/fig-1/panels/zz/style.json", "text": None, "expect_sha": None}),
+        ("no-style", {"path": "figures/fig-1/panels/img/style.json", "text": style, "expect_sha": None}),
+        ("changed", {"path": fig1, "text": read(project.figure_json("fig-1")), "expect_sha": sha1}),
+        ("invalid-content", {"path": fig1, "text": "{not json", "expect_sha": sha256_file(project.figure_json("fig-1"))}),
+        ("unknown", {"files": [{**undo[0], "text": "{}"}] + undo[1:]}),
+    ]
+    for code, params in cases:
+        err = _rpc(srv, "restore", params).get("error")
+        assert err and err["data"].get("reason") == code, (code, params, err)
+        assert err["data"]["reason"] in T.RESTORE_REASONS
+    assert _rpc(srv, "restore", cases[11][1])["error"]["data"]["changed"] == [fig1]
+    S.update_figure(project.figure_json("fig-2"), [{"op": "place", "panel": "a", "y": 9}])
+    err = _rpc(srv, "restore", {"files": undo})["error"]
+    assert err["data"]["reason"] == "changed" and err["data"]["changed"] == ["figures/fig-2/figure.json"]
+
+    def broken(changes):
+        raise OSError("disk full")
+    monkeypatch.setattr(T, "commit", broken)
+    assert _rpc(srv, "restore", {"files": undo, "overwrite": True})["error"]["data"]["reason"] == "error"
+    monkeypatch.undo()
+    assert _rpc(srv, "restore", {"files": undo, "overwrite": True})["result"]  # a failed write kept the undo
+    assert _rpc(srv, "restore", {"files": undo, "overwrite": True})["error"]["data"]["reason"] == "used"
+    undos = [T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2", new_id=f"c{i}")["undo"]
+             for i in range(T.UNDO_KEPT + 1)]
+    assert _rpc(srv, "restore", {"files": undos[0]})["error"]["data"]["reason"] == "expired"
+    assert set(code for code, _ in cases) | {"error", "used", "expired"} == set(T.RESTORE_REASONS)  # each driven
+
+
+def test_the_undo_records_are_listed_with_their_origin_and_recorded_before_any_figure_file_changes(project, monkeypatch):
+    _new_figure(project)
+    srv = Server(project, out=io.StringIO())
+    seen = []
+    real = T.commit
+
+    def watcher(changes):  # what a file watcher would find when the first figure file changes
+        seen.append(T.undo_list(project))
+        return real(changes)
+    monkeypatch.setattr(T, "commit", watcher)
+    res = _rpc(srv, "transfer_panel", {"figure": "fig-1", "panel": "a", "mode": "copy", "to": "fig-2",
+                                       "origin": "canvas\n\x1b[31mdrag" + "x" * 500})["result"]
+    assert len(seen[0]) == 1 and seen[0][0]["undo"] == res["undo"]
+    listed = _rpc(srv, "undo_list", {})["result"]["undos"]
+    assert len(listed) == 1
+    entry = listed[0]
+    assert entry["undo"] == res["undo"] and entry["kind"] == "transfer" and entry["mode"] == "copy"
+    assert entry["figures"] == ["fig-1", "fig-2"] and entry["files"] == [f["path"] for f in res["undo"]]
+    assert "\n" not in entry["origin"] and "\x1b" not in entry["origin"] and len(entry["origin"]) <= T.ORIGIN_MAX
+    assert entry["origin"].startswith("canvas")
+    T.transfer_panel(project, "fig-1", "b", mode="copy")  # a duplicate, no origin
+    listed = _rpc(srv, "undo_list", {"figure": "fig-1"})["result"]["undos"]
+    assert [u["mode"] for u in listed] == ["duplicate", "copy"] and "origin" not in listed[0]
+    assert [u["mode"] for u in _rpc(srv, "undo_list", {"figure": "fig-2"})["result"]["undos"]] == ["copy"]
+    assert _rpc(srv, "restore", {"files": res["undo"]})["result"]
+    assert [u["mode"] for u in _rpc(srv, "undo_list", {})["result"]["undos"]] == ["duplicate"]  # used: gone
+    # a record 0.22 wrote (the bare list) is listed too
+    legacy = T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")["undo"]
+    rec = project.state_dir / "undo" / f"{T._undo_key(legacy)}.json"
+    rec.write_text(json.dumps(legacy))
+    found = [u for u in T.undo_list(project) if u["undo"] == legacy]
+    assert found and found[0]["kind"] == "transfer" and found[0]["figures"] == ["fig-2"]  # read from its paths
+    assert _rpc(srv, "transfer_panel", {"figure": "fig-1", "panel": "a", "mode": "copy", "origin": 5})["error"]

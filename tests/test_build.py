@@ -183,3 +183,31 @@ def test_a_font_matplotlib_ships_is_not_flagged_but_a_system_font_is(project):
     warnings = " ".join(json.loads(read(project.root / "figures/fig-1/panels/a/manifest.json")).get("warnings", []))
     assert "Some Font Nobody Has" in warnings
     assert "DejaVu Sans Mono" not in warnings
+
+
+def test_status_gives_every_reason_a_panel_is_stale_each_with_a_code(project):
+    """0.23.0: a GUI matched the reason's words; each now has a code from build.CAUSES, every reason that
+    applies is listed (not only the first), and the words stay beside the code in the same order."""
+    from idofig.build import CAUSES, read_lock, write_lock
+    from idofig.serve import Server
+
+    assert {p.id: [c["code"] for c in p.causes] for p in figure_status(project, "fig-1").panels} == \
+        {"a": ["not-built"], "b": ["not-built"]}
+    build(project)
+    write(project.root / "figures/fig-1/make.py", read(project.root / "figures/fig-1/make.py") + "\n# edited\n")
+    data = json.loads(read(project.root / "data/values.json"))
+    data["control"][0] = 3.0
+    (project.root / "data/values.json").write_text(json.dumps(data))
+    S.update_style(project.panel_dir("fig-1", "a") / "style.json", "main.title", {"fontsize": 9})
+    S.update_figure(project.figure_json("fig-1"), [{"op": "place", "panel": "a", "w": 80}])
+    lock = read_lock(project, "fig-1")
+    lock["panels"]["a"]["render"] = lock["panels"]["a"]["builder_render"] = 1
+    write_lock(project, "fig-1", lock)
+    (project.panel_dir("fig-1", "a") / "panel.svg").write_text("<svg/>")
+    a = next(p for p in figure_status(project, "fig-1").panels if p.id == "a")
+    codes = [c["code"] for c in a.causes]
+    assert codes == ["input-changed", "script-changed", "resized", "style-changed", "svg-edited", "render"], codes
+    assert [c["text"] for c in a.causes] == a.reasons and set(codes) <= set(CAUSES)
+    st = Server(project).m_status(1, ["fig-1"])[0]
+    assert next(p for p in st["panels"] if p["id"] == "a")["causes"][1] == {
+        "code": "script-changed", "text": "figures/fig-1/make.py changed"}

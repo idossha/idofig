@@ -1153,6 +1153,34 @@ reads fresh; `check`, which runs the producer, then reports ``drawn by idofig 0.
 1); its producer now draws with render 2 — `idofig build --force <fig>` redraws it`` rather
 than "not reproducible".
 
+**Why a panel is stale, as codes (0.23.0).** A status panel carries `reasons` (the words, one string each,
+as before) and `causes`: `[{code, text}]`, one per reason in the same order, **every** reason that applies
+(a panel whose script, input, size and style all changed lists all four). **`causes[].code` is the
+contract**; the `text` and `reasons` may be reworded in any release. The codes (`build.CAUSES`):
+
+| code | text (as of 0.23.0) |
+|---|---|
+| `not-built` | `not built yet` (no panel.svg) |
+| `never-built` | `never built by idofig` (a panel.svg the lock has no entry for) |
+| `no-producer` | `no producer draws this panel` (state `orphan`, or `missing`) |
+| `image-missing` | `<path> not found` (an image panel's file) |
+| `script-changed` | `<path> changed` — a file its producer's `run` names |
+| `input-changed` | `<path> changed` — an input or an imported module |
+| `input-added` | `new input <path>` |
+| `input-dropped` | `<path> is no longer an input` |
+| `input-missing` | `<path> is missing` |
+| `command-changed` | `the producer's command changed` |
+| `journal-changed` | `the journal preset changed` |
+| `unplaced-changed` | `the producer's unplaced panels changed` |
+| `inputs-older` | `built from older inputs than the rest of its producer` |
+| `resized` | `resized to <w>×<h> mm` |
+| `style-changed` | `style.json changed` |
+| `draws-changed` | `now draws its script's '<name>'` |
+| `svg-edited` | `panel.svg was changed outside idofig` |
+| `render` | `drawn by idofig <v>; idofig <this> may draw it differently` |
+| `failed-changed` | `changed since the last failed build` |
+| `piece-detached`, `piece-missing`, `piece-stale` | a piece's state, with compose's reason (see Pieces) |
+
 **Upgrading to 0.23.0.** Render 12: an explicit `dx_mm`/`dy_mm` of 0 on one of two twins disagrees with a
 move on the other (the first twin's applies, a warning says so). Every panel is stale once; a panel without
 that disagreement is drawn as before but for its manifest's `render`.
@@ -1683,7 +1711,7 @@ once, through the same code, and prints `{result}` or `{error}`. Every method
 | `hello` | | version, root, figures dir, journal, python |
 | `workspace` | | every figure: document, manifests, styles, status, journal findings |
 | `figure` | `figure` | one figure, as in `workspace` |
-| `status` | `figures?` | figure statuses; a panel with an unconfirmed warm result carries `warm: {state: "unconfirmed", svg, manifest, kind}` beside its state, which stays what the files say (0.22.0) |
+| `status` | `figures?` | figure statuses; a panel with an unconfirmed warm result carries `warm: {state: "unconfirmed", svg, manifest, kind}` beside its state, which stays what the files say (0.22.0); a panel that is not fresh carries `causes: [{code, text}]` beside `reasons` (0.23.0; see figure.lock.json, *Why a panel is stale, as codes*) |
 | `compose` | `figure` | writes figure.svg; the compose result |
 | `build` | `figures?, only?, force?, include_expensive?, retry_failed?, timeout?` | queues a build; streams `event` notifications and answers with the build report |
 | `cancel` | | stops the running build and drops the queued ones |
@@ -1692,8 +1720,9 @@ once, through the same code, and prints `{result}` or `{error}`. Every method
 | `update_panel_style` | `figure, panel, props` | sets style.json's panel-wide keys — `layout` {hspace_mm, wspace_mm, pad_mm, width_ratios, height_ratios} (merged key by key; `null` removes; a ratio list is replaced whole), `trim`, `trim_mm`; answers like `update_style` |
 | `move_style` | `figure, panel, from, to` | re-attaches a detached override to a part's new name |
 | `restore` | `path, text, expect_sha` | undo: puts a figure.json or style.json back, only if unchanged since; answers the text it replaced (for redo). A style.json's undo reads figure.json only to learn whether the panel exists, without validating it (0.22.0: an invalid figure.json blocked undoing a style edit; unreadable, the panel counts as unknown — its style.json is put back if there, never made or deleted). Only `figures/<id>/figure.json` of a figure that exists, or `figures/<id>/panels/<id>/style.json` of one, valid ids both (0.18.0: with figures at the project root, any such name in the project was in reach; 0.20.0: 0.19 made `figures/Zz/panels/!!/style.json`, directories and all). A style.json is written for a panel the figure has, or put back where a removed panel's kept one is; it is deleted (undoing a panel's first style edit) only for a panel the figure has — a removed panel's kept style is never deleted, and a piece or image panel has none. A figure.json is never made or deleted |
-| `restore` | `files: [{path, text, expect_sha}], overwrite?` | undo of a step that wrote several files (a transfer's `undo`, sent whole), all or nothing; only an undo the engine issued and has not used, refused whole — `data.changed` naming the files — if any changed since, unless `overwrite: true` (0.20.0; see Moving and copying panels); answers `{restored, overwritten, compose: {figure: …}}` |
-| `transfer_panel` | `figure, panel, mode: move\|copy, to?, id?, place?` | moves or copies a panel to another figure, or duplicates it (`to` omitted); a piece takes its source along, hidden; see Moving and copying panels |
+| `restore` | `files: [{path, text, expect_sha}], overwrite?` | undo of a step that wrote several files (a transfer's `undo`, sent whole), all or nothing; only an undo the engine issued and has not used, refused whole — `data.changed` naming the files — if any changed since, unless `overwrite: true` (0.20.0; see Moving and copying panels); answers `{restored, overwritten, warnings, compose: {figure: …}}` (0.23.0: `warnings`, what failed after the files were restored; a figure that fails to compose is `{error}`) |
+| `transfer_panel` | `figure, panel, mode: move\|copy, to?, id?, place?, origin?` | moves or copies a panel to another figure, or duplicates it (`to` omitted); a piece takes its source along, hidden; see Moving and copying panels. `origin` (0.23.0): who asked, free text (`"canvas"`, `"agent"`), kept in the undo record — made one line, at most 80 characters |
+| `undo_list` | `figure?` | 0.23.0: the engine's still-usable undo records, newest first — `{undos: [{undo, kind: "transfer", mode: "move"\|"copy"\|"duplicate", figures, files, at, origin?}]}`: `undo` is what `restore {files}` takes, `files` its paths, `figures` the figures it writes (with `figure`, only those that touch it). A record is written **before** the first figure file changes (and taken back if the write fails), so a watcher that sees a figure file change finds its undo listed already. A GUI never reads `.idofig/undo/` itself |
 | `new_figure` | `figure, width?, extra?` | creates a figure (`extra`: application keys) |
 | `add_panel` | `figure, panel, template?, script?, image?, place?, letter?, mesh?` | adds a drawn panel (and a producer), or an image panel; `mesh` (a project mesh file) writes the `mesh` template's producer with the file in its `inputs` |
 | `check` | `figures?, run?` | CI's verdict: fresh, reproducible, within the journal's rules; builds any figure with unconfirmed warm results first (0.22.0) |
@@ -1741,4 +1770,23 @@ what `implode` dropped, a kept reserved piece id renamed — one sentence each, 
 A failed method answers an error with `data.type`, and `data.problems` when a file
 would be invalid, and `data.changed` when an undo's files changed since (0.20.0), and `data.reason`
 (`used` | `expired` | `unknown`) when an undo cannot be taken (0.22.0).
+
+**Why `restore` refuses, as codes (0.23.0).** Every refusal of `restore` — one file or `files` — carries
+`data.reason`, one of these (`transfer.RESTORE_REASONS`); **the code is the contract**, the message may be
+reworded. Nothing is restored on any of them.
+
+| `data.reason` | when |
+|---|---|
+| `invalid` | the request is malformed: an unknown parameter, `path` and `files` both, neither, `files` not a non-empty list of `{path, text, expect_sha}`, `overwrite` not a boolean or given for one file |
+| `outside` | a path that is not a `figure.json` or `style.json` of this project's figures (or an invalid figure/panel id) |
+| `no-figure` | the figure does not exist (restore never creates one) |
+| `no-panel` | a style.json of a panel the figure has not got, to be made or deleted |
+| `no-style` | a style.json of a piece or an image panel, which has none |
+| `never-deletes` | the undo would delete a figure.json |
+| `invalid-content` | the text is not valid JSON, not a valid figure.json/style.json (`data.problems`), or text for a file only a deletion may touch |
+| `changed` | a file changed since the step it undoes; `data.changed` lists them (`overwrite: true` takes a transfer's undo anyway) |
+| `used` | taken already (or being taken by another server) |
+| `expired` | past the 64 newest or a week old |
+| `unknown` | never issued here, altered, or forgotten |
+| `error` | anything else (a disk error): the write is all or nothing, so nothing was restored |
 

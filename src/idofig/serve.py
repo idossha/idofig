@@ -36,12 +36,15 @@ add_panel     {figure, panel, template?, script?, image?, place?, letter?, mesh?
                                         → {figure, panel, script, created} (image: a project
                                           file, placed as it is; mesh: a project mesh file the
                                           "mesh" template draws, listed in its inputs)
-transfer_panel {figure, panel, mode: move|copy, to?, id?, place?}
+transfer_panel {figure, panel, mode: move|copy, to?, id?, place?, origin?}
                                         → {figure, to, mode, panel, id, producer, script, source, joined,
                                           created, undo, detached_annotations, compose}: to omitted
                                           copies within the figure (a duplicate); a piece takes its
                                           source along, hidden (source: its id there); a figure
                                           that fails to compose is {error} in compose
+undo_list     {figure?}                 → {undos: [{undo, kind, mode?, figures, files, at, origin?}]}: the
+                                          engine's still-usable undo records, newest first (undo: what
+                                          restore {files} takes)
 check         {figures?, run?}          → CI's verdict: fresh, reproducible, within the journal's rules
 parts         {figure, panel}           → the panel's manifest parts
 locate        {figure, panel, part}     → candidate code lines that make the part
@@ -83,7 +86,7 @@ from .errors import IdofigError, SpecError
 from .fsutil import loads, read_json, rel, sha256_file, write_atomic
 from .project import Project, check_id
 from .warm import Warm
-from .transfer import UndoConflict, UndoUnavailable, restore_files, transfer_panel
+from .transfer import RestoreRefused, _clip, restore_files, transfer_panel, undo_list
 
 
 class Server:
@@ -119,10 +122,10 @@ class Server:
         data = {"type": type(error).__name__}
         if isinstance(error, SpecError):
             data["problems"] = error.problems
-        if isinstance(error, UndoConflict):
+        if getattr(error, "changed", None) is not None:
             data["changed"] = error.changed
-        if isinstance(error, UndoUnavailable):
-            data["reason"] = error.reason  # used | expired | unknown (0.22.0)
+        if getattr(error, "reason", None) is not None:
+            data["reason"] = error.reason  # restore's code (0.23.0; used | expired | unknown since 0.22.0)
         if not isinstance(error, IdofigError):
             data["traceback"] = traceback.format_exc()[-4000:]
         self.send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": str(error), "data": data}})
@@ -405,22 +408,35 @@ class Server:
                 raise SpecError(f"{figure}/{panel}/{new}", problems)
         return {"before": before_text, "after_sha": sha256_file(path), "path": rel(path, self.project.root)}
 
-    def m_restore(self, rid, path=None, text=None, expect_sha=None, files=None, overwrite=False):
+    def m_restore(self, rid, **params):
+        """Every refusal carries ``data.reason`` (0.23.0): one of ``RESTORE_REASONS``, ``error`` for what
+        nobody foresaw (nothing restored: a write is all or nothing)."""
+        if not set(params) <= {"path", "text", "expect_sha", "files", "overwrite"}:
+            raise RestoreRefused("invalid", f"bad parameters for restore: {_clip(', '.join(sorted(params)))}")
+        try:
+            return self._restore(**params)
+        except Exception as exc:  # noqa: BLE001 — answered by dispatch, with its code
+            if getattr(exc, "reason", None) is None:
+                exc.reason = "invalid-content" if isinstance(exc, SpecError) else "error"
+            raise
+
+    def _restore(self, path=None, text=None, expect_sha=None, files=None, overwrite=False):
         """Undo: put back ``text`` only if the file is still what our last write made it; or, with
         ``files`` (a transfer's ``undo``), several files as one step, all or nothing."""
         if files is not None:
             if path is not None:
-                raise IdofigError("restore takes path, text and expect_sha, or files, not both")
+                raise RestoreRefused("invalid", "restore takes path, text and expect_sha, or files, not both")
             figures, overwritten, warnings = restore_files(self.project, files, overwrite=overwrite)
             return {"restored": [f["path"] for f in files], "overwritten": overwritten, "warnings": warnings,
                     "compose": {fid: self._compose_after(fid) for fid in figures
                                 if self.project.figure_json(fid).is_file()}}
         if overwrite is not False:
-            raise IdofigError("overwrite is for a transfer's undo (files); one file is restored only while unchanged")
+            raise RestoreRefused("invalid", "overwrite is for a transfer's undo (files); one file is restored only "
+                                 "while unchanged")
         if path is None:
-            raise IdofigError("restore needs path, text and expect_sha (or files)")
+            raise RestoreRefused("invalid", "restore needs path, text and expect_sha (or files)")
         if not isinstance(path, str):
-            raise IdofigError("path must be a project-relative path")
+            raise RestoreRefused("invalid", "path must be a project-relative path")
         target = (self.project.root / path).resolve()
         figs = self.project.figures_dir.resolve()
         # Exactly figures/<id>/figure.json or figures/<id>/panels/<id>/style.json of a figure that
@@ -431,15 +447,20 @@ class Server:
         # a panel the figure has (undoing its first style edit), never a removed panel's kept one.
         where = target.relative_to(figs).parts if figs in target.parents else ()
         if not (where[1:] == ("figure.json",) or (len(where) == 4 and where[1] == "panels" and where[3] == "style.json")):
-            raise IdofigError(f"{path} is not a figure.json or style.json of this project")
-        check_id("figure", where[0])
+            raise RestoreRefused("outside", f"{_clip(path)} is not a figure.json or style.json of this project")
+        try:
+            check_id("figure", where[0])
+            if target.name == "style.json":
+                check_id("panel", where[2])
+        except IdofigError as exc:
+            raise RestoreRefused("outside", str(exc)) from None
         fjson = self.project.figure_json(where[0])
         if not fjson.is_file():
-            raise IdofigError(f"{path}: there is no figure {where[0]!r} (restore puts back, it never creates one)")
+            raise RestoreRefused("no-figure", f"{_clip(path)}: there is no figure {where[0]!r} (restore puts back, it "
+                                 "never creates one)")
         if text is None and target.name == "figure.json":
-            raise IdofigError(f"{path}: restore never deletes a figure.json")
+            raise RestoreRefused("never-deletes", f"{_clip(path)}: restore never deletes a figure.json")
         if target.name == "style.json":
-            check_id("panel", where[2])
             # Whether the figure has the panel is all a style undo needs, read without validating the
             # figure (0.22.0): one broken figure.json blocked undoing a style edit. Unreadable, the panel
             # counts as unknown: its style.json is put back if it is there, never made or deleted.
@@ -450,14 +471,16 @@ class Server:
             entry = next((p for p in panels if isinstance(p, dict) and p.get("id") == where[2]), None) \
                 if isinstance(panels, list) else None
             if entry is not None and ("piece" in entry or "image" in entry):
-                raise IdofigError(f"{path}: panel {where[2]!r} is a {'piece' if 'piece' in entry else 'image panel'}, "
-                                  "which has no style.json of its own")
+                raise RestoreRefused("no-style", f"{_clip(path)}: panel {where[2]!r} is a "
+                                     f"{'piece' if 'piece' in entry else 'image panel'}, which has no style.json of its own")
             if entry is None and (text is None or not target.is_file()):
-                raise IdofigError(f"{path}: figure {where[0]!r} has no panel {where[2]!r}; restore reaches a removed "
-                                  "panel's kept style.json only to put back what it held, never to make or delete one")
+                raise RestoreRefused("no-panel", f"{_clip(path)}: figure {where[0]!r} has no panel {where[2]!r}; restore "
+                                     "reaches a removed panel's kept style.json only to put back what it held, never "
+                                     "to make or delete one")
         current = sha256_file(target)
         if current != expect_sha:
-            raise IdofigError(f"{path} changed since this edit (someone else wrote it); undo would overwrite that")
+            raise RestoreRefused("changed", f"{_clip(path)} changed since this edit (someone else wrote it); undo would "
+                                 "overwrite that", [path])
         previous = target.read_text(encoding="utf-8") if current is not None else None
         if text is None:
             target.unlink(missing_ok=True)
@@ -497,15 +520,21 @@ class Server:
         return scaffold.add_panel(self.project, figure, panel, template=template, script=script, place=place,
                                   letter=letter, mesh=mesh)
 
-    def m_transfer_panel(self, rid, figure, panel, mode, to=None, id=None, place=None):
+    def m_transfer_panel(self, rid, figure, panel, mode, to=None, id=None, place=None, origin=None):
         """Move or copy a panel to another figure, or copy it within its own (a duplicate)."""
-        result = transfer_panel(self.project, figure, panel, mode=mode, to=to, new_id=id, place=place)
+        result = transfer_panel(self.project, figure, panel, mode=mode, to=to, new_id=id, place=place, origin=origin)
         result["compose"] = {}
         for fid in dict.fromkeys([result["to"], figure]):
             # The files are written: a compose that fails is reported in the answer, which still
             # carries `undo`. Raised, the client saw a failed transfer that had happened, with no undo.
             result["compose"][fid] = self._compose_after(fid)
         return result
+
+    def m_undo_list(self, rid, figure=None):
+        """The engine's still-usable undo records, newest first (0.23.0): a GUI never reads them off disk."""
+        if figure is not None and not isinstance(figure, str):
+            raise IdofigError("figure must be a figure id")
+        return {"undos": undo_list(self.project, figure)}
 
     def m_check(self, rid, figures=None, run=True):
         # Nothing reads a build before its warm results are confirmed or replaced (0.22.0).

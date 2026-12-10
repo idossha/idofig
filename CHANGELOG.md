@@ -6,6 +6,15 @@ Releases before 0.7.0 are described in their commit messages (`git log`) and in 
 
 ## [0.23.0] — unreleased
 
+### Added
+
+- **An app can tell why an undo was refused, why a panel is stale, and which undo steps exist without
+  reading idofig's wording.** Every refusal of `restore` carries a code (`changed`, `used`, `expired`,
+  `unknown`, `outside`, … — all listed in SPEC); every reason a panel is stale is listed, each with a code
+  (`script-changed`, `style-changed`, `resized`, …) beside the familiar words; and `undo_list` answers the undo
+  steps still available, with who asked for each (`origin`, e.g. "canvas" or "agent"). An undo step is recorded
+  before its first file changes. Older readers of `reasons` see the same words.
+
 ### Fixed
 
 - **A legend or other part drawn inside its axes is no longer lost when its piece is cut as a rectangle.**
