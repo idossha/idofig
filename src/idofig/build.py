@@ -78,7 +78,10 @@ LOCK_SCHEMA = 1
 # 13, 0.24.0: every manifest says what the script itself set — an axes' `script` (its limits, its frame's
 # size), a legend's `script` (its entries) — and the panel's `grid`: every panel's manifest changes with no
 # input changed (its panel.svg does not), and `check` compares manifests.
-RENDER = 13
+# 14, 0.26.0: an override on a whole bar, hist, errorbar or stem series restyles its legend key, and a
+# colorbar's solids keep their name (and its own overrides) when its image's or collection's override draws
+# them anew: such a panel is drawn otherwise with no input changed; a panel with neither is not.
+RENDER = 14
 
 
 def drawn_under(manifest: dict) -> int:

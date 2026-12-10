@@ -4,6 +4,24 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.26.0] — unreleased
+
+### Fixed
+
+- **A legend now shows the colours of a recoloured bar series.** Recolouring a bar, hist, errorbar or stem
+  series in style.json (its group, or a `*` pattern over all of it) now recolours its legend key too; until
+  now the bars changed and the key kept the old colour. Recolouring one bar leaves the key alone, as
+  restyling one member always should. Lines, scatters, fills and stacks already followed and still do,
+  in an axes' legend and a figure's.
+- **A colorbar keeps its name and its own colormap when its image is recoloured.** Changing an image's or a
+  collection's `cmap`, `vmin` or `vmax` redraws its colorbar; the colorbar's solids now keep their name
+  (`cbar.<name>.solids`) in panel.svg and in the manifest, which reports the colormap drawn, and a `cmap`
+  set on the colorbar itself now wins on it instead of being dropped. A colorbar drawn from a separate
+  `ScalarMappable` still follows nothing; restyle it on its own.
+
+Panels with either kind of override are drawn differently, so they show as stale and rebuild once; panels
+without one draw the same bytes.
+
 ## [0.25.0] — unreleased
 
 ### Added

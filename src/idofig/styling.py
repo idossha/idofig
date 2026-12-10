@@ -23,11 +23,12 @@ from matplotlib.axes import Axes
 from matplotlib.collections import PathCollection
 from matplotlib.colors import to_hex, to_rgba
 from matplotlib.legend import Legend
+from matplotlib.offsetbox import DrawingArea, TextArea
 from matplotlib.text import Annotation
 from matplotlib.transforms import Bbox, ScaledTranslation
 
 from . import props as P
-from .naming import PartTable, all_axes, axis_letters, host_axes, kind_of
+from .naming import AUTO, PartTable, _container_members, _label, all_axes, axis_letters, host_axes, kind_of
 from .units import MM_PER_IN
 
 
@@ -426,34 +427,93 @@ _LEGEND_KEYS = {"color", "facecolor", "edgecolor", "linewidth", "linestyle", "al
                 "markerfacecolor", "markeredgecolor", "hatch"}
 
 
-def _sync_legend(artist: Any, props: dict) -> None:
-    """A legend entry is a copy of its artist made when the legend was built; restyling the
-    series must restyle its key too, or the legend describes a different plot."""
-    label = artist.get_label() if hasattr(artist, "get_label") else None
-    if not isinstance(label, str) or not label or label.startswith("_"):
-        return
+def _series(artist: Any) -> tuple[list, str | None]:
+    """The artists one legend entry stands for, and its label. A bar, errorbar or stem series is its
+    container: matplotlib keeps the label on the container and makes every bar, cap and stem
+    ``_nolegend_`` (``hist`` keeps it on its first bar alone). Read from the styled artist, as until
+    0.26.0, a bar series' key never followed its bars and one hist bar's override moved it."""
+    for c in getattr(getattr(artist, "axes", None), "containers", []):
+        members = _container_members(c)
+        if any(m is artist for m in members):
+            return members, _label(c) or next((lab for m in members if (lab := _label(m))), None)
+    return [artist], _label(artist)
+
+
+def _sync_legend(table: PartTable, names: list[str], props: dict) -> None:
+    """A legend entry is a copy of its series made when the legend was built; restyling the
+    series must restyle its key too, or the legend describes a different plot. Only an entry that
+    addresses the whole series moves its key (a group, or a pattern over every member): one bar's
+    override is that bar's. Every artist of the key takes what its kind can (an errorbar's key is a
+    line, caps and bars; ``legend_handles`` holds only the first of them)."""
     wanted = {k: v for k, v in props.items() if k in _LEGEND_KEYS}
     if not wanted:
         return
-    ax = getattr(artist, "axes", None)
-    legends = []
-    if ax is not None and ax.get_legend() is not None:
-        legends.append(ax.get_legend())
-    fig = getattr(artist, "figure", None)
-    if fig is not None:
-        legends.extend(getattr(fig, "legends", []))
-    for legend in legends:
-        handles = getattr(legend, "legend_handles", None) or getattr(legend, "legendHandles", [])
-        for handle, text in zip(handles, legend.get_texts()):
-            if handle is None or text.get_text() != label:
+    styled = {id(a) for n in names for a in table.parts[n].artists}
+    done: set[int] = set()
+    for name in names:
+        for artist in table.parts[name].artists:
+            if kind_of(artist) not in {"line", "patch", "collection"}:
                 continue
-            hk = kind_of(handle)
-            for key, value in wanted.items():
-                if hk and not P.validate(hk, {key: value}):
-                    try:
-                        _set(handle, hk, key, value)
-                    except Exception:  # a handle type without that setter
-                        pass
+            members, label = _series(artist)
+            if label is None or id(members[0]) in done or not all(id(m) in styled for m in members):
+                continue
+            done.add(id(members[0]))
+            fig = getattr(artist, "figure", None)
+            ax = getattr(artist, "axes", None)
+            legends = [lg for lg in [ax.get_legend() if ax is not None else None,
+                                     *getattr(fig, "legends", [])] if lg is not None]
+            for legend in legends:
+                for column in legend._legend_handle_box.get_children():
+                    for entry in column.get_children():
+                        boxes = entry.get_children()
+                        text = next((b for b in boxes if isinstance(b, TextArea)), None)
+                        if text is None or text.get_text() != label:
+                            continue
+                        for box in boxes:
+                            if isinstance(box, DrawingArea):
+                                for handle in box.get_children():
+                                    _set_key(handle, wanted)
+
+
+def _set_key(handle: Any, wanted: dict) -> None:
+    hk = kind_of(handle)
+    for key, value in wanted.items():
+        if hk and not P.validate(hk, {key: value}):
+            try:
+                _set(handle, hk, key, value)
+            except Exception:  # a handle type without that setter
+                pass
+
+
+# The colorbar's own overrides set again on solids drawn anew: all but its range, which is the
+# mappable's norm (shared), and set on new solids it makes matplotlib draw them anew once more.
+_SOLIDS_AGAIN_SKIP = {"vmin", "vmax"}
+
+
+def _follow_colorbars(table: PartTable) -> None:
+    """A colorbar draws its solids anew whenever its image or collection changes (matplotlib's
+    ``update_normal``, on a ``cmap``/``vmin``/``vmax`` override), so its colours follow the
+    mappable's. Until 0.26.0 the part ``<cbar>.solids`` kept naming the removed artist: the
+    manifest said the old colormap, panel.svg lost the solids' id, and the colorbar's own override
+    was dropped when the mappable's was applied after it. The part is moved to the solids drawn,
+    and the colorbar's own overrides are set on them again, so they win on the colorbar."""
+    for name, part in table.parts.items():
+        if part.role != "colorbar-solids" or part.parent not in table.parts:
+            continue
+        cbar = getattr(table.parts[part.parent].artists[0], "_colorbar", None)
+        live, old = getattr(cbar, "solids", None), part.artists[0]
+        if live is None or live is old:
+            continue
+        table.by_artist.pop(id(old), None)
+        table.by_artist[id(live)] = name
+        part.artists[0] = live
+        live.set_gid(old.get_gid())
+        for attr in (AUTO, "_idofig_base", "_idofig_set"):
+            if attr in old.__dict__:
+                live.__dict__[attr] = old.__dict__[attr]
+        for key, value in live.__dict__.get("_idofig_set", {}).items():
+            if key not in _SOLIDS_AGAIN_SKIP:
+                _set(live, "collection", key, value)
 
 
 def _targets(table: PartTable, pattern: str) -> tuple[list[str], bool]:
@@ -503,6 +563,7 @@ def apply(table: PartTable, style: dict, report: StyleReport, *, final: bool) ->
     nothing is recorded as detached."""
     entries = sorted(style.get("parts", {}).items(), key=lambda kv: (_specificity(kv[0], table), kv[0]))
     for pattern, props in entries:
+        _follow_colorbars(table)
         names, group = _targets(table, pattern)
         if not names:
             if final and pattern not in report.applied and pattern not in report.detached:
@@ -551,16 +612,18 @@ def apply(table: PartTable, style: dict, report: StyleReport, *, final: bool) ->
                             report.invalid.append(entry)
                         continue
                     _set(artist, kind, key, value)
+                    if part.role == "colorbar-solids":  # set again if the colorbar draws new solids
+                        artist.__dict__.setdefault("_idofig_set", {})[key] = value
                 after = get_props(artist, kind) if good else {}
                 for key in good:
                     if key in base and key in after:
                         earlier[key] = (base[key], after[key])
-                if kind in {"line", "patch", "collection"}:
-                    _sync_legend(artist, good)
+        _sync_legend(table, names, good)
         if pattern not in report.applied:
             report.applied.append(pattern)
         if pattern in report.detached:
             report.detached.remove(pattern)
+    _follow_colorbars(table)
 
 
 def offsets(table: PartTable) -> list[tuple[Any, float, float]]:

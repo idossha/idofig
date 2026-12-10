@@ -399,6 +399,52 @@ def test_every_key_a_save_applies_starts_from_the_scripts_artists_on_each_warm_s
         c.close()
 
 
+KEY_AND_COLORBAR_SCRIPT = '''
+import idofig as idf
+
+p = idf.panels("a")
+f = p["a"]
+ax = f.subplots()
+idf.name(ax, "main")
+ax.bar([0, 1, 2], [1, 2, 3], label="before", color="#1f77b4")
+ax.legend()
+im = ax.imshow([[0, 1], [2, 3]], cmap="viridis", extent=(0, 2, 0, 3))
+idf.colorbar(im, ax=ax, name="level")
+idf.save(p)
+'''
+
+
+def test_a_legend_key_and_a_colorbar_follow_alike_warm_and_cold(project, monkeypatch, tmp_path):
+    """0.26.0: a bar series' key following its group's override, and a colorbar's solids redrawn by its
+    image's cmap with the colorbar's own cmap set again on them, draw the same bytes warm (twice: the live
+    figure keeps the first save's overrides and solids) as cold."""
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 30)
+    write(project.root / "figures/fig-1/make.py", KEY_AND_COLORBAR_SCRIPT)
+    doc = json.loads(read(project.figure_json("fig-1")))
+    doc["producers"][0]["panels"] = ["a"]
+    doc["panels"] = [p for p in doc["panels"] if p["id"] == "a"]
+    project.figure_json("fig-1").write_text(json.dumps(doc))
+    build(project)
+    c = Client(project)
+    try:
+        c.call("warm_start", figure="fig-1")
+        c.event("warm.ready")
+        style = project.panel_dir("fig-1", "a") / "style.json"
+        S.update_style(style, "main.series.before", {"facecolor": "#2a9d8f"})
+        S.update_style(style, "main.image0", {"cmap": "magma_r"})
+        S.update_style(style, "cbar.level.solids", {"cmap": "Greys"})
+        for i in range(2):
+            if i:
+                style.write_text(style.read_text() + " ")  # the same keys, the file touched
+            reply = c.call("warm_save", figure="fig-1", panels=["a"])
+            assert reply["result"]["panels"]["a"]["state"] == "warm", reply
+            warm = _warm_bytes(project, reply, "a")
+            assert b'id="cbar.level.solids"' in warm and warm.count(b"fill: #2a9d8f") == 4  # 3 bars, 1 key
+            assert warm == _cold_one(project, tmp_path, f"c{i}"), i
+    finally:
+        c.close()
+
+
 def _cold_one(project, tmp_path, name):
     import shutil
 

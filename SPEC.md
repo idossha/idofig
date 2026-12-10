@@ -670,7 +670,34 @@ geometry properties described below. Other properties by part kind:
 (`idofig colormaps` lists them with their colours); the name is free text when written, since
 writing never imports matplotlib, and one the producer's matplotlib lacks is **invalid** at the draw
 (0.25.0: 0.24 and older failed the whole panel's build with matplotlib's traceback). Overrides are applied with matplotlib
-setters before layout, so they reflow the panel. Restyling a series restyles its legend key.
+setters before layout, so they reflow the panel.
+
+**Restyling a series restyles its legend key** (by kind, 0.26.0). An entry that addresses the whole series
+— the series' part or group, or a `*` pattern that covers every member — sets the same properties on every
+artist of its key, each property its kind takes (a patch key takes `facecolor`, `edgecolor`, `color`,
+`linewidth`, `linestyle`, `alpha`, `hatch`; a line key `color`, `linewidth`, `linestyle`, `alpha`,
+`marker`, `markersize`, `markerfacecolor`, `markeredgecolor`); one its key's kind lacks is skipped, never
+an error. An entry on one member of a series (one bar, one cap) leaves the key alone; a member's own
+override still outranks its group's on that member, and the key shows the group's. By kind, as matplotlib
+3.11 draws the key: `bar`/`barh`, `hist` (its bars are the group `<axes>.bars<n>`, because matplotlib puts
+its label on the first bar alone, which is therefore one bar, `<axes>.series.<label>`), `fill_between`,
+`stackplot` and a `histtype="step"` outline have a patch key; `plot` and `step` a line; `scatter` a
+collection; `errorbar` a line, its caps and its bars (a cap's marker edge, which `errorbar` sets itself,
+follows `color` neither in the plot nor in the key); `stem` its marker line, stems and baseline as lines.
+An axes' legend and a figure's (`fig.legend`) both follow. Until 0.26.0 a bar, errorbar or stem series'
+key did not follow (matplotlib labels the container, and each bar `_nolegend_`), and one hist bar moved it.
+What a legend's key draws is not in the manifest (its entries are its texts and their `script`).
+
+**A colorbar follows its mappable** (0.26.0). A colorbar matplotlib ties to an image or a colour-mapped
+collection (`idofig.colorbar(im, …)`, `fig.colorbar(im, …)`: `imshow`, `pcolormesh`, `scatter(c=…)`,
+`contourf`) takes that mappable's `cmap`, `vmin` and `vmax` overrides: matplotlib draws its solids anew,
+and `<cbar>.solids` names the solids drawn (until 0.26.0 it named the removed ones: the manifest gave the
+old `cmap`, panel.svg lost the solids' id, and the colorbar's own override was dropped whenever the
+mappable's was applied after it). Two exceptions. The colorbar's own `cmap` override (on `<cbar>.solids`)
+wins on the colorbar — the colorbar then shows another colormap than its image, by the author's own
+choice; its range stays the mappable's. A colorbar of a separate `ScalarMappable`, which matplotlib does
+not tie to the image, cannot be known to belong to it and follows nothing: a client restyling the image
+writes the colorbar's `cmap` too.
 An entry that matches nothing is **detached**; an invalid property is **ignored** — both
 are reported in the manifest and by `status`/`check`, and neither is ever removed. A number
 must be finite (`NaN` passes every bound) and, if an integer, small enough to be a float (one

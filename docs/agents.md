@@ -89,7 +89,11 @@ box); set a surface's starting `view=` in the script and turn it later in style.
 Discover the running engine's properties with `idofig rpc props '{}'`; its role and type
 validation determines which edits work. Pick a `cmap` from `idofig colormaps` (≥ 0.25: every
 palette and colormap the project's matplotlib has, with its colours and family); a name it does not
-list is reported invalid at the build and not applied. Authors choose the figure's content and presentation;
+list is reported invalid at the build and not applied. Recolour a series on its group (`main.series.before`,
+a hist's `main.bars0`), never bar by bar: ≥ 0.26 only a whole-series write moves its legend key. A colorbar
+made from the image or collection (`idf.colorbar(im, …)`) follows that one's `cmap` (≥ 0.26): write the
+image's alone; a `cmap` on `<cbar>.solids` overrules it on the colorbar, and a colorbar of a separate
+`ScalarMappable` needs its own. Authors choose the figure's content and presentation;
 use the same operations for canvas and AI edits so both rebuild from the same source files.
 
 `idofig parts <fig> <panel>` names what you can address → edit the right file (table) →
