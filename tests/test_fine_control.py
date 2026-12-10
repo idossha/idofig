@@ -542,7 +542,8 @@ def saver(project, monkeypatch, tmp_path):
     pdir.mkdir(parents=True, exist_ok=True)
 
     def saved(fig, parts):
-        (pdir / "style.json").write_text(json.dumps({"schema": 1, "parts": parts}))
+        doc = {"schema": 1, "parts": parts}
+        (pdir / "style.json").write_text(json.dumps({**doc, "schema": S.style_schema(doc)}))
         draw.save(fig)
         out = tmp_path / "staging" / "a"
         return read(out / "panel.svg"), json.loads(read(out / "manifest.json"))
@@ -572,6 +573,23 @@ def test_an_offset_removed_between_saves_leaves_its_part_where_the_script_draws_
         again, manifest = saver(f, parts)
         assert again == plain, parts
         assert manifest["parts"]["main.xlabel"]["props"]["dx_mm"] == 0
+
+
+def test_a_legend_order_removed_between_saves_packs_the_entries_as_the_script_did(saver):
+    """0.18–0.19 forgot a legend's re-pack after a save but kept its order: a notebook that saved
+    with `order` and `ncols`, then removed `order`, still drew the entries in that order (0.20.0)."""
+    f = saver.fresh()
+    ax = f.subplots()
+    draw.name(ax, "main")
+    for label in ("one", "two", "three"):
+        ax.plot([0, 1], [0, 1], label=label)
+    ax.legend(loc="upper left")
+
+    plain, _ = saver(f, {})
+    columns, _ = saver(f, {"main.legend": {"ncols": 3}})
+    saver(f, {"main.legend": {"ncols": 3, "order": "2,0,1"}})
+    assert saver(f, {"main.legend": {"ncols": 3}})[0] == columns  # the order is gone, the columns stay
+    assert saver(f, {})[0] == plain  # and the script's packing is back
 
 
 def _annotated(f):

@@ -99,13 +99,13 @@ def _man(project, pid):
     return json.loads(read(project.panel_dir("fig-1", pid) / "manifest.json"))
 
 
-def _frames(project, pid):
+def _frames(project, pid, names=("left", "right", "main")):
     """Each named axes' background rectangle in panel.svg, (x0, y0, x1, y1) in pt: read from the
     drawing, not from the manifest idofig writes."""
     svg = read(project.panel_dir("fig-1", pid) / "panel.svg")
     out = {}
-    for name in ("left", "right", "main"):
-        m = re.search(rf'<g id="{name}"[^>]*>\s*<g id="[^"]*"[^>]*>\s*<path d="M ([\d.]+) ([\d.]+) \s*L ([\d.]+) '
+    for name in names:
+        m = re.search(rf'<g id="{re.escape(name)}"[^>]*>\s*<g id="[^"]*"[^>]*>\s*<path d="M ([\d.]+) ([\d.]+) \s*L ([\d.]+) '
                       rf'([\d.]+) \s*L ([\d.]+) ([\d.]+) \s*L ([\d.]+) ([\d.]+)', svg)
         if m:
             xs, ys = [float(v) for v in m.groups()[0::2]], [float(v) for v in m.groups()[1::2]]
@@ -320,3 +320,136 @@ def test_columns_on_an_empty_legend_change_nothing_and_fail_nothing(shapes):
     _style(shapes, "solo", main__legend={"ncols": 2})
     assert build(shapes).ok
     assert _man(shapes, "solo")["style"]["invalid"] == []
+
+
+# ----------------------------------------------------------------------------- 0.20.0: review of E3
+# What follows a re-box, an aspect-locked re-box, and limits that do not fit. Each failed on 0.19.0.
+
+BOXES = '''
+import numpy as np
+import idofig as idf
+
+p = idf.panels("img", "ins", "cb", "lim")
+ax = p["img"].subplots()
+idf.name(ax, "main")
+ax.imshow(np.arange(16).reshape(4, 4))
+ax = p["ins"].subplots()
+idf.name(ax, "main")
+ax.plot([0, 1], [0, 1])
+inset = ax.inset_axes([0.6, 0.1, 0.3, 0.3])
+idf.name(inset, "inset")
+inset.plot([0, 1], [1, 0])
+ax = p["cb"].subplots()
+idf.name(ax, "main")
+idf.colorbar(ax.pcolormesh(np.arange(16).reshape(4, 4)), ax=ax, name="bar")
+ax = p["lim"].subplots()
+idf.name(ax, "main")
+ax.plot([0, 1, 2], [1, 3, 2])
+ax.invert_xaxis()
+idf.save(p)
+'''
+
+
+@pytest.fixture
+def boxes(tmp_path, monkeypatch):
+    root = tmp_path / "proj"
+    write(root / "idofig.toml", 'journal = "nature"\n')
+    names = ("img", "ins", "cb", "lim")
+    fig = {"schema": 2, "id": "fig-1", "width": {"preset": "double"},
+           "producers": [{"id": "make", "run": ["python", "figures/fig-1/make.py"], "panels": list(names)}],
+           "panels": [{"id": n, "place": {"x": 0, "y": 70 * i, "w": 80, "h": 60}} for i, n in enumerate(names)],
+           "annotations": []}
+    write(root / "figures" / "fig-1" / "figure.json", json.dumps(fig, indent=2) + "\n")
+    write(root / "figures" / "fig-1" / "make.py", BOXES)
+    monkeypatch.chdir(root)
+    return find_project(root)
+
+
+def test_an_image_axes_re_boxed_fits_its_aspect_from_its_top_left_and_says_so(boxes):
+    assert build(boxes).ok
+    x0, y0, _, _ = _frames(boxes, "img")["main"]
+    _style(boxes, "img", main={"w_mm": 60, "h_mm": 20})
+    assert build(boxes).ok
+    got = _frames(boxes, "img")["main"]
+    # The image is 4 × 4 at an equal aspect: the largest such box inside 60 × 20 mm is 20 × 20. 0.19
+    # asked for 60 × 20 and matplotlib drew 20 × 20 centred, 20 mm right of the corner.
+    assert got == pytest.approx((x0, y0, x0 + 20 * PT_PER_MM, y0 + 20 * PT_PER_MM), abs=0.01)
+    assert any(w.startswith("main: w_mm × h_mm 60.00 × 20.00 drawn 20.00 × 20.00 mm") for w in _man(boxes, "img")["warnings"])
+    _style(boxes, "img", main={"w_mm": 30, "h_mm": None})  # one alone: the other follows the aspect
+    assert build(boxes).ok
+    assert _frames(boxes, "img")["main"] == pytest.approx((x0, y0, x0 + 30 * PT_PER_MM, y0 + 30 * PT_PER_MM), abs=0.01)
+    assert not any("drawn" in w for w in _man(boxes, "img")["warnings"])
+
+
+def test_a_moved_inset_keeps_its_place_and_proportion_in_its_re_boxed_host(boxes):
+    _style(boxes, "ins", main={"w_mm": 40, "h_mm": 30})
+    assert build(boxes).ok
+    ref = _frames(boxes, "ins", ("inset",))["inset"]  # unmoved: matplotlib's own locator places it
+    _style(boxes, "ins", inset={"dx_mm": 1})  # moved: off its locator, 0.19 left it at its old place
+    assert build(boxes).ok
+    got = _frames(boxes, "ins", ("inset",))["inset"]
+    assert got == pytest.approx((ref[0] + PT_PER_MM, ref[1], ref[2] + PT_PER_MM, ref[3]), abs=0.01)
+
+
+def test_a_colorbar_follows_its_re_boxed_axes_with_its_gap_and_length(boxes):
+    assert build(boxes).ok
+    names = ("main", "cbar.bar")
+    m0, c0 = (_frames(boxes, "cb", names)[n] for n in names)
+    _style(boxes, "cb", main={"w_mm": 40, "h_mm": 30})
+    assert build(boxes).ok
+    m1, c1 = (_frames(boxes, "cb", names)[n] for n in names)
+    assert (m1[2] - m1[0], m1[3] - m1[1]) == pytest.approx((40 * PT_PER_MM, 30 * PT_PER_MM), abs=0.01)
+    assert c1[0] - m1[2] == pytest.approx(c0[0] - m0[2], abs=0.01)  # its gap (0.19: overlapped, or left behind)
+    assert (c1[1], c1[3]) == pytest.approx((m1[1], m1[3]), abs=0.01)  # as long as the axes' side, as it was
+    assert (c0[1], c0[3]) == pytest.approx((m0[1], m0[3]), abs=0.01)
+    # matplotlib draws a colorbar `aspect` (20, Figure.colorbar's default) times as long as thick
+    for c in (c0, c1):
+        assert (c[3] - c[1]) / (c[2] - c[0]) == pytest.approx(20, abs=0.01)
+
+
+def test_limits_that_cross_are_refused_or_reported_and_an_inverted_axis_keeps_its_direction(boxes):
+    import matplotlib.pyplot as plt
+
+    path = boxes.panel_dir("fig-1", "lim") / "style.json"
+    with pytest.raises(SpecError, match=r"xmin \(2\) must be below xmax \(1\)"):
+        S.update_style(path, "main", {"xmin": 2, "xmax": 1})  # 0.19 inverted the axis without a word
+    _style(boxes, "lim", main={"ymin": 5})  # past the script's ymax (3.1): reported, not applied
+    assert build(boxes).ok
+    man = _man(boxes, "lim")
+    assert [i["prop"] for i in man["style"]["invalid"]] == ["ymin"] and "set ymax too" in man["style"]["invalid"][0]["reason"]
+    ylim = man["axes"]["main"]["ylim"]
+    assert ylim[0] < ylim[1] < 5
+    # xmin is the lowest value shown, on the side the script's inverted axis puts it (the right);
+    # the expectation is matplotlib's own `set_xlim(right=…)` on the same drawing.
+    _style(boxes, "lim", main={"ymin": None, "xmin": 0.5})
+    assert build(boxes).ok
+    f, ax = plt.subplots()
+    ax.plot([0, 1, 2], [1, 3, 2])
+    ax.invert_xaxis()
+    ax.set_xlim(right=0.5)
+    want = ax.get_xlim()
+    plt.close(f)
+    assert _man(boxes, "lim")["axes"]["main"]["xlim"] == pytest.approx(want, abs=1e-3)
+
+
+def test_reshaped_boxes_built_by_idofig_equal_a_direct_run_byte_for_byte(boxes):
+    _style(boxes, "img", main={"w_mm": 60, "h_mm": 20})
+    _style(boxes, "ins", main={"w_mm": 40, "h_mm": 30}, inset={"dx_mm": 1})
+    _style(boxes, "cb", main={"w_mm": 40})
+    _style(boxes, "lim", main={"xmin": 0.5, "ymin": 9})
+    assert build(boxes).ok
+    d = boxes.figure_dir("fig-1")
+    built = {p.relative_to(d).as_posix(): p.read_bytes() for p in d.rglob("*") if p.is_file()}
+    env = {k: v for k, v in os.environ.items() if k != "MPLBACKEND"}
+    subprocess.run([sys.executable, "figures/fig-1/make.py"], cwd=boxes.root, check=True, env=env)
+    assert {p.relative_to(d).as_posix(): p.read_bytes() for p in d.rglob("*") if p.is_file()} == built
+
+
+def test_a_style_json_using_a_newer_key_under_an_older_schema_is_refused_naming_the_fix(tmp_path):
+    path = tmp_path / "style.json"
+    path.write_text(json.dumps({"schema": 1, "parts": {"main": {"w_mm": 40}, "main.legend": {"ncols": 2}}}))
+    with pytest.raises(SpecError, match=r'schema is 1, but the file uses a key of schema 3 \(main.legend.ncols, '
+                                        r'main.w_mm\): set "schema": 3'):
+        S.load_style(path)  # 0.19 read it, and 0.4–0.17 drew it unshaped, fresh
+    path.write_text(json.dumps({"schema": 1, "trim": True, "parts": {}}))
+    assert any('set "schema": 2' in x for x in S.validate_style(json.loads(read(path))))

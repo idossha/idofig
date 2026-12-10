@@ -66,8 +66,10 @@ LOCK_SCHEMA = 1
 # with any of them is drawn otherwise with no input changed (and only a rebuild gives a canvas
 # their names). 8, 0.15.0: a line of at most 64 points lists its drawn `vertices` in the manifest
 # (where a canvas puts a handle on each): every panel with such a line has another manifest with
-# no input changed.
-RENDER = 8
+# no input changed. 9, 0.20.0: a re-boxed axes of fixed aspect is drawn from its top-left corner, a
+# moved inset and a colorbar follow a re-boxed axes, and a limit is the lowest/highest value shown:
+# a panel with any of them is drawn otherwise with no input changed.
+RENDER = 9
 
 
 def drawn_under(manifest: dict) -> int:

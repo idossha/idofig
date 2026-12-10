@@ -4,6 +4,49 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.20.0] — unreleased
+
+### Changed
+
+- **Undoing a move or copy never silently throws away later work.** If a file the move or copy wrote
+  has been edited since, the undo now refuses and names each changed file; an editor sends
+  `restore {files, overwrite: true}` to put the files back anyway, and the answer lists what it
+  replaced (`overwritten`). An undo is offered for a week, or until 64 newer moves and copies.
+  Before, an old undo could roll a figure back past later edits without a word.
+- **Resizing an image or other fixed-aspect subplot keeps its top-left corner.** It now grows to the
+  largest box of its aspect inside the size asked (or, given one side, to that side), and the panel's
+  warnings say the size actually drawn so an editor can show the real box. Before, it was shrunk and
+  shifted to the centre of the box asked.
+- **An inset and a subplot's own colorbar follow it when it is resized.** A moved inset keeps its
+  place and proportion inside the resized subplot, and a colorbar keeps its gap beside it and matches
+  its side; before, the inset was left behind and a grown subplot ran under its colorbar. A colorbar
+  shared by several subplots, and a colorbar of a subplot that is only moved, stay where they were.
+- **Axis limits show the range asked, never a reversed one.** `xmin`/`ymin` is the lowest value shown
+  and `xmax`/`ymax` the highest, on the side the script's axis puts them, so an inverted axis stays
+  inverted. A low limit at or above the high one is refused when written, and one that crosses the
+  script's own other limit is reported and not applied. Before, either flipped the axis silently.
+- **Moving or copying a panel reads the script, not its text.** A comment, a docstring, a variable
+  called `figure` or a category label equal to the figure's id no longer blocks a copy; a path into
+  the old figure's folder built with an f-string, `+` or `/`, a dynamic import, a `sys.path` change
+  and `**kwargs` passed to idofig now do, and every refusal names its line and what to change.
+- **Joining a copy already in the figure says what size it replaced** (`joined` in the answer), and a
+  copy whose other panels are drawn at other sizes is no longer joined: the panel brings its own.
+- Every panel is rebuilt once after updating (its drawing may change for the reasons above).
+
+### Fixed
+
+- **A panel re-added beside a producer whose panels were all removed runs directly again.**
+  `python make.py` no longer stops on two producers of one script when one places nothing, and
+  `idofig add-panel --script` reuses the kept producer, so the panel is drawn instead of discarded.
+- **Restoring a single file reaches only real figures and panels.** It no longer creates folders and
+  a style.json for a figure or panel that does not exist, and never deletes a removed panel's kept style.
+- **A legend's columns and order last one save,** so a notebook that removes `order` and saves the
+  same figure again draws the script's order.
+- **A style.json that uses a newer key under an older schema number is refused, naming the fix**
+  (`set "schema": 3`), instead of being drawn unshaped by older idofig releases.
+- **A figure folder that is a link outside the project is refused before a move or copy writes
+  anything,** instead of writing there and then refusing the undo.
+
 ## [0.19.0] — unreleased
 
 ### Changed

@@ -932,6 +932,11 @@ def validate_style(doc: Any) -> list[str]:
     p: list[str] = []
     if doc.get("schema") not in (1, 2, 3):
         p.append("schema must be 1, 2 or 3")
+    elif doc["schema"] < (need := style_schema(doc)):
+        # A hand-written or restored file using a newer key under an older number: the idofig that
+        # number promises to (0.4–0.17 for 1 or 2) would draw it unshaped and call it fresh.
+        p.append(f"schema is {doc['schema']}, but the file uses a key of schema {need} "
+                 f"({', '.join(_schema_keys(doc, need))}): set \"schema\": {need}")
     p += _panel_style_problems(doc)
     parts = doc.get("parts", {})
     if not isinstance(parts, dict):
@@ -955,6 +960,14 @@ def validate_style(doc: Any) -> list[str]:
                 # manifest names): `dx_mm=nan` on a wildcard reached the file, and every workspace
                 # reply carried a NaN JSON.parse rejects; a 400-digit int came back as null.
                 p.append(f"parts[{name!r}].{k} must be a finite number")
+        for lo, hi in (("xmin", "xmax"), ("ymin", "ymax")):
+            # A view's low and high data values (0.20.0); 0.18–0.19 passed xmin > xmax to set_xlim,
+            # which inverted the axis without a word. The direction is the script's (invert_xaxis).
+            a, b = props.get(lo), props.get(hi)
+            if is_finite_number(a) and is_finite_number(b) and not isinstance(a, bool) and not isinstance(b, bool) \
+                    and a >= b:
+                p.append(f"parts[{name!r}].{lo} ({a:g}) must be below {hi} ({b:g}): they are the lowest and highest "
+                         "value shown; an axis runs the way the script draws it (reverse it there, ax.invert_xaxis())")
     return p
 
 
@@ -988,6 +1001,16 @@ def style_schema(doc: dict) -> int:
             or (isinstance(doc.get("layout"), dict) and any(k in doc["layout"] for k in RATIO_KEYS))):
         return 3
     return 2 if any(k in doc for k in PANEL_STYLE_KEYS) else 1
+
+
+def _schema_keys(doc: dict, schema: int) -> list[str]:
+    """The keys that make ``doc`` need ``schema`` (2 or 3), for the message that names them."""
+    parts = doc.get("parts") if isinstance(doc.get("parts"), dict) else {}
+    lay = doc.get("layout") if isinstance(doc.get("layout"), dict) else {}
+    if schema == 3:
+        return sorted({f"{n}.{k}" for n, pr in parts.items() if isinstance(pr, dict) for k in SCHEMA_3_PROPS & set(pr)}
+                      | {f"layout.{k}" for k in RATIO_KEYS if k in lay})
+    return sorted(k for k in PANEL_STYLE_KEYS if k in doc)
 
 
 def update_panel_style(path: Path | str, props: dict) -> tuple[dict, dict]:

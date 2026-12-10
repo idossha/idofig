@@ -313,15 +313,40 @@ def test_the_undo_puts_both_figures_back_in_one_step_and_refuses_after_another_w
                                                "figures/fig-2/panels/a/style.json", "figures/fig-2/make.py"]
     stale = [dict(u) for u in res["undo"]]
     S.update_figure(project.figure_json("fig-2"), [{"op": "place", "panel": "a", "x": 3}])
-    with pytest.raises(IdofigError, match="figure.json changed since this edit"):
+    with pytest.raises(T.UndoConflict, match="figures/fig-2/figure.json changed since this edit") as err:
         T.restore_files(project, stale)
+    assert err.value.changed == ["figures/fig-2/figure.json"]
     assert (project.figure_dir("fig-2") / "make.py").is_file()  # refused whole: nothing undone
-    fresh = [dict(u, expect_sha=sha256_file(project.root / u["path"])) for u in stale]  # the caller accepts the loss
-    assert T.restore_files(project, fresh) == ["fig-1", "fig-2"]
+    # 0.18–0.19 took the old undo re-sent with each file's current sha and rolled the later edit back
+    # silently: the engine compares the sha it recorded, so a changed sha makes it no undo it issued.
+    fresh = [dict(u, expect_sha=sha256_file(project.root / u["path"])) for u in stale]
+    with pytest.raises(IdofigError, match="not an undo this project's idofig issued"):
+        T.restore_files(project, fresh)
+    # Losing the later edit is the caller's explicit choice, and the answer names what it replaced.
+    assert T.restore_files(project, stale, overwrite=True) == (["fig-1", "fig-2"], ["figures/fig-2/figure.json"])
     assert {f: _files(project.figure_dir(f)) for f in ("fig-1", "fig-2")} == before
     assert not project.panel_dir("fig-2", "a").exists()  # no empty panels/a/ is left behind
     with pytest.raises(IdofigError, match="was used already"):  # one undo, once
-        T.restore_files(project, fresh)
+        T.restore_files(project, stale, overwrite=True)
+
+
+def test_an_unchanged_undo_restores_and_records_neither_pile_up_nor_outlive_a_week(project):
+    _new_figure(project)
+    res = T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")
+    assert T.restore_files(project, res["undo"]) == (["fig-2"], [])
+    d = project.state_dir / "undo"
+    assert list(d.glob("*.json")) == []  # used up
+    undos = [T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2", new_id=f"c{i}")["undo"]
+             for i in range(T.UNDO_KEPT + 2)]
+    assert len(list(d.glob("*.json"))) == T.UNDO_KEPT
+    with pytest.raises(IdofigError, match="older than the 64 newest"):
+        T.restore_files(project, undos[0], overwrite=True)
+    week = T.UNDO_MAX_AGE_S + 60
+    for rec in d.glob("*.json"):
+        os.utime(rec, (rec.stat().st_atime - week, rec.stat().st_mtime - week))
+    with pytest.raises(IdofigError, match="a week"):
+        T.restore_files(project, undos[-1])
+    assert list(d.glob("*.json")) == []  # an expired record is deleted when the store is next read
 
 
 def test_serve_and_the_cli_reach_the_same_transfer_and_restore(project):
@@ -333,7 +358,8 @@ def test_serve_and_the_cli_reach_the_same_transfer_and_restore(project):
     assert reply["id"] == "a" and set(reply["compose"]) == {"fig-1", "fig-2"}
     srv.out = io.StringIO()
     srv.dispatch({"jsonrpc": "2.0", "id": 2, "method": "restore", "params": {"files": reply["undo"]}})
-    assert json.loads(srv.out.getvalue().splitlines()[-1])["result"]["restored"][0] == "figures/fig-2/figure.json"
+    restored = json.loads(srv.out.getvalue().splitlines()[-1])["result"]
+    assert restored["restored"][0] == "figures/fig-2/figure.json" and restored["overwritten"] == []
     assert _doc(project, "fig-2")["panels"] == []
     assert cli(["transfer", "fig-1", "b", "--copy", "--to", "fig-2", "--id", "bee"]) == 0
     assert S.panel_entry(_doc(project, "fig-2"), "bee")["draws"] == "b"
@@ -486,9 +512,9 @@ GOOD_ROOT = "from pathlib import Path\nROOT = Path(__file__).resolve().parents[2
     ('from pathlib import Path\nX = (Path(__file__).parent / "data.csv")\n', "reads from its own directory"),
     ("import os\nHERE = os.path.dirname(__file__)\n", "uses __file__ in a way idofig cannot follow"),
     ("import sys\nHERE = sys.argv[0]\n", r"reads sys\.argv\[0\]"),
-    ('FID = "x"\nfigure = FID\n', "names its figure"),
+    ('FID = "x"\nimport idofig\nidofig.save(None, figure=FID) if False else None\n', "names its figure"),
     ('KW = {}\nimport idofig\nidofig.panels(**KW) if False else None\n', "names its figure"),
-    ('WHERE = "fig-1"\n', "names its figure"),
+    ('WHERE = "figures/fig-1/data.csv"\n', "reads a path in figures/fig-1/"),
     ("import helpers\n", "module helpers"),
     ("from . import helpers\n", r"reads module \. beside it"),
 ])
@@ -558,3 +584,141 @@ def test_a_second_panel_of_one_script_joins_the_copy_already_there(project):
         fh.write("# edited\n")
     third = T.transfer_panel(project, "fig-1", "b", mode="copy", to="fig-2", new_id="b3")
     assert third["script"] == "figures/fig-2/make-2.py"
+
+
+# ----------------------------------------------------------------------------- 0.20.0: review of E3
+# Each test below failed on 0.19.0 (2f067a9); the comment says how.
+
+
+def _rpc(srv, method, params):
+    srv.out = io.StringIO()
+    srv.dispatch({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    return json.loads(srv.out.getvalue().splitlines()[-1])
+
+
+def test_a_stale_transfer_undo_through_the_server_names_the_changed_files_and_overwrite_is_reported(project):
+    _new_figure(project)
+    srv = Server(project, out=io.StringIO())
+    undo = _rpc(srv, "transfer_panel", {"figure": "fig-1", "panel": "a", "mode": "copy", "to": "fig-2"})["result"]["undo"]
+    S.update_figure(project.figure_json("fig-2"), [{"op": "place", "panel": "a", "y": 9}])
+    err = _rpc(srv, "restore", {"files": undo})["error"]
+    assert err["data"]["changed"] == ["figures/fig-2/figure.json"] and "overwrite: true" in err["message"]
+    assert S.panel_entry(_doc(project, "fig-2"), "a")["place"]["y"] == 9  # nothing restored
+    done = _rpc(srv, "restore", {"files": undo, "overwrite": True})["result"]
+    assert done["overwritten"] == ["figures/fig-2/figure.json"] and _doc(project, "fig-2")["panels"] == []
+
+
+def test_single_file_restore_reaches_only_real_figures_and_panels(project):
+    srv = Server(project, out=io.StringIO())
+    style = '{"schema": 1, "parts": {"main.title": {"color": "#cc0000"}}}'
+    for path in ["figures/Zz/panels/!!/style.json", "figures/fig-9/panels/a/style.json",
+                 "figures/fig-1/panels/zz/style.json", "figures/fig-9/figure.json"]:
+        err = _rpc(srv, "restore", {"path": path, "text": style, "expect_sha": None})
+        assert "error" in err, path  # 0.19 made each, parent directories and all
+    assert sorted(p.name for p in project.figures_dir.iterdir()) == ["fig-1"]
+    assert not project.panel_dir("fig-1", "zz").exists()
+    # Undoing a panel's first style edit deletes its style.json: kept, for a panel the figure has.
+    path = project.panel_dir("fig-1", "a") / "style.json"
+    res = srv.m_update_style(1, "fig-1", "a", "main.title", {"color": "#cc0000"})
+    assert _rpc(srv, "restore", {"path": res["path"], "text": None, "expect_sha": res["after_sha"]})["result"]
+    assert not path.exists()
+    # A removed panel's kept style.json: put back what it held, never deleted.
+    srv.m_update_style(1, "fig-1", "b", "main.title", {"color": "#cc0000"})
+    S.update_figure(project.figure_json("fig-1"), [{"op": "panel.remove", "id": "b"}])
+    kept = project.panel_dir("fig-1", "b") / "style.json"
+    sha = sha256_file(kept)
+    assert "no panel 'b'" in _rpc(srv, "restore", {"path": "figures/fig-1/panels/b/style.json", "text": None,
+                                                   "expect_sha": sha})["error"]["message"]
+    assert kept.is_file()
+    assert _rpc(srv, "restore", {"path": "figures/fig-1/panels/b/style.json", "text": style, "expect_sha": sha})["result"]
+
+
+def test_a_figure_linked_outside_the_project_is_refused_before_anything_is_written(project, tmp_path):
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (project.figures_dir / "fig-2").symlink_to(outside)
+    _new_figure(project)  # written through the link
+    before = _files(outside)
+    with pytest.raises(IdofigError, match="outside this project's figures"):
+        T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")  # 0.19 wrote, and its undo was refused
+    assert _files(outside) == before
+
+
+def _direct_run(project, fid="fig-1"):
+    env = {k: v for k, v in os.environ.items() if k not in {"MPLBACKEND", "IDOFIG_PRODUCER"}}
+    return subprocess.run([sys.executable, f"figures/{fid}/make.py"], cwd=project.root, env=env,
+                          capture_output=True, text=True)
+
+
+def test_a_kept_empty_producer_is_reused_by_add_panel_and_ignored_by_a_direct_run(project):
+    from idofig.scaffold import add_panel
+
+    S.update_figure(project.figure_json("fig-1"), [{"op": "panel.remove", "id": "b"},
+                                                   {"op": "panel.remove", "id": "a"}])
+    add_panel(project, "fig-1", "a", script="figures/fig-1/make.py")
+    pr = _doc(project)["producers"]
+    # 0.19 joined it by producer.set: `a` was both placed and unplaced, drawn and discarded
+    assert pr == [{**pr[0], "panels": ["a"], "unplaced": {"b": {"w": 88, "h": 60}}}] and len(pr) == 1
+    # A second producer of the same script (an agent's producer.set) beside the kept empty one.
+    S.update_figure(project.figure_json("fig-1"), [
+        {"op": "panel.remove", "id": "a"},
+        {"op": "panel.add", "id": "b", "place": {"x": 92, "y": 0, "w": 88, "h": 60}},
+        {"op": "producer.set", "id": "again", "run": ["python", "figures/fig-1/make.py"], "panels": ["b"],
+         "unplaced": {"a": {"w": 88, "h": 60}}}])
+    assert build(project).ok
+    built = _files(project.figure_dir("fig-1"))
+    run = _direct_run(project)
+    assert run.returncode == 0, run.stderr  # 0.19: "producers make, again … all run figures/fig-1/make.py"
+    assert _files(project.figure_dir("fig-1")) == built
+
+
+def test_joining_a_copy_says_what_size_it_replaced_and_a_copy_drawing_its_siblings_otherwise_is_no_twin(project):
+    _new_figure(project)
+    first = T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")
+    assert first["joined"] is None
+    S.update_figure(project.figure_json("fig-1"), [{"op": "place", "panel": "b", "w": 70}])
+    second = T.transfer_panel(project, "fig-1", "b", mode="copy", to="fig-2", place={"x": 92})
+    # 0.19 dropped the copy's record of b (88 × 60) without a word: b is drawn at its place now
+    assert second["joined"] == {"producer": "make", "unplaced_was": {"w": 88, "h": 60}}
+    assert S.panel_entry(_doc(project, "fig-2"), "b")["place"]["w"] == 70
+    # A's a is resized: B's copy draws a at 88, so b drawn there is not what A's script draws for it.
+    S.update_figure(project.figure_json("fig-2"), [{"op": "panel.remove", "id": "b"}])
+    S.update_figure(project.figure_json("fig-1"), [{"op": "place", "panel": "a", "w": 60}])
+    third = T.transfer_panel(project, "fig-1", "b", mode="copy", to="fig-2", new_id="b3")
+    assert third["joined"] is None and third["script"] == "figures/fig-2/make-2.py"
+
+
+TRAVELS = '''"""Reads nothing beside __file__ or sys.argv[0]; figure = fig-1 in a docstring."""
+# figure = "fig-1", Path(__file__).parent / "x.csv"
+import sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "code"))
+figure = 3  # a variable that is merely called figure
+LABELS = ["fig-1", "a"]  # category labels equal to ids
+'''
+
+
+def test_comments_docstrings_and_plain_strings_never_refuse_a_copy(project):
+    write(project.figure_dir("fig-1") / "make.py", TRAVELS + PRODUCER.format(panels=("a", "b")))
+    _new_figure(project)
+    assert T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")["script"] == "figures/fig-2/make.py"
+
+
+@pytest.mark.parametrize("line, message", [
+    ('FID = "fig-1"\nX = f"figures/{FID}/x.csv"', "line 2: builds a path into figures/"),
+    ('X = "figures/fig-1/" + "x.csv"', "line 1: reads a path in figures/fig-1/"),
+    ('from pathlib import Path\nFID = "fig-1"\nX = Path("figures") / FID / "x.csv"', "line 3: builds a path into"),
+    ('import importlib\nH = importlib.import_module("helpers")', "line 2: imports helpers by name beside it"),
+    ('import runpy\nif False: runpy.run_path("x.py")', r"line 2: runs code from a file \(runpy.run_path\)"),
+    ('import sys, os\nsys.path.insert(0, os.getcwd())', "line 2: adds to sys.path"),
+    ('import idofig as idf\nKW = {}\nif False: idf.panels(sorted(["a"]), **KW)', "line 3: names its figure"),
+    ('import os\nos.environ["IDOFIG_FIGURE"] = "fig-1"', "line 2: sets or reads IDOFIG_FIGURE"),
+])
+def test_paths_into_the_figure_dynamic_imports_and_splats_are_refused_by_line(project, line, message):
+    write(project.figure_dir("fig-1") / "helpers.py", "X = 1\n")
+    write(project.figure_dir("fig-1") / "make.py", line + "\n" + PRODUCER.format(panels=("a", "b")))
+    _new_figure(project)
+    with pytest.raises(IdofigError, match=message):
+        T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")
+    assert sorted(_files(project.figure_dir("fig-2"))) == ["figure.json"]

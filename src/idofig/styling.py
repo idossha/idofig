@@ -300,9 +300,11 @@ def _set(artist: Any, kind: str, key: str, value: Any) -> None:
             setattr(artist, f"_idofig_{key}", float(value))
         elif key in P.LIMITS:
             # A view, set before the layout so tick labels are laid out for it; on a shared axis
-            # the limit is the share group's (matplotlib sets every sibling).
-            {"xmin": lambda v: artist.set_xlim(left=v), "xmax": lambda v: artist.set_xlim(right=v),
-             "ymin": lambda v: artist.set_ylim(bottom=v), "ymax": lambda v: artist.set_ylim(top=v)}[key](value)
+            # the limit is the share group's (matplotlib sets every sibling). `xmin` is the lowest
+            # value shown, on whichever side the script's axis puts it (an inverted one: the right).
+            lim = artist.get_xlim() if key[0] == "x" else artist.get_ylim()
+            first = (key[1:] == "min") != (lim[0] > lim[1])  # the bound matplotlib calls left/bottom
+            (artist.set_xlim if key[0] == "x" else artist.set_ylim)(*((value, None) if first else (None, value)))
             artist.__dict__.setdefault("_idofig_limits", {})[key] = value
         else:
             {"facecolor": artist.set_facecolor, "visible": artist.set_visible}[key](value)
@@ -341,7 +343,8 @@ def _legend_entries(legend) -> list:
     applied at every save turned the entries again each time."""
     entries = legend.__dict__.get("_idofig_entries")
     if entries is None:
-        entries = [e for column in legend._legend_handle_box.get_children() for e in column.get_children()]
+        legend._idofig_columns = list(legend._legend_handle_box.get_children())  # the script's packing
+        entries = [e for column in legend._idofig_columns for e in column.get_children()]
         legend._idofig_entries = entries
         legend._idofig_script_ncols = legend._ncols
     return entries
@@ -374,17 +377,27 @@ def _repack_legend(legend) -> None:
             c.set_figure(figure)
 
 
-def late_problem(artist: Any, kind: str, key: str, value: Any) -> str | None:
+def late_problem(artist: Any, kind: str, key: str, value: Any, entry: dict | None = None) -> str | None:
     """Why a value valid on its own does not fit the part as the script drew it (known only at
-    the draw), or None: reported as invalid, kept in the file, applied to nothing."""
+    the draw), or None: reported as invalid, kept in the file, applied to nothing. ``entry`` is
+    the rest of the style entry being applied (a limit's other bound may be in it)."""
     if kind == "legend" and key == "order":
         n = len(_legend_entries(artist))
         if sorted(_order(value)) != list(range(n)):
             return f"order must list each of the legend's {n} entries once, 0 to {n - 1} (got {value!r})"
-    if kind == "axes" and key in P.LIMITS and value <= 0:
+    if kind == "axes" and key in P.LIMITS:
         scale = artist.get_xscale() if key[0] == "x" else artist.get_yscale()
-        if scale == "log":
+        if scale == "log" and value <= 0:
             return f"{key} must be positive on a log axis (got {value:g})"
+        # The other bound: the same entry's, else the one drawn now (the script's, or an earlier
+        # entry's). Applied regardless, a pair that crossed inverted the axis without a word.
+        other = key[0] + ("max" if key.endswith("min") else "min")
+        lim = sorted(artist.get_xlim() if key[0] == "x" else artist.get_ylim())
+        bound = (entry or {}).get(other, lim[1] if other.endswith("max") else lim[0])
+        lo, hi = (value, bound) if key.endswith("min") else (bound, value)
+        if not lo < hi:
+            return (f"{key} {value:g} is not {'below' if key.endswith('min') else 'above'} the axis' {other} "
+                    f"{bound:g}: set {other} too (the view would be empty or reversed)")
     return None
 
 
@@ -528,7 +541,7 @@ def apply(table: PartTable, style: dict, report: StyleReport, *, final: bool) ->
                     if key not in base and key in current:
                         was = earlier.get(key)  # (the script's value, the value set) at an earlier save
                         base[key] = was[0] if was and was[1] == current[key] else current[key]
-                    if why := late_problem(artist, kind, key, value):
+                    if why := late_problem(artist, kind, key, value, good):
                         entry = {"part": pattern, "prop": key, "reason": why}
                         if entry not in report.invalid:
                             report.invalid.append(entry)
@@ -562,38 +575,88 @@ def offsets(table: PartTable) -> list[tuple[Any, float, float]]:
 def forget_offsets(table: PartTable) -> None:
     """Drop the offsets ``apply`` recorded, once the save that moved them is written: an entry
     removed from style.json (or set to 0) before the next save leaves its part where the
-    script draws it."""
+    script draws it, and a legend packed as the script packed it."""
     for part in table.parts.values():
         for artist in part.artists:
-            for key in (*_MOVES, *P.AXES_SIZE, P.VERTICES, "script_xy", "vertex_keys", "vertex_count", "limits"):
+            if "_idofig_columns" in vars(artist):
+                # A re-packed legend goes back to the script's columns (0.20.0): kept, an `order`
+                # removed from style.json before the next save of the same figure (a notebook)
+                # still ordered the entries, and a later `ncols` re-packed them in that order.
+                artist._legend_handle_box._children = artist._idofig_columns
+                artist._ncols = artist._idofig_script_ncols
+            for key in (*_MOVES, *P.AXES_SIZE, *P.LEGEND_SHAPE, P.VERTICES, "script_xy", "vertex_keys",
+                        "vertex_count", "limits", "columns", "entries", "script_ncols"):
                 vars(artist).pop(f"_idofig_{key}", None)
 
 
-def apply_offsets(fig, moves: list[tuple[Any, float, float]], undo: Undo) -> None:
+def apply_offsets(fig, moves: list[tuple[Any, float, float]], undo: Undo) -> list[tuple[Any, tuple, tuple]]:
     """Move each part by its offset (mm, y down) on a figure a save has just laid out, its
     layout frozen first: applied before the layout, a constrained layout absorbed the move (a
     3 pt xlabel nudge shrank the axes instead). A move is a translation evaluated at draw
-    time, in the drawing's own dpi."""
+    time, in the drawing's own dpi. Returns ``(axes, (w, h) asked, (w, h) drawn)`` in mm for each
+    re-boxed axes whose fixed aspect drew it at another size than asked."""
     _freeze(fig, undo)
     moved_axes: set[int] = set()
-    # A moved inset is taken off its locator (`_move_axes`), which is what made it follow its
-    # host: it takes its hosts' moves too, or a host moved in the same save left it behind.
-    hosts, by_axes = host_axes(fig), {id(a): (dx, dy) for a, dx, dy in moves if isinstance(a, Axes)}
+    hosts = host_axes(fig)
+    by_axes = {id(a): (a, dx, dy) for a, dx, dy in moves if isinstance(a, Axes)}
+    reboxed = {k for k, (a, _, _) in by_axes.items() if any(getattr(a, f"_idofig_{s}", None) for s in P.AXES_SIZE)}
+    # A colorbar made for one re-boxed axes follows it (0.20.0): it is a separate axes the frozen
+    # layout left where it was, and a grown axes ran under it.
+    followers = {}
+    for cax in all_axes(fig):
+        info = getattr(cax, "_colorbar_info", None) or {}
+        parents = info.get("parents") or []
+        if len(parents) == 1 and id(parents[0]) in reboxed and id(cax) not in hosts:
+            followers[id(cax)] = (parents[0], info.get("location", "right"))
+            by_axes.setdefault(id(cax), (cax, 0.0, 0.0))
+    # Where the save drew each axes involved, read before any locator is set aside: without one,
+    # `get_position` goes back to the box the axes was made with (an inset moved 3 mm landed 7 mm
+    # away at another size, 0.14.0).
+    involved = set(by_axes)
+    for k in list(involved):
+        ax = by_axes[k][0]
+        while (h := hosts.get(id(ax))) is not None:
+            involved.add(id(h))
+            ax = h
+    lookup = {id(ax): ax for ax in all_axes(fig)}
+    involved |= {id(p) for p, _ in followers.values()}
+    drawn = {k: lookup[k].get_position() for k in involved if k in lookup}
+    w_in, h_in = fig.get_size_inches()
+    final: dict[int, Bbox] = {}
+    fitted: list[tuple[Any, tuple, tuple]] = []
 
-    def with_hosts(artist, dx: float, dy: float) -> tuple[Any, float, float]:
-        host = hosts.get(id(artist))
-        while host is not None:
-            hx, hy = by_axes.get(id(host), (0.0, 0.0))
-            dx, dy, host = dx + hx, dy + hy, hosts.get(id(host))
-        return artist, dx, dy
+    def box_of(ax) -> Bbox:
+        if id(ax) in final:
+            return final[id(ax)]
+        box = drawn[id(ax)]
+        host = hosts.get(id(ax))
+        if host is not None:
+            # A moved inset is taken off its locator, which is what made it follow its host: it
+            # keeps its place and proportion in the host's frame as drawn after the host's own
+            # move and re-box (as its locator places an inset that is not moved).
+            box = _map_box(box, drawn[id(host)], box_of(host))
+        elif id(ax) in followers:
+            parent, loc = followers[id(ax)]
+            box = _follow(box, drawn[id(parent)], box_of(parent), loc)
+        _, dx, dy = by_axes.get(id(ax), (ax, 0.0, 0.0))
+        box = box.translated(dx / MM_PER_IN / w_in, -dy / MM_PER_IN / h_in)
+        w_mm, h_mm = getattr(ax, "_idofig_w_mm", None), getattr(ax, "_idofig_h_mm", None)
+        if w_mm or h_mm:
+            box = _rebox(ax, box, w_mm, h_mm, w_in, h_in)
+            got = (box.width * w_in * MM_PER_IN, box.height * h_in * MM_PER_IN)
+            asked = (w_mm or got[0], h_mm or got[1])
+            if any(abs(g - a) > 0.005 for g, a in zip(got, asked)):
+                fitted.append((ax, asked, got))
+        final[id(ax)] = box
+        return box
 
-    moves = [with_hosts(*m) if isinstance(m[0], Axes) else m for m in moves]
+    moves = [m for m in moves if not isinstance(m[0], Axes)] + list(by_axes.values())
     # Axes first: a moved legend's anchor is read where its axes already is.
     for artist, dx, dy in sorted(moves, key=lambda m: not isinstance(m[0], Axes)):
         dx_in, dy_in = dx / MM_PER_IN, -dy / MM_PER_IN
         shift = ScaledTranslation(dx_in, dy_in, fig.dpi_scale_trans)
         if isinstance(artist, Axes):
-            _move_axes(artist, dx_in, dy_in, fig, undo, moved_axes)
+            _move_axes(artist, box_of(artist), undo, moved_axes)
         elif isinstance(artist, Legend):
             # Its anchor box moves, keeping its `loc`, padding and size: pinned by a corner to a
             # zero-size box, a mode="expand" legend collapsed to 0 mm, and one measured by the
@@ -613,38 +676,75 @@ def apply_offsets(fig, moves: list[tuple[Any, float, float]], undo: Undo) -> Non
         else:
             undo.keep(artist, "_transform", "_transformSet")
             artist.set_transform(artist.get_transform() + shift)
+    return fitted
 
 
-def _move_axes(ax, dx_in: float, dy_in: float, fig, undo: Undo, moved: set[int]) -> None:
-    """Move an axes' box, and so everything drawn in it (its labels, ticks, title, legend, images,
-    texts, annotations: all are placed from the box), as the save laid it out. Its twins share
-    the box and move with it, once. `_set_position`, not `set_position`: that one takes the axes
-    out of any later layout, and a notebook's next save left it where this save moved it. A
-    locator (an inset, a colorbar made from `ax=`) places the box anew at every draw, so it is
+def _map_box(box: Bbox, old: Bbox, new: Bbox) -> Bbox:
+    """``box``, at the same fractions of ``new`` as it was of ``old``."""
+    fx = lambda x: new.x0 + (x - old.x0) / old.width * new.width  # noqa: E731
+    fy = lambda y: new.y0 + (y - old.y0) / old.height * new.height  # noqa: E731
+    return Bbox.from_extents(fx(box.x0), fy(box.y0), fx(box.x1), fy(box.y1))
+
+
+def _follow(cb: Bbox, old: Bbox, new: Bbox, loc: str) -> Bbox:
+    """A colorbar beside an axes re-boxed from ``old`` to ``new``: the same gap to the frame and
+    its length and place along the side in proportion to the side (matplotlib sets its thickness by its aspect)."""
+    along = _map_box(cb, old, new)
+    if loc == "right":
+        x0 = new.x1 + cb.x0 - old.x1
+        return Bbox.from_extents(x0, along.y0, x0 + cb.width, along.y1)
+    if loc == "left":
+        x1 = new.x0 - (old.x0 - cb.x1)
+        return Bbox.from_extents(x1 - cb.width, along.y0, x1, along.y1)
+    if loc == "top":
+        y0 = new.y1 + cb.y0 - old.y1
+        return Bbox.from_extents(along.x0, y0, along.x1, y0 + cb.height)
+    y1 = new.y0 - (old.y0 - cb.y1)
+    return Bbox.from_extents(along.x0, y1 - cb.height, along.x1, y1)
+
+
+def aspect_locked(ax) -> bool:
+    """Whether matplotlib shrinks the axes' box to an aspect at every draw (an image, an equal
+    aspect, a box aspect, polar, 3D) rather than drawing the box it is given."""
+    return (getattr(ax, "name", None) == "3d" or ax.get_box_aspect() is not None
+            or (ax.get_aspect() != "auto" and ax.get_adjustable() == "box"))
+
+
+def _rebox(ax, box: Bbox, w_mm, h_mm, w_in: float, h_in: float) -> Bbox:
+    """The re-box (0.18.0), its top-left corner kept where the layout and dx_mm/dy_mm put it, so a
+    canvas resizes by the bottom-right handle without moving anything. Nothing is scaled: its ticks,
+    labels, title and legend are placed from the box at the draw, at their printed size. An axes of
+    fixed aspect (0.20.0) is the largest box of that aspect inside ``w × h`` (one of them alone: the
+    other follows the aspect), still from its top-left corner: given the box asked, matplotlib shrank
+    it at the draw and centred it (w 60 × h 20 on an image drew 20 × 20, 20 mm to the right)."""
+    w = w_mm / MM_PER_IN / w_in if w_mm else box.width
+    h = h_mm / MM_PER_IN / h_in if h_mm else box.height
+    if aspect_locked(ax) and box.width > 0 and box.height > 0:
+        r = box.height * h_in / (box.width * w_in)  # height over width on paper, as drawn
+        wp, hp = (w_mm / MM_PER_IN if w_mm else None), (h_mm / MM_PER_IN if h_mm else None)
+        if wp is None or (hp is not None and hp < wp * r):
+            wp = hp / r
+        hp = wp * r
+        w, h = wp / w_in, hp / h_in
+    return Bbox.from_extents(box.x0, box.y1 - h, box.x0 + w, box.y1)
+
+
+def _move_axes(ax, box: Bbox, undo: Undo, moved: set[int]) -> None:
+    """Put an axes' box where ``box`` says, and so everything drawn in it (its labels, ticks, title,
+    legend, images, texts, annotations: all are placed from the box), as the save laid it out. Its
+    twins share the box and move with it, once. `_set_position`, not `set_position`: that one takes
+    the axes out of any later layout, and a notebook's next save left it where this save moved it.
+    A locator (an inset, a colorbar made from `ax=`) places the box anew at every draw, so it is
     set aside for the save."""
     twins = ax._twinned_axes.get_siblings(ax)
     if any(id(t) in moved for t in twins):
         return
     moved.update(id(t) for t in twins)
-    # Where the save drew it, read while its locator is still on: without one, `get_position`
-    # goes back to the box the axes was made with, and an inset moved 3 mm landed 7 mm away at
-    # another size (0.14.0, the first release in which an inset is a part that can move).
-    drawn = ax.get_position()
     for t in twins:
         undo.callback(t.set_axes_locator, t.get_axes_locator())
         undo.callback(t._set_position, t.get_position(original=True), "original")
         undo.callback(t._set_position, t.get_position(), "active")
         t.set_axes_locator(None)
-    w_in, h_in = fig.get_size_inches()
-    box = drawn.translated(dx_in / w_in, dy_in / h_in)
-    w_mm, h_mm = getattr(ax, "_idofig_w_mm", None), getattr(ax, "_idofig_h_mm", None)
-    if w_mm or h_mm:
-        # A re-box (0.18.0), its top-left corner kept where the layout and dx_mm/dy_mm put it, so a
-        # canvas resizes by the bottom-right handle without moving anything. Nothing is scaled: its
-        # ticks, labels, title and legend are placed from the box at the draw, at their printed size.
-        w = w_mm / MM_PER_IN / w_in if w_mm else box.width
-        h = h_mm / MM_PER_IN / h_in if h_mm else box.height
-        box = Bbox.from_extents(box.x0, box.y1 - h, box.x0 + w, box.y1)
     ax._set_position(box, "both")  # its twins too
 
 

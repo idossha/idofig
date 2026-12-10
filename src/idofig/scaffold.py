@@ -139,9 +139,13 @@ def add_panel(project: Project, fid: str, pid: str, *, template: str | None = No
     ops.append(entry)
     created = None
     if script:
-        existing = next((p for p in doc.get("producers", []) if script in p.get("run", [])), None)
+        # The producer already running it, a kept empty one included (0.20.0): the panel joins it
+        # through panel.add, so its name leaves `unplaced` (joined by producer.set, the name stayed
+        # unplaced too, and the script's figure for it was drawn and discarded).
+        same = [p for p in doc.get("producers", []) if script in p.get("run", [])]
+        existing = next((p for p in same if pid in p.get("unplaced", {})), same[0] if same else None)
         if existing:
-            ops.append({"op": "producer.set", "id": existing["id"], "panels": [*existing["panels"], pid]})
+            entry["producer"] = existing["id"]
         else:
             ops.append({"op": "producer.set", "id": pid, "run": ["python", script], "panels": [pid]})
     else:
