@@ -1,4 +1,4 @@
-"""figure.json (schema 2, 3, 4 or 5) and style.json (schema 1 or 2): validation, loading, and edits.
+"""figure.json (schema 2–6) and style.json (schema 1 or 2): validation, loading, and edits.
 
 Both files are sources of truth that people, agents and the canvas edit. Every write
 re-reads the file from disk, applies the change to that fresh copy, validates the
@@ -16,11 +16,13 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
+from . import pieces as PC
 from .errors import NotJSONError, SpecError
 from .fsutil import read_json, write_json
 from .project import ID_RE
 from .props import _num as _num_check
 from .props import VERTICES, is_color, is_finite_number, vertices_problem
+from .units import PT_PER_MM
 
 FIGURE_SCHEMA = 2  # a new figure's; see figure_schema
 STYLE_SCHEMA = 1  # a new style's; see style_schema
@@ -32,6 +34,7 @@ PANEL_STYLE_KEYS = ("layout", "trim", "trim_mm")
 _LAYOUT_MM = _num_check(0, 100, "mm")
 _TRIM_MM = _num_check(0, 50, "mm")
 _FIT_MM = _num_check(0, 50, "mm")
+_PAD_MM = _num_check(0, PC.MAX_PAD_MM, "mm")
 ANNOTATION_TYPES = {"text", "arrow", "line", "bracket", "box"}
 ANCHOR_POSITIONS = {
     "center", "top", "bottom", "left", "right", "top-left", "top-right", "bottom-left", "bottom-right",
@@ -181,8 +184,8 @@ def validate_figure(doc: Any, *, expected_id: str | None = None) -> list[str]:
     # Any schema is read whatever the keys (a 0.3 development build wrote the 0.3 keys under
     # 2, and so does a hand edit); a write gives the file the one it needs (figure_schema), and
     # compose warns about a number lower than it needs until then.
-    if doc.get("schema") not in (2, 3, 4, 5):
-        p.append(f"schema must be 2, 3, 4 or 5 (found {doc.get('schema')!r})")
+    if doc.get("schema") not in (2, 3, 4, 5, 6):
+        p.append(f"schema must be 2, 3, 4, 5 or 6 (found {doc.get('schema')!r})")
     fid = doc.get("id")
     if not _id_ok(fid):
         p.append("id must be a figure id (lowercase letters, digits, - _ .)")
@@ -230,6 +233,7 @@ def validate_figure(doc: Any, *, expected_id: str | None = None) -> list[str]:
     panel_ids: set[str] = set()
     image_panels: set[str] = set()
     draws: dict[str, str] = {}  # panel id → the name its producer's script asks idofig.panels() for
+    pieces: dict[str, Any] = {}  # piece id → the panel it shows a part of
     if not isinstance(panels, list):
         p.append("panels must be a list")
         panels = []
@@ -252,10 +256,21 @@ def validate_figure(doc: Any, *, expected_id: str | None = None) -> list[str]:
         if "letter_offset_mm" in pn and not _is_letter_offset(pn["letter_offset_mm"]):
             p.append(f"{where}.letter_offset_mm must be [dx, dy] in mm, each within ±{LETTER_OFFSET_MM}")
         place = pn.get("place")
-        if not isinstance(place, dict) or not all(_is_num(place.get(k)) for k in ("x", "y", "w", "h")):
+        if "piece" in pn:
+            # A piece (0.17.0) is cut from its source's drawing at printed size: its size is its
+            # part's, derived at compose and stored nowhere, so its place is a corner only.
+            p += _piece_problems(pn, where)
+            if _id_ok(pid):
+                pieces[pid] = pn["piece"].get("of") if isinstance(pn["piece"], dict) else None
+        elif not isinstance(place, dict) or not all(_is_num(place.get(k)) for k in ("x", "y", "w", "h")):
             p.append(f"{where}.place must be {{x, y, w, h}} in mm")
         elif place["w"] <= 0 or place["h"] <= 0:
             p.append(f"{where}.place w and h must be positive")
+        if "hidden" in pn:
+            if not isinstance(pn["hidden"], bool):
+                p.append(f"{where}.hidden must be true or false")
+            elif "piece" in pn or "image" in pn:
+                p.append(f"{where}.hidden is for a drawn panel that pieces show, not a piece or an image")
         if "image" in pn:
             if not isinstance(pn["image"], str) or not pn["image"]:
                 p.append(f"{where}.image must be a project-relative path")
@@ -306,6 +321,8 @@ def validate_figure(doc: Any, *, expected_id: str | None = None) -> list[str]:
                 p.append(f"{where}.panels names {x!r}, which is not in panels")
             elif x in image_panels:
                 p.append(f"{where}.panels names {x!r}, which is an image panel")
+            elif x in pieces:
+                p.append(f"{where}.panels names {x!r}, which is a piece (its source's producer draws it)")
             elif x in owner:
                 p.append(f"panel {x!r} is drawn by two producers ({owner[x]!r} and {prid!r})")
             else:
@@ -335,6 +352,16 @@ def validate_figure(doc: Any, *, expected_id: str | None = None) -> list[str]:
         if "timeout_s" in pr and not (_is_num(pr["timeout_s"]) and pr["timeout_s"] > 0):
             p.append(f"{where}.timeout_s must be a positive number")
 
+    for pid, of in pieces.items():
+        # A source the figure no longer has detaches the piece at compose (kept, reported), as an
+        # anchor to a removed panel does; a source that is itself a piece or an image is a mistake.
+        if of == pid:
+            p.append(f"piece {pid!r} shows a part of itself")
+        elif of in pieces:
+            p.append(f"piece {pid!r} shows a part of {of!r}, which is a piece: cut it from {pieces[of]!r}")
+        elif of in image_panels:
+            p.append(f"piece {pid!r} shows a part of {of!r}, which is an image panel (it has no parts)")
+
     anns = doc.get("annotations", [])
     if not isinstance(anns, list):
         p.append("annotations must be a list")
@@ -347,6 +374,38 @@ def validate_figure(doc: Any, *, expected_id: str | None = None) -> list[str]:
                 p.append(f"annotations[{i}].id {a['id']!r} is used twice")
             ann_ids.add(a["id"])
     return p
+
+
+def _piece_problems(pn: dict, where: str) -> list[str]:
+    p: list[str] = []
+    pc = pn["piece"]
+    if not isinstance(pc, dict) or not {"of", "part"} <= set(pc) <= {"of", "part", "pad_mm"}:
+        return [f"{where}.piece must be {{of, part, pad_mm?}}"]
+    if not _id_ok(pc["of"]):
+        p.append(f"{where}.piece.of must be a panel id of this figure")
+    if not isinstance(pc["part"], str) or not PART_NAME_RE.match(pc["part"]):
+        p.append(f"{where}.piece.part must be a part or axes name of that panel")
+    if "pad_mm" in pc and (why := _PAD_MM(pc["pad_mm"])):
+        p.append(f"{where}.piece.pad_mm {why}")
+    place = pn.get("place")
+    if not isinstance(place, dict) or set(place) != {"x", "y"} or not all(_is_num(place[k]) for k in ("x", "y")):
+        p.append(f"{where}.place must be {{x, y}} in mm: a piece is as large as its part")
+    for k in ("image", "draws"):
+        if k in pn:
+            p.append(f"{where}.{k} is not for a piece")
+    return p
+
+
+def has_pieces(doc: dict, panel_id: str) -> list[str]:
+    """The ids of the pieces that show a part of ``panel_id``."""
+    return [pn["id"] for pn in doc.get("panels", [])
+            if isinstance(pn, dict) and isinstance(pn.get("piece"), dict) and pn["piece"].get("of") == panel_id]
+
+
+def uses_schema_6(doc: dict) -> bool:
+    """A piece or a hidden panel (0.17.0): an idofig older than 0.17 checks no panel key it does not
+    know, so it composed a hidden panel whole and drew no piece, calling figure.svg fresh."""
+    return any(isinstance(pn, dict) and ("piece" in pn or "hidden" in pn) for pn in doc.get("panels", []))
 
 
 def uses_schema_5(doc: dict) -> bool:
@@ -365,7 +424,10 @@ def figure_schema(doc: dict) -> int:
     black, and called them fresh; 0.2.x refuses a 3. A key like those goes on this list.
     4 (0.15.0) when an annotation has bend points (`via`): 0.3–0.14 check no annotation key they
     do not know and would draw the arrow straight, calling figure.svg fresh; they refuse a 4.
-    5 (0.16.0) when a panel has `draws` or a producer `unplaced` (`uses_schema_5`)."""
+    5 (0.16.0) when a panel has `draws` or a producer `unplaced` (`uses_schema_5`).
+    6 (0.17.0) when a panel is a piece or hidden (`uses_schema_6`)."""
+    if uses_schema_6(doc):
+        return 6
     if uses_schema_5(doc):
         return 5
     if any(isinstance(a, dict) and a.get("via") for a in doc.get("annotations", [])):
@@ -422,15 +484,17 @@ def _find(items: list, key: str, where: str) -> dict:
     raise SpecError("figure.json", [f"{where} {key!r} does not exist"])
 
 
-def apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | None = None) -> dict:
+def apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | None = None,
+              manifest_of: Callable[[str], dict | None] | None = None) -> dict:
     """Apply edit operations to a copy of ``doc``. Validation happens after, on the result.
 
     ``width_of`` resolves a document's width to millimetres (it needs the journal); with it,
-    a ``width`` op scales the layout to the new width (see ``_scale_layout``)."""
+    a ``width`` op scales the layout to the new width (see ``_scale_layout``). ``manifest_of``
+    reads a panel's built manifest (``None``: not built), which ``explode`` cuts its pieces from."""
     if not isinstance(ops, list) or not all(isinstance(op, dict) for op in ops):
         raise SpecError("figure.json", ["ops must be a list of objects"])
     try:
-        return _apply_ops(doc, ops, width_of)
+        return _apply_ops(doc, ops, width_of, manifest_of)
     except KeyError as exc:
         raise SpecError("figure.json", [f"operation is missing the field {exc.args[0]!r}"]) from None
     except NotJSONError:  # the journal preset a `width` op reads (width_of) names itself, not a bad operation
@@ -445,7 +509,7 @@ def apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | No
 OP_FIELDS: dict[str, set[str]] = {
     "place": {"panel", "x", "y", "w", "h"},
     "letter": {"panel", "letter", "offset_mm"},
-    "panel.add": {"id", "letter", "place", "image", "draws", "producer"},
+    "panel.add": {"id", "letter", "place", "image", "draws", "producer", "piece"},
     "panel.remove": {"id"},
     "panel.order": {"panel", "to"},
     "producer.set": {"id", "run", "inputs", "panels", "cost", "timeout_s", "unplaced"},
@@ -459,6 +523,10 @@ OP_FIELDS: dict[str, set[str]] = {
     "letters": {"patch"},
     "journal": {"journal"},
     "app.set": {"key", "value"},
+    "explode": {"panel"},
+    "implode": {"panel"},
+    "hide": {"panel", "hidden"},
+    "piece": {"panel", "part", "pad_mm"},
 }
 
 
@@ -503,7 +571,63 @@ def _check_new_anchors(doc: dict, annotation: Any) -> None:
                                             "of this figure"])
 
 
-def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | None = None) -> dict:
+def _explode(out: dict, pid: str, manifest_of: Callable[[str], dict | None] | None) -> None:
+    """Pieces of every top-level part of ``pid``, each placed exactly where it was, and ``pid``
+    hidden: the figure looks as it did, and each piece can then move and take a letter alone."""
+    src = _find(out["panels"], pid, "panel")
+    if "piece" in src or "image" in src:
+        raise SpecError("figure.json", [f"panel {pid!r} is {'a piece' if 'piece' in src else 'an image panel'}: "
+                                        "only a drawn panel explodes"])
+    if src.get("hidden") or has_pieces(out, pid):
+        raise SpecError("figure.json", [f"panel {pid!r} already has pieces or is hidden: implode it first"])
+    manifest = manifest_of(pid) if manifest_of else None
+    if not manifest:
+        raise SpecError("figure.json", [f"panel {pid!r} has not been built: build it, then explode it"])
+    names = PC.explode_parts(manifest)
+    if not names:
+        raise SpecError("figure.json", [f"panel {pid!r} draws no part to cut a piece from"])
+    taken = {p.get("id") for p in out["panels"]}
+    x0, y0 = src["place"]["x"], src["place"]["y"]
+    made = []
+    for name in names:
+        _, (rx, ry) = PC.region(manifest, pid, name)
+        nid = PC.piece_id(pid, name, taken)
+        taken.add(nid)
+        made.append({"id": nid, "piece": {"of": pid, "part": name},
+                     "place": {"x": round(x0 + rx / PT_PER_MM, 3), "y": round(y0 + ry / PT_PER_MM, 3)}})
+    if src.get("letter"):
+        # The letter goes to the piece nearest the source's corner, offset so it prints where it
+        # was (and then moves with that piece); the hidden source keeps its own, undrawn, for implode.
+        first = min(made, key=lambda m: (m["place"]["x"] - x0) ** 2 + (m["place"]["y"] - y0) ** 2)
+        dx, dy = src.get("letter_offset_mm", (0, 0))
+        off = [round(dx + x0 - first["place"]["x"], 3), round(dy + y0 - first["place"]["y"], 3)]
+        if _is_letter_offset(off):
+            first["letter"] = src["letter"]
+            if off != [0, 0]:
+                first["letter_offset_mm"] = off
+    i = out["panels"].index(src)
+    out["panels"][i + 1:i + 1] = made  # stacked where the source was
+    src["hidden"] = True
+
+
+def _implode(out: dict, pid: str) -> None:
+    """Remove ``pid``'s pieces and show it whole. An annotation anchored to a part or an axes of a
+    piece is re-anchored to the source (the same part, where the source draws it); one anchored to a
+    point of a piece is kept, detached, as for any removed panel."""
+    src = _find(out["panels"], pid, "panel")
+    gone = set(has_pieces(out, pid))
+    if not gone and not src.get("hidden"):
+        raise SpecError("figure.json", [f"panel {pid!r} has no pieces and is not hidden: nothing to implode"])
+    out["panels"] = [p for p in out["panels"] if p.get("id") not in gone]
+    src.pop("hidden", None)
+    for a in out["annotations"]:
+        for anchor in [a.get(k) for k in ("at", "from", "to")] + list(a.get("via") or []):
+            if isinstance(anchor, dict) and anchor.get("panel") in gone and ("part" in anchor or "data" in anchor):
+                anchor["panel"] = pid
+
+
+def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | None = None,
+               manifest_of: Callable[[str], dict | None] | None = None) -> dict:
     for op in ops:
         _check_op_fields(op)
     out = copy.deepcopy(doc)
@@ -536,7 +660,7 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
                 else:  # rounded to µm like `place`; anything that is not [dx, dy] fails validation
                     pn["letter_offset_mm"] = [round(v, 3) for v in off] if _is_pair(off) else copy.deepcopy(off)
         elif kind == "panel.add":
-            entry = {k: op[k] for k in ("id", "letter", "place", "image", "draws") if k in op}
+            entry = {k: op[k] for k in ("id", "letter", "place", "image", "draws", "piece") if k in op}
             out["panels"].append(entry)
             if "producer" in op:
                 # Joins a producer's panels; the name its script asks for leaves `unplaced`, so
@@ -553,6 +677,11 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
             # and the script's idofig.panels("a", "b") then failed every build. No file is deleted:
             # the script and panels/<id>/style.json stay, so re-adding the panel re-attaches it.
             gone = _find(out["panels"], op["id"], "panel")
+            if shown := has_pieces(out, op["id"]):
+                # Refused, not carried: a piece shows nothing without its source, and removing the
+                # pieces with it would drop their places and letters unasked (nothing lost silently).
+                raise SpecError("figure.json", [f"panel {op['id']!r} is shown by pieces {', '.join(shown)}: "
+                                                "implode it, or remove them first"])
             out["panels"] = [p for p in out["panels"] if p.get("id") != op["id"]]
             for pr in out["producers"]:
                 if op["id"] in pr.get("panels", []):
@@ -662,6 +791,33 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
                 out.pop(key, None)
             else:
                 out[key] = copy.deepcopy(op["value"])
+        elif kind == "explode":
+            _explode(out, op["panel"], manifest_of)
+        elif kind == "implode":
+            _implode(out, op["panel"])
+        elif kind == "hide":
+            # A panel shown only through its pieces: drawn, built and checked, composed only by them.
+            pn = _find(out["panels"], op["panel"], "panel")
+            if op["hidden"] is True:
+                pn["hidden"] = True
+            elif op["hidden"] is False:
+                pn.pop("hidden", None)
+            else:
+                raise SpecError("figure.json", [f"hide's hidden must be true or false (got {op['hidden']!r})"])
+        elif kind == "piece":
+            # Re-attach a detached piece to its part's new name, or change its margin; null: the default.
+            pn = _find(out["panels"], op["panel"], "panel")
+            if not isinstance(pn.get("piece"), dict):
+                raise SpecError("figure.json", [f"panel {op['panel']!r} is not a piece"])
+            if "part" not in op and "pad_mm" not in op:
+                raise SpecError("figure.json", ["operation 'piece' needs part, pad_mm or both"])
+            for k in ("part", "pad_mm"):
+                if k in op and op[k] is None:
+                    if k == "part":
+                        raise SpecError("figure.json", ["a piece's part cannot be removed"])
+                    pn["piece"].pop(k, None)
+                elif k in op:
+                    pn["piece"][k] = op[k]
         else:
             raise SpecError("figure.json", [f"unknown operation {kind!r}"])
     for pr in out["producers"]:
@@ -675,12 +831,12 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
     return out
 
 
-def update_figure(path: Path | str, ops: list[dict],
-                  width_of: Callable[[dict], float] | None = None) -> tuple[dict, dict]:
+def update_figure(path: Path | str, ops: list[dict], width_of: Callable[[dict], float] | None = None,
+                  manifest_of: Callable[[str], dict | None] | None = None) -> tuple[dict, dict]:
     """Read fresh, apply ``ops``, validate, write atomically. Returns (before, after)."""
     path = Path(path)
     before = load_figure(path)
-    after = apply_ops(before, ops, width_of)
+    after = apply_ops(before, ops, width_of, manifest_of)
     problems = validate_figure(after, expected_id=path.parent.name)
     if problems:
         raise SpecError(path, problems)

@@ -34,9 +34,10 @@ add_panel     {figure, panel, template?, script?, image?, place?, letter?, mesh?
                                           file, placed as it is; mesh: a project mesh file the
                                           "mesh" template draws, listed in its inputs)
 transfer_panel {figure, panel, mode: move|copy, to?, id?, place?}
-                                        → {figure, to, mode, panel, id, producer, script, created,
-                                          undo, detached_annotations, compose}: to omitted copies
-                                          within the figure (a duplicate)
+                                        → {figure, to, mode, panel, id, producer, script, source,
+                                          created, undo, detached_annotations, compose}: to omitted
+                                          copies within the figure (a duplicate); a piece takes its
+                                          source along, hidden (source: its id there)
 check         {figures?, run?}          → CI's verdict: fresh, reproducible, within the journal's rules
 parts         {figure, panel}           → the panel's manifest parts
 locate        {figure, panel, part}     → candidate code lines that make the part
@@ -174,18 +175,22 @@ class Server:
                 "figures_dir": rel(self.project.figures_dir, self.project.root), "journal": self.project.journal,
                 "python": sys.executable, "python_version": platform.python_version()}
 
+    def _manifest(self, fid: str, pid: str) -> dict | None:
+        try:
+            return read_json(self.project.panel_dir(fid, pid) / "manifest.json")
+        except (FileNotFoundError, ValueError):
+            return None
+
     def _manifests(self, fid: str, doc: dict) -> dict:
-        out = {}
-        for pn in doc.get("panels", []):
-            try:
-                out[pn["id"]] = read_json(self.project.panel_dir(fid, pn["id"]) / "manifest.json")
-            except (FileNotFoundError, ValueError):
-                pass
-        return out
+        # a piece has none of its own (its source's is under the source's id)
+        return {pn["id"]: m for pn in doc.get("panels", []) if "piece" not in pn
+                and (m := self._manifest(fid, pn["id"])) is not None}
 
     def _styles(self, fid: str, doc: dict) -> dict:
         out = {}
         for pn in doc.get("panels", []):
+            if "piece" in pn:  # restyling a piece is restyling its source
+                continue
             try:
                 out[pn["id"]] = S.load_style(self.project.panel_dir(fid, pn["id"]) / "style.json")
             except IdofigError:
@@ -289,11 +294,21 @@ class Server:
         before_text = path.read_text(encoding="utf-8")
         root = str(self.project.root)
         _, after = S.update_figure(path, ops, width_of=lambda d: J.width_mm(
-            J.load(d.get("journal") or self.project.journal, root), d["width"]))
+            J.load(d.get("journal") or self.project.journal, root), d["width"]), manifest_of=lambda pid: self._manifest(figure, pid))
         result = compose(self.project, figure, write=True)
         return {"before": before_text, "after_sha": sha256_file(path), "doc": after, "compose": result.to_json()}
 
+    def _drawing(self, figure: str, panel: str) -> str:
+        """The panel whose drawing ``panel`` shows: a piece's source (0.17.0), else itself. A piece
+        has no style.json, manifest or code of its own: one written under its id was never read."""
+        try:
+            entry = S.panel_entry(S.load_figure(self.project.figure_json(figure)), panel) or {}
+        except IdofigError:
+            return panel
+        return entry["piece"]["of"] if isinstance(entry.get("piece"), dict) else panel
+
     def m_update_style(self, rid, figure, panel, part, props=None):
+        panel = self._drawing(figure, panel)
         pdir = self.project.panel_dir(figure, panel)
         manifest = None
         try:
@@ -318,13 +333,14 @@ class Server:
 
     def m_update_panel_style(self, rid, figure, panel, props):
         """style.json's panel-wide keys (``layout``, ``trim``, ``trim_mm``); undone with ``restore``."""
-        path = self.project.panel_dir(figure, panel) / "style.json"
+        path = self.project.panel_dir(figure, self._drawing(figure, panel)) / "style.json"
         before_text = path.read_text(encoding="utf-8") if path.exists() else None
         S.update_panel_style(path, props)
         return {"before": before_text, "after_sha": sha256_file(path), "path": rel(path, self.project.root)}
 
     def m_move_style(self, rid, figure, panel, **kw):
         old, new = kw["from"], kw["to"]
+        panel = self._drawing(figure, panel)
         pdir = self.project.panel_dir(figure, panel)
         path = pdir / "style.json"
         try:
@@ -405,12 +421,12 @@ class Server:
         return check(self.project, figures, run=bool(run)).to_json()
 
     def m_parts(self, rid, figure, panel):
-        return read_json(self.project.panel_dir(figure, panel) / "manifest.json").get("parts", {})
+        return read_json(self.project.panel_dir(figure, self._drawing(figure, panel)) / "manifest.json").get("parts", {})
 
     def m_locate(self, rid, figure, panel, part):
         from .locate import locate
 
-        return locate(self.project, figure, panel, part)
+        return locate(self.project, figure, self._drawing(figure, panel), part)
 
     def m_journal(self, rid):
         return J.load(self.project.journal, str(self.project.root))

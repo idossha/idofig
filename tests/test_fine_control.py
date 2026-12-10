@@ -196,9 +196,9 @@ def test_a_figure_that_uses_a_0_3_key_says_schema_3_so_an_older_idofig_refuses_i
     assert f"fig-1: {hint}" in check(project, run=False).warnings
     S.update_figure(path, [{"op": "place", "panel": "b", "x": 93}])
     assert schema() == 3 and hint not in compose(project, "fig-1", write=False).warnings
-    for bad in (1, 6, True, "3", None):  # 5 is 0.16.0's (draws, unplaced)
+    for bad in (1, 7, True, "3", None):  # 6 is 0.17.0's (piece, hidden)
         assert S.validate_figure({**doc, "schema": bad}, expected_id="fig-1") == [
-            f"schema must be 2, 3, 4 or 5 (found {bad!r})"], bad
+            f"schema must be 2, 3, 4, 5 or 6 (found {bad!r})"], bad
 
 
 def test_letters_are_validated_key_by_key():

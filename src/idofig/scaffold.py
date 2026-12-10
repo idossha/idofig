@@ -50,7 +50,7 @@ def next_place(project: Project, doc: dict, *, w: float | None = None, h: float 
     journal = J.load(doc.get("journal") or project.journal, str(project.root))
     width = J.width_mm(journal, doc["width"])
     w = w or round((width - GAP_MM) / 2, 2)
-    panels = doc.get("panels", [])
+    panels = [p for p in doc.get("panels", []) if "piece" not in p]  # a piece's place has no w, h
     if not panels:
         return {"x": 0.0, "y": 0.0, "w": w, "h": h}
     last = panels[-1]["place"]

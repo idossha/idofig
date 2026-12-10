@@ -6,6 +6,26 @@ Releases before 0.7.0 are described in their commit messages (`git log`) and in 
 
 ## [0.17.0] — unreleased
 
+### Added
+
+- **A multi-axes panel can be pulled apart without touching its script.** The `explode` edit turns
+  one panel into pieces — each subplot with its labels, each colorbar, a figure-level legend, title or
+  text — placed exactly where they were, so the figure looks the same; each piece can then be moved,
+  lettered and given annotations on its own. The script still runs once and draws the whole panel;
+  styling a piece is styling that panel. `implode` puts the panel back whole, exactly as it was. One
+  piece can also be cut out by hand (`panel.add` with `piece`), for example a legend placed elsewhere.
+  A piece whose part a script change renamed is kept and reported, never drawn elsewhere, and is
+  re-attached with the `piece` edit. A piece moved or copied to another figure takes its panel there
+  as a hidden copy, with its own copy of the script, as panels already travel. A piece is a
+  rectangle of the drawing: ink of a neighbour that falls inside it shows too; lower its `pad_mm`
+  when it does.
+
+### Changed
+
+- **Figures with a piece or a hidden panel are written as schema 6,** which idofig 0.16 and older
+  refuse rather than drawing the hidden panel whole. Other figures are written and drawn as before.
+- **Removing a panel that pieces show is refused** until it is imploded or its pieces are removed.
+
 ### Fixed
 
 - **A figure edit that names an unknown journal, or a column the journal does not state, now writes

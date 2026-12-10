@@ -65,11 +65,12 @@ All under `src/idofig/`.
 | `marks.py` | what data marks drew (`data`), axes `anchors`/`categories`, mark ids and data attributes in panel.svg, the `build` hint (0.10.0) |
 | `styling.py`, `props.py` | style application and one capability registry: pre-layout styling, legacy post-layout offsets, common `axes_transforms`/`artist_transforms` matrices; `svgpost.transform_groups` applies them and `draw._measure` follows actual SVG ancestry. Validates finite geometry and unsupported setters; `css_color` normalizes colours |
 | `mplsetup.py`, `svgpost.py` | deterministic rc, bundled fonts, SVG post-processing |
-| `compose.py` | figure.json + panels → figure.svg (letters, image panels, annotations) |
+| `compose.py` | figure.json + panels → figure.svg (letters, image panels, pieces, annotations) |
+| `pieces.py` | a piece (0.17.0): what belongs to a part, the region a piece shows, the parts `explode` cuts — derived from a manifest, stdlib only |
 | `images.py` | the natural size of an image panel's file, read from its header (no imaging library) |
 | `build.py` | producers, staging, lock, status, check, compliance |
-| `transfer.py` | a panel moved or copied to another figure or duplicated (0.16.0): what travels, what is refused, all-or-nothing `commit`, `restore_files` (one undo step across figures) |
-| `spec.py` | figure.json (schema 2–5: the highest its keys need, `figure_schema`) / style.json schemas and edit operations |
+| `transfer.py` | a panel moved or copied to another figure or duplicated (0.16.0; a piece takes its source along, hidden, 0.17.0): what travels, what is refused, all-or-nothing `commit`, `restore_files` (one undo step across figures) |
+| `spec.py` | figure.json (schema 2–6: the highest its keys need, `figure_schema`) / style.json schemas and edit operations |
 | `project.py` | where a project is, where its figures live, and which journal it is written for |
 | `journals.py`, `journals/` | journal figure presets (column widths, font floors, line weights, panel-label style); one JSON per bundled journal, copied from SUNA's sourced profiles |
 | `serve.py`, `cli.py` | JSON-RPC server for apps; the command line |

@@ -9,6 +9,9 @@ Output structure (stable ids, so a canvas can address everything)::
       <rect id="figure.background"/>
       <g id="dose" data-idofig-panel="dose" transform="translate(x y)">  … ids "dose::<part>" …</g>
       <text id="dose.letter" data-idofig-role="letter">a</text>
+      <defs><g id="grid.drawing"> … a hidden panel's drawing, once … </g></defs>
+      <g id="grid.map-1" data-idofig-panel="grid.map-1" data-idofig-piece="grid" transform="…" clip-path="…">
+        <clipPath id="grid.map-1.clip"><rect …/></clipPath><use xlink:href="#grid.drawing"/></g>
       <g id="annotations"> <g id="sig-1" data-idofig-annotation="bracket"> … </g> </g>
     </svg>
 """
@@ -28,6 +31,7 @@ from html import escape
 from pathlib import Path
 
 from . import journals as J
+from . import pieces as PC
 from . import spec as S
 from .fsutil import write_atomic
 from .mplsetup import SVG_FONT_STACK
@@ -60,12 +64,13 @@ class ComposeResult:
     warnings: list[str] = field(default_factory=list)
     detached: list[dict] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
+    pieces: list[dict] = field(default_factory=list)
     ms: float = 0.0
 
     def to_json(self) -> dict:
         return {"path": str(self.path), "width_mm": self.width_mm, "height_mm": self.height_mm,
                 "top_mm": self.top_mm, "left_mm": self.left_mm, "changed": self.changed, "warnings": self.warnings, "detached": self.detached,
-                "missing": self.missing, "ms": round(self.ms, 2)}
+                "missing": self.missing, "pieces": self.pieces, "ms": round(self.ms, 2)}
 
 
 def _read(path: Path) -> str | None:
@@ -173,10 +178,38 @@ def _text_size(journal: dict) -> float:
     return v
 
 
+@dataclass
+class _Piece:
+    of: str
+    part: str
+    origin: tuple[float, float]  # where the source manifest's (0, 0) lands in the figure, pt
+    members: set[str]
+
+
 class _Anchors:
-    def __init__(self, doc: dict, manifests: dict[str, dict]):
-        self.places = {p["id"]: p["place"] for p in doc.get("panels", [])}
+    def __init__(self, doc: dict, manifests: dict[str, dict], pieces: dict[str, "_Piece | str"]):
+        self.panels = {p["id"]: p for p in doc.get("panels", [])}
         self.manifests = manifests
+        self.pieces = pieces  # piece id → where it is drawn, or why it is not
+
+    def _frame(self, pid: str, name: str) -> tuple[str, float, float] | str:
+        """(the manifest that names ``name``, where its (0, 0) lands in pt) for a part or axes anchor
+        to panel ``pid``: a piece's source manifest at the piece; a hidden panel's part through the
+        first piece that shows it, so an arrow to a part follows the piece it is in."""
+        pn = self.panels[pid]
+        if "piece" in pn:
+            pc = self.pieces.get(pid)
+            if not isinstance(pc, _Piece):
+                return pc or f"piece {pid!r} is not drawn"
+            if name not in pc.members:
+                return f"{name!r} is not in piece {pid!r} (it shows {pc.part!r} of {pc.of!r})"
+            return pc.of, *pc.origin
+        if pn.get("hidden"):
+            for pc in self.pieces.values():
+                if isinstance(pc, _Piece) and pc.of == pid and name in pc.members:
+                    return pid, *pc.origin
+            return f"{name!r} of hidden panel {pid!r} is in no piece"
+        return pid, pn["place"]["x"] * PT_PER_MM, pn["place"]["y"] * PT_PER_MM
 
     def resolve(self, a: dict) -> tuple[float, float] | str:
         off = a.get("offset", [0, 0])
@@ -184,10 +217,14 @@ class _Anchors:
         if "panel" not in a:
             return a["x"] * PT_PER_MM + dx, a["y"] * PT_PER_MM + dy
         pid = a["panel"]
-        place = self.places.get(pid)
-        if place is None:
+        if pid not in self.panels:
             return f"panel {pid!r} no longer exists"
-        ox, oy = place["x"] * PT_PER_MM, place["y"] * PT_PER_MM
+        place = self.panels[pid]["place"]
+        if "part" in a or "data" in a:
+            frame = self._frame(pid, a["part"] if "part" in a else a["axes"])
+            if isinstance(frame, str):
+                return frame
+            pid, ox, oy = frame
         if "part" in a:
             m = self.manifests.get(pid)
             if m is None:
@@ -221,6 +258,8 @@ class _Anchors:
                 ma, mb, mc, md, me, mf = ax["matrix"]
                 px, py = ma * px + mc * py + me, mb * px + md * py + mf
             return ox + px + dx, oy + py + dy
+        # mm from the panel's top-left: a piece's is its place, a hidden panel's its own (unseen) place
+        ox, oy = place["x"] * PT_PER_MM, place["y"] * PT_PER_MM
         return ox + a["x"] * PT_PER_MM + dx, oy + a["y"] * PT_PER_MM + dy
 
 
@@ -360,7 +399,11 @@ def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeR
     out_path = project.figure_dir(figure_id) / "figure.svg"
     warnings: list[str] = []
     needed = S.figure_schema(doc)
-    if needed == 5 and doc["schema"] < 5:
+    if needed == 6 and doc["schema"] < 6:
+        warnings.append('figure.json has a piece or a hidden panel under "schema": '
+                        f'{doc["schema"]}, which an idofig older than 0.17 reads and composes the hidden '
+                        'panel whole, without its pieces: set "schema": 6')
+    elif needed == 5 and doc["schema"] < 5:
         warnings.append('figure.json draws a panel under another name (draws) or declares unplaced panels '
                         f'under "schema": {doc["schema"]}, which an idofig older than 0.16 reads, and its '
                         'producers then fail: set "schema": 5')
@@ -378,9 +421,34 @@ def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeR
     body: list[str] = []
 
     panels = doc.get("panels", [])
+    by_id = {pn["id"]: pn for pn in panels}
     # What each panel and letter covers (mm, figure.json's frame): checked against the figure's
     # edges, and what the height fits when figure.json states none.
     boxes: list[tuple[str, float, float, float, float]] = []
+
+    # Each drawn panel's namespaced markup (None: not built) and manifest, read first: a piece may be
+    # stacked before the panel it is cut from.
+    drawn: dict[str, tuple[str, str] | None] = {}
+    for pn in panels:
+        if "image" in pn or "piece" in pn:
+            continue
+        pid = pn["id"]
+        pdir = project.panel_dir(figure_id, pid)
+        try:
+            raw = (pdir / "panel.svg").read_bytes()
+        except FileNotFoundError:
+            drawn[pid] = None
+            continue
+        man = _read(pdir / "manifest.json")
+        if man is not None:
+            try:
+                manifests[pid] = json.loads(man)
+            except ValueError:
+                warnings.append(f"panel {pid!r}: manifest.json is not valid JSON")
+        drawn[pid] = _namespaced(raw, pid)
+    sources = {pn["piece"]["of"] for pn in panels if "piece" in pn}
+    pieces: dict[str, _Piece | str] = {}
+    piece_info: list[dict] = []
 
     for pn in panels:
         pid = pn["id"]
@@ -395,22 +463,17 @@ def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeR
                 continue
             body.append(_image_panel(pid, src, x, y, place))
             continue
-        pdir = project.panel_dir(figure_id, pid)
-        try:
-            raw = (pdir / "panel.svg").read_bytes()
-        except FileNotFoundError:
-            raw = None
-        man = _read(pdir / "manifest.json")
-        if raw is None:
-            boxes.append((f"panel {pid!r}", place["x"], place["y"], place["w"], place["h"]))
+        if "piece" in pn:
+            body.extend(_piece(pn, by_id, drawn, manifests, pieces, piece_info, boxes, missing, warnings))
+            continue
+        got = drawn[pid]
+        hidden = pn.get("hidden", False)
+        if got is None:
+            if not hidden:  # a hidden panel is in the fit only through its pieces
+                boxes.append((f"panel {pid!r}", place["x"], place["y"], place["w"], place["h"]))
             missing.append(pid)
             continue
-        if man is not None:
-            try:
-                manifests[pid] = json.loads(man)
-            except ValueError:
-                warnings.append(f"panel {pid!r}: manifest.json is not valid JSON")
-        attrs, inner = _namespaced(raw, pid)
+        attrs, inner = got
         size = _svg_size_pt(attrs)
         if size is not None:
             dw = abs(size[0] - place["w"] * PT_PER_MM) / PT_PER_MM
@@ -420,6 +483,15 @@ def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeR
                     f"panel {pid!r} was drawn at {fmt(size[0] / PT_PER_MM, 1)}×{fmt(size[1] / PT_PER_MM, 1)} mm "
                     f"but is placed as {fmt(place['w'], 1)}×{fmt(place['h'], 1)} mm; rebuild it"
                 )
+        if hidden:
+            # Drawn once, in <defs>, under the panel's own id (its stylesheet is scoped to `#<id> *`),
+            # and shown only where each piece's <use> clips it: a copy per piece made a 2 MB panel
+            # exploded into 50 pieces a 100 MB figure.svg.
+            if pid in sources:
+                body.append(f'<defs><g id="{pid}" data-idofig-hidden="{pid}">{inner}</g></defs>')
+            continue
+        if pid in sources:
+            inner = f'<g id="{pid}.drawing">{inner}</g>'  # what its pieces <use>, untranslated
         trim = (manifests.get(pid) or {}).get("trim")
         if trim:
             # Cropped to its ink (style.json trim): the crop's corner sits at the place's corner,
@@ -446,7 +518,8 @@ def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeR
         ox, oy = (v * PT_PER_MM for v in letters.get("offset_mm", [0, 0]))
         for pn in panels:
             letter = pn.get("letter")
-            if not letter:
+            # a hidden panel shows only through its pieces; a piece not drawn has nothing to letter
+            if not letter or pn.get("hidden") or ("piece" in pn and not isinstance(pieces.get(pn["id"]), _Piece)):
                 continue
             text = J.format_letter(letter, letters)
             # The figure-wide rule places every letter; a panel's own offset moves just its
@@ -463,7 +536,7 @@ def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeR
                 f'style="{font}">{escape(text)}</text>'
             )
 
-    anchors = _Anchors(doc, manifests)
+    anchors = _Anchors(doc, manifests, pieces)
     ann_out = []
     detached = []
     for a in doc.get("annotations", []):
@@ -518,8 +591,48 @@ def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeR
             write_atomic(out_path, svg)
             changed = True
     return ComposeResult(svg=svg, path=out_path, width_mm=width_mm, height_mm=height_mm, top_mm=top_mm, left_mm=left_mm, changed=changed,
-                         warnings=warnings, detached=detached, missing=missing,
+                         warnings=warnings, detached=detached, missing=missing, pieces=piece_info,
                          ms=(time.perf_counter() - t0) * 1000)
+
+
+def _piece(pn: dict, by_id: dict, drawn: dict, manifests: dict, pieces: dict, info: list, boxes: list,
+           missing: list, warnings: list) -> list[str]:
+    """A piece's markup: its source's drawing, used and clipped to the region its part covers, that
+    region's corner at the piece's place (SPEC.md, *Pieces*). Records where it is drawn or why not."""
+    pid, place, pc = pn["id"], pn["place"], pn["piece"]
+    of, part = pc["of"], pc["part"]
+    entry = {"id": pid, "of": of, "part": part}
+    if of not in by_id:
+        why, state = f"panel {of!r} no longer exists", "detached"
+    elif drawn.get(of) is None or of not in manifests:
+        why, state = f"panel {of!r} has not been built", "missing"
+    else:
+        r = PC.region(manifests[of], of, part, pc.get("pad_mm", PC.PAD_MM))
+        why, state = (r, "detached") if isinstance(r, str) else (None, "placed")
+    if why is not None:
+        # Kept in figure.json and reported, never drawn elsewhere: re-attached with the piece op.
+        pieces[pid] = why
+        info.append({**entry, "state": state, "reason": why})
+        if state == "missing":
+            missing.append(pid)
+        else:
+            warnings.append(f"piece {pid!r} is detached: {why}")
+        return []
+    (x0, y0, x1, y1), (ix, iy) = r
+    w, h = x1 - x0, y1 - y0
+    # `place` puts the part's own ink corner, so pad_mm widens the clip and never moves what is drawn
+    ox, oy = place["x"] * PT_PER_MM - ix, place["y"] * PT_PER_MM - iy  # where the manifest's (0, 0) lands
+    tx, ty = (manifests[of].get("trim") or {}).get("x_pt", 0.0), (manifests[of].get("trim") or {}).get("y_pt", 0.0)
+    href = of if by_id[of].get("hidden") else f"{of}.drawing"
+    pieces[pid] = _Piece(of, part, (ox, oy), PC.members(manifests[of].get("parts", {}), part))
+    box = [round((ox + x0) / PT_PER_MM, 3), round((oy + y0) / PT_PER_MM, 3), round(w / PT_PER_MM, 3), round(h / PT_PER_MM, 3)]
+    boxes.append((f"piece {pid!r}", *box))
+    info.append({**entry, "state": "placed", "box_mm": box})
+    # the drawing's own coordinates are the manifest's plus a trimmed source's crop corner
+    return [f'<g id="{pid}" data-idofig-panel="{pid}" data-idofig-piece="{of}" '
+            f'transform="translate({fmt(ox - tx)} {fmt(oy - ty)})" clip-path="url(#{pid}.clip)">'
+            f'<clipPath id="{pid}.clip"><rect x="{fmt(x0 + tx)}" y="{fmt(y0 + ty)}" width="{fmt(w)}" '
+            f'height="{fmt(h)}"/></clipPath><use xlink:href="#{href}"/></g>']
 
 
 def _image_panel(pid: str, src: Path, x: float, y: float, place: dict) -> str:

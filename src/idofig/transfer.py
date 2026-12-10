@@ -108,6 +108,38 @@ def commit(changes: list[tuple[Path, str | bytes | None]]) -> list[tuple[Path, b
     return done
 
 
+def _carry_drawn(project: Project, fid: str, to: str, a: dict, b2: dict, pid: str, entry: dict,
+                 changes: list) -> tuple[str, str]:
+    """Carry drawn panel ``pid`` of ``a`` into ``b2`` as ``entry``: a copy of its script, a producer
+    that draws it (``draws`` when its new id is not the script's name) and places nothing else the
+    script draws. Returns (the new producer's id, the copied script's path)."""
+    producer = S.producer_of(a, pid)
+    nid = entry["id"]
+    script = _script(project, fid, producer)
+    if to != fid:  # a duplicate stays beside what it reads, in the figure it names
+        _refuse_local(project, fid, producer, script)
+    text = (project.root / script).read_bytes()
+    rel_in = Path(script).relative_to(rel(project.figure_dir(fid), project.root))
+    target = _unique_path(project.figure_dir(to) / rel_in)  # never the same file: a copy is a second owner
+    new_script = rel(target, project.root)
+    changes.append((target, text))
+    name = (S.panel_entry(a, pid) or {}).get("draws", pid)
+    if nid != name:
+        entry["draws"] = name  # the script still asks for its own name
+    # Every other panel the script draws, the new figure does not place.
+    unplaced = copy.deepcopy(producer.get("unplaced", {}))
+    for q in producer["panels"]:
+        if q != pid:
+            qe = S.panel_entry(a, q)
+            unplaced[qe.get("draws", q)] = {"w": qe["place"]["w"], "h": qe["place"]["h"]}
+    prid = _unique(producer["id"], lambda i: i not in {p["id"] for p in b2.get("producers", [])})
+    new_pr = {k: copy.deepcopy(v) for k, v in producer.items() if k not in {"id", "panels", "unplaced"}}
+    new_pr["run"] = [new_script if x == script else x for x in producer["run"]]
+    new_pr = {"id": prid, **new_pr, "panels": [nid], **({"unplaced": unplaced} if unplaced else {})}
+    b2.setdefault("producers", []).append(new_pr)
+    return prid, new_script
+
+
 def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str | None = None,
                    new_id: str | None = None, place: dict | None = None) -> dict:
     """Move or copy panel ``pid`` of figure ``fid`` to figure ``to`` (default: ``fid``, a duplicate).
@@ -127,10 +159,19 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
     src = S.panel_entry(a, pid)
     if src is None:
         raise IdofigError(f"figure {fid!r} has no panel {pid!r}")
-    producer = S.producer_of(a, pid)
-    if producer is None and "image" not in src:
+    piece = src.get("piece")
+    # A piece carries its source (0.17.0): into another figure the source goes too, hidden, so
+    # the piece is still cut from a drawing of that figure (`of` never names another figure's panel).
+    of = piece["of"] if piece is not None and to != fid else None
+    if of is not None and (S.panel_entry(a, of) is None or "piece" in S.panel_entry(a, of)):
+        raise IdofigError(f"piece {pid!r} of {fid!r} shows a part of {piece['of']!r}, which it has not got: "
+                          "nothing to carry")
+    producer = S.producer_of(a, of or pid)
+    if producer is None and "image" not in src and piece is None:
         raise IdofigError(f"panel {pid!r} of {fid!r} has no producer (nothing draws it): nothing to carry")
-    style_src = project.panel_dir(fid, pid) / "style.json"
+    if of is not None and producer is None:
+        raise IdofigError(f"panel {of!r} of {fid!r}, which piece {pid!r} is cut from, has no producer: nothing to carry")
+    style_src = project.panel_dir(fid, of or pid) / "style.json"
     style = style_src.read_text(encoding="utf-8") if style_src.is_file() else None
 
     taken = {p["id"] for p in b.get("panels", [])}
@@ -141,6 +182,11 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
         kept = project.panel_dir(to, i) / "style.json"
         return i not in taken and (not kept.exists() or (style is not None and kept.read_text(encoding="utf-8") == style))
 
+    sid = None
+    if of is not None:  # the source's id in B: it holds the style travelling, so `free` applies to it
+        sid = _unique(of, free)
+        taken.add(sid)
+        style = None  # a piece's own id keeps no style.json
     if new_id is not None:
         check_id("panel", new_id)
         if not free(new_id):
@@ -150,17 +196,20 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
     else:
         nid = _unique(pid, free)
 
-    entry = {k: copy.deepcopy(v) for k, v in src.items() if k != "draws"}
+    # A copy is a whole, shown panel: a hidden source copied alone would show nothing.
+    entry = {k: copy.deepcopy(v) for k, v in src.items() if k not in {"draws", "hidden"}}
     entry["id"] = nid
     p0 = dict(src["place"])
     if to == fid and place is None:
         p0["x"], p0["y"] = p0["x"] + DUPLICATE_OFFSET_MM, p0["y"] + DUPLICATE_OFFSET_MM
-    if place is not None and (not isinstance(place, dict) or not set(place) <= {"x", "y", "w", "h"}):
-        raise IdofigError("place takes x, y, w and h in mm (any of them)")
+    keys = {"x", "y"} if piece is not None else {"x", "y", "w", "h"}
+    what = "x and y (a piece is as large as its part)" if piece is not None else "x, y, w and h"
+    if place is not None and (not isinstance(place, dict) or not set(place) <= keys):
+        raise IdofigError(f"place takes {what} in mm (any of them)")
     try:  # rounded to µm, as the place operation rounds
         entry["place"] = {**p0, **{k: round(float(v), 3) for k, v in (place or {}).items()}}
     except (TypeError, ValueError, OverflowError):
-        raise IdofigError("place takes x, y, w and h in mm (any of them)") from None
+        raise IdofigError(f"place takes {what} in mm (any of them)") from None
     if src.get("letter") and src["letter"] in {p.get("letter") for p in b["panels"]}:
         from .scaffold import _next_letter  # the letter is taken there: the next free one, or none
 
@@ -170,7 +219,7 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
 
     changes: list[tuple[Path, str | bytes | None]] = []
     result: dict = {"figure": fid, "to": to, "mode": mode, "panel": pid, "id": nid, "producer": None,
-                    "script": None, "created": []}
+                    "script": None, "source": None, "created": []}
     b2 = copy.deepcopy(b)
     if "image" in src:
         img = src["image"]
@@ -181,29 +230,18 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
             entry["image"] = rel(target, project.root)
             if not target.exists():
                 changes.append((target, data))
-    else:
-        script = _script(project, fid, producer)
-        if to != fid:  # a duplicate stays beside what it reads, in the figure it names
-            _refuse_local(project, fid, producer, script)
-        text = (project.root / script).read_bytes()
-        rel_in = Path(script).relative_to(rel(project.figure_dir(fid), project.root))
-        target = _unique_path(project.figure_dir(to) / rel_in)  # never the same file: a copy is a second owner
-        new_script = rel(target, project.root)
-        changes.append((target, text))
-        name = src.get("draws", pid)
-        if nid != name:
-            entry["draws"] = name  # the script still asks for its own name
-        # Every other panel the script draws, the new figure does not place.
-        unplaced = copy.deepcopy(producer.get("unplaced", {}))
-        for q in producer["panels"]:
-            if q != pid:
-                qe = S.panel_entry(a, q)
-                unplaced[qe.get("draws", q)] = {"w": qe["place"]["w"], "h": qe["place"]["h"]}
-        prid = _unique(producer["id"], lambda i: i not in {p["id"] for p in b2.get("producers", [])})
-        new_pr = {k: copy.deepcopy(v) for k, v in producer.items() if k not in {"id", "panels", "unplaced"}}
-        new_pr["run"] = [new_script if x == script else x for x in producer["run"]]
-        new_pr = {"id": prid, **new_pr, "panels": [nid], **({"unplaced": unplaced} if unplaced else {})}
-        b2.setdefault("producers", []).append(new_pr)
+    elif of is not None:
+        # The source travels as a hidden panel of B, with no letter of its own (a hidden panel
+        # draws none); A keeps its own for the pieces still cut from it.
+        src_entry = {k: copy.deepcopy(v) for k, v in S.panel_entry(a, of).items()
+                     if k not in {"draws", "letter", "letter_offset_mm"}}
+        src_entry.update(id=sid, hidden=True)
+        prid, new_script = _carry_drawn(project, fid, to, a, b2, of, src_entry, changes)
+        b2.setdefault("panels", []).append(src_entry)
+        entry["piece"]["of"] = sid
+        result.update(producer=prid, script=new_script, source=sid)
+    elif piece is None:
+        prid, new_script = _carry_drawn(project, fid, to, a, b2, pid, entry, changes)
         result.update(producer=prid, script=new_script)
     b2.setdefault("panels", []).append(entry)
 
@@ -219,8 +257,12 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
             raise SpecError(path, problems)
         doc["schema"] = S.figure_schema(doc)
 
-    if style is not None and not (project.panel_dir(to, nid) / "style.json").exists():
-        changes.append((project.panel_dir(to, nid) / "style.json", style))
+    if of is not None:  # the style travels with the drawing: the source's
+        style, style_id = (style_src.read_text(encoding="utf-8") if style_src.is_file() else None), sid
+    else:
+        style_id = nid
+    if style is not None and not (project.panel_dir(to, style_id) / "style.json").exists():
+        changes.append((project.panel_dir(to, style_id) / "style.json", style))
     result["created"] = [rel(p, project.root) for p, _ in changes]
     changes += [(path, dump_json(doc)) for path, _, doc in docs]
     # The undo, in the order to apply it: each file as it was (text None: it did not exist; only

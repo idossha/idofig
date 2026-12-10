@@ -39,10 +39,12 @@ def _place(value: str | None) -> dict | None:
     if not value:
         return None
     try:
-        x, y, w, h = (float(v) for v in value.split(","))
+        vals = [float(v) for v in value.split(",")]
     except ValueError:
-        raise IdofigError("--place must be x,y,w,h in mm") from None
-    return {"x": x, "y": y, "w": w, "h": h}
+        vals = []
+    if len(vals) not in (2, 4):  # x,y: a piece's corner (its size is its part's)
+        raise IdofigError("--place must be x,y,w,h (or x,y for a piece) in mm")
+    return dict(zip("xywh", vals))
 
 
 def _value(text: str):
@@ -435,7 +437,7 @@ def parser() -> argparse.ArgumentParser:
     how.add_argument("--copy", action="store_true")
     p.add_argument("--to", help="the figure it goes to (default: its own, a duplicate)")
     p.add_argument("--id", help="its id there (default: its id, -2 … when taken)")
-    p.add_argument("--place", help="x,y,w,h in mm (default: where it was)")
+    p.add_argument("--place", help="x,y,w,h in mm, x,y for a piece (default: where it was)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_transfer)
 

@@ -36,6 +36,7 @@ from queue import Empty, Queue
 from typing import Callable
 
 from . import journals as J
+from . import pieces as PC
 from . import spec as S
 from ._version import __version__
 from .compose import compose
@@ -200,8 +201,9 @@ def _panel_own(project: Project, fid: str, doc: dict, pid: str) -> dict:
 @dataclass
 class PanelStatus:
     id: str
-    state: str  # fresh | stale | missing | image | orphan | failed
+    state: str  # fresh | stale | missing | image | orphan | failed | piece | detached (a piece's)
     producer: str | None = None
+    piece: dict | None = None  # a piece's {of, part} (0.17.0)
     cost: str | None = None  # the producer's: cheap (apps may rebuild it automatically) or expensive
     reasons: list[str] = field(default_factory=list)
     detached_styles: list[str] = field(default_factory=list)
@@ -219,6 +221,7 @@ class FigureStatus:
     panels: list[PanelStatus] = field(default_factory=list)
     figure_svg: str = "fresh"  # fresh | stale | missing
     detached_annotations: list[dict] = field(default_factory=list)
+    pieces: list[dict] = field(default_factory=list)  # compose's: where each piece is, or why not
     warnings: list[str] = field(default_factory=list)
     error: str | None = None
 
@@ -233,6 +236,7 @@ class FigureStatus:
             "figure_svg": self.figure_svg,
             "panels": [p.to_json() for p in self.panels],
             "detached_annotations": self.detached_annotations,
+            "pieces": self.pieces,
             "warnings": self.warnings,
             **({"error": self.error} if self.error else {}),
         }
@@ -303,6 +307,11 @@ def figure_status(project: Project, fid: str) -> FigureStatus:
 
     for pn in doc.get("panels", []):
         pid = pn["id"]
+        if "piece" in pn:
+            # Never built: what it shows is its source's drawing, whose state is its own entry. Its
+            # state here is compose's (piece, detached or missing), set below.
+            st.panels.append(PanelStatus(pid, "piece", piece={"of": pn["piece"]["of"], "part": pn["piece"]["part"]}))
+            continue
         if "image" in pn:
             ok = (project.root / pn["image"]).is_file()
             st.panels.append(PanelStatus(pid, "image" if ok else "missing",
@@ -390,7 +399,13 @@ def figure_status(project: Project, fid: str) -> FigureStatus:
     try:
         result = compose(project, fid, write=False)
         st.detached_annotations = result.detached
+        st.pieces = result.pieces
         st.warnings.extend(result.warnings)
+        by_piece = {pc["id"]: pc for pc in result.pieces}
+        for ps in st.panels:
+            if ps.piece is not None and by_piece[ps.id]["state"] != "placed":
+                ps.state = by_piece[ps.id]["state"]
+                ps.reasons.append(by_piece[ps.id]["reason"])
         try:
             on_disk = (project.figure_dir(fid) / "figure.svg").read_text(encoding="utf-8")
             st.figure_svg = "fresh" if on_disk == result.svg else "stale"
@@ -747,17 +762,30 @@ def compliance(project: Project, fid: str, doc: dict) -> tuple[list[str], list[s
             and any(pn.get("letter") for pn in doc.get("panels", []))):
         warnings.append(f"{fid}: panel letters are {size:g} pt; {jname} requires at least {lo:g} pt")
     for pn in doc.get("panels", []):
+        if "piece" in pn:  # its parts are its source's, checked there
+            continue
         try:
             man = read_json(project.panel_dir(fid, pn["id"]) / "manifest.json")
         except (FileNotFoundError, ValueError):
             continue
+        parts = man.get("parts", {})
+        # A hidden panel prints only what its pieces show (0.17.0): each part is read where it is
+        # placed, its finding named by the first piece that shows it, so an editor selects that
+        # piece; a part no piece shows is not printed and breaks no rule. Its ink is not held to the
+        # panel's box, which prints nowhere: a piece shows its part's whole box.
+        shown_in: dict[str, str] | None = None
+        if pn.get("hidden"):
+            shown_in = {}
+            for q in reversed(S.has_pieces(doc, pn["id"])):
+                q_part = S.panel_entry(doc, q)["piece"]["part"]
+                if q_part in parts:
+                    shown_in |= dict.fromkeys(PC.members(parts, q_part), q)
         # A trimmed panel's boxes are measured from its crop's corner (SPEC.md, manifest.json).
         frame = man.get("trim") or man.get("size") or {}
         w_pt, h_pt = frame.get("w_pt"), frame.get("h_pt")
         # Boxes another render measured are not checked for ink: 0.2.x boxed parts it never drew
         # and a set_dpi(300) panel at 300/72 its size (18 false findings on one project).
         current = drawn_under(man) == RENDER
-        parts = man.get("parts", {})
         # One finding per rule for a group's members (an axis' tick labels, a series' bars),
         # naming the group, which an editor selects: one per tick label made 20 of a port's 73.
         # A legend's entries count as its group when the legend is a part (a manifest written
@@ -765,10 +793,12 @@ def compliance(project: Project, fid: str, doc: dict) -> tuple[list[str], list[s
         group_of = {m: g for g, part in parts.items() if part.get("group") for m in part.get("members", [])}
         group_of |= {n: part["parent"] for n, part in parts.items()
                      if part.get("role") == "legend-entry" and part.get("parent") in parts}
-        found: dict[tuple[str, str], list[tuple[str, float]]] = {}  # (rule, part or group) → [(part, value)]
+        found: dict[tuple[str, str, str], list[tuple[str, float]]] = {}  # (rule, part or group, panel) → [(part, value)]
 
         def breaks(rule: str, name: str, value: float) -> None:
-            found.setdefault((rule, group_of.get(name, name)), []).append((name, value))
+            where = pn["id"] if shown_in is None else shown_in.get(name)
+            if where is not None:
+                found.setdefault((rule, group_of.get(name, name), where), []).append((name, value))
 
         def thin(name: str, w: float | None) -> None:
             if w is not None and w > 0 and lw.get("min") is not None and w < lw["min"] - 1e-6:
@@ -790,7 +820,7 @@ def compliance(project: Project, fid: str, doc: dict) -> tuple[list[str], list[s
                 continue
             if not box:  # not drawn, so it breaks no rule (a colorbar's dividers were stroke findings)
                 continue
-            if current and part.get("kind") in _INK_KINDS and not part.get("group") and w_pt and h_pt:
+            if current and part.get("kind") in _INK_KINDS and not part.get("group") and w_pt and h_pt and shown_in is None:
                 out = max(-box[0], -box[1], box[2] - w_pt, box[3] - h_pt) / PT_PER_MM
                 if out > _INK_TOLERANCE_MM:
                     breaks("ink", name, round(out, 2))
@@ -813,13 +843,13 @@ def compliance(project: Project, fid: str, doc: dict) -> tuple[list[str], list[s
                  "small": "{v} pt{n}; {j} requires at least {lo:g} pt",
                  "large": "{v} pt{n}; {j} states at most {hi:g} pt",
                  "thin": "{v} pt wide{n}; {j} states at least {lw:g} pt"}
-        for (rule, unit), hits in found.items():
+        for (rule, unit, where), hits in found.items():
             values = sorted(v for _, v in hits)
             v = f"{values[0]:g}" if values[0] == values[-1] else f"{values[0]:g}–{values[-1]:g}"
             n = f" ({len(hits)} parts)" if len(hits) > 1 else ""
             text = texts[rule].format(v=v, n=n, j=jname, lo=lo, hi=hi, lw=lw.get("min"))
             (errors if rule == "small" else warnings).append(
-                f"{fid}/{pn['id']}: {unit if len(hits) > 1 else hits[0][0]} is {text}")
+                f"{fid}/{where}: {unit if len(hits) > 1 else hits[0][0]} is {text}")
     return errors, warnings
 
 
