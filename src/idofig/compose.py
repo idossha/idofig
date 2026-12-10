@@ -42,7 +42,7 @@ from .units import PT_PER_MM, fmt
 _DECL = re.compile(r"^\s*<\?xml[^>]*\?>\s*", re.S)
 _DOCTYPE = re.compile(r"<!DOCTYPE[^>]*>\s*", re.S)
 _ROOT_OPEN = re.compile(r"<svg\b([^>]*)>", re.S)
-_ID = re.compile(r'\bid="([^"]+)"')
+_ID = re.compile(r'(?<![\w:.-])id="([^"]+)"')  # an id attribute, never data-id=
 _VIEWBOX = re.compile(r'viewBox="([^"]+)"')
 _WH = re.compile(r'\b(width|height)="([0-9.]+)(pt|px|mm|in)?"')
 _UNIT_TO_PT = {None: 0.75, "px": 0.75, "pt": 1.0, "mm": PT_PER_MM, "in": 72.0}
@@ -425,6 +425,10 @@ def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeR
 
     panels = doc.get("panels", [])
     by_id = {pn["id"]: pn for pn in panels}
+    for pn in panels:
+        if PC.reserved(pn["id"]):  # kept from 0.17–0.18 (spec._reserved): said until the next edit renames a piece
+            warnings.append(f"panel id {pn['id']!r} is an id figure.svg gives something else"
+                            + ("; the figure's next edit renames the piece" if "piece" in pn else ": rename the panel"))
     # What each panel and letter covers (mm, figure.json's frame): checked against the figure's
     # edges, and what the height fits when figure.json states none.
     boxes: list[tuple[str, float, float, float, float]] = []
@@ -519,10 +523,12 @@ def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeR
         size = float(letters["size_pt"])
         font = _font(size, letters.get("weight", "bold"), css_color(letters["color"]))
         ox, oy = (v * PT_PER_MM for v in letters.get("offset_mm", [0, 0]))
+        stale = {pc["id"] for pc in piece_info if pc["state"] == "stale"}
         for pn in panels:
             letter = pn.get("letter")
             # a hidden panel shows only through its pieces; a piece not drawn has nothing to letter
-            if not letter or pn.get("hidden") or ("piece" in pn and not isinstance(pieces.get(pn["id"]), _Piece)):
+            if not letter or pn.get("hidden") or ("piece" in pn and not isinstance(pieces.get(pn["id"]), _Piece)
+                                                  and pn["id"] not in stale):
                 continue
             text = J.format_letter(letter, letters)
             # The figure-wide rule places every letter; a panel's own offset moves just its
@@ -534,6 +540,8 @@ def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeR
             # print): its cap height, and 0.6 em a character across (ponytail: no font metrics).
             boxes.append((f"the letter of panel {pn['id']!r}", lx / PT_PER_MM, (ly - size * 0.74) / PT_PER_MM,
                           size * 0.6 * len(text) / PT_PER_MM, size * 0.74 / PT_PER_MM))
+            if pn["id"] in stale:  # in the fit as its piece is, so the figure's size does not change; not drawn
+                continue
             body.append(
                 f'<text id="{pn["id"]}.letter" data-idofig-role="letter" x="{fmt(lx)}" y="{fmt(ly)}" '
                 f'style="{font}">{escape(text)}</text>'
@@ -608,20 +616,27 @@ def _piece(pn: dict, by_id: dict, drawn: dict, manifests: dict, pieces: dict, in
     pid, place, pc = pn["id"], pn["place"], pn["piece"]
     of, part = pc["of"], pc["part"]
     entry = {"id": pid, "of": of, "part": part}
+    r = inside = None
     if of not in by_id:
         why, state = f"panel {of!r} no longer exists", "detached"
     elif drawn.get(of) is None or of not in manifests:
         why, state = f"panel {of!r} has not been built", "missing"
-    elif drawn_under(manifests[of]) != RENDER:
-        # Boxes another render measured are not where this one draws (0.2.x boxed parts it never
-        # drew; a set_dpi(300) panel at 300/72 its size): cut from them, a piece showed the wrong
-        # region and read `placed`. Compliance skips such boxes the same way.
-        why, state = (f"panel {of!r} was drawn by an idofig of another render ({drawn_under(manifests[of])}, "
-                      f"this one draws {RENDER}): rebuild it"), "stale"
     else:
         inside = PC.nesting(drawn[of][1], of, manifests[of].get("parts", {}))
         r = PC.region(manifests[of], of, part, pc.get("pad_mm", PC.PAD_MM), inside)
         why, state = (r, "detached") if isinstance(r, str) else (None, "placed")
+        render = drawn_under(manifests[of])
+        if why is None and not PC.FIRST_CUT_RENDER <= render <= RENDER:
+            # A manifest and the panel.svg beside it come from one run, and a piece is cut by ids, so
+            # any render that names every drawn artist is cut as this one is (0.21.0: 0.19 drew no
+            # piece of render 8, and build keeps such a panel fresh when its producer's own idofig
+            # drew it, so the figure lost every piece for good).
+            why, state = ((f"panel {of!r} was drawn by an idofig of render {render} (before 0.14), whose drawing "
+                           "gives figure-level text, annotation arrows and inset axes no part, so a piece of it "
+                           "would leave their ink out: upgrade idofig where its producer runs, then rebuild "
+                           "the figure with --force") if render < PC.FIRST_CUT_RENDER else
+                          (f"panel {of!r} was drawn by a newer idofig (render {render}; this one composes "
+                           f"{RENDER}): upgrade the idofig that composes"), "stale")
     if why is not None:
         # Kept in figure.json and reported, never drawn elsewhere: re-attached with the piece op.
         pieces[pid] = why
@@ -630,6 +645,10 @@ def _piece(pn: dict, by_id: dict, drawn: dict, manifests: dict, pieces: dict, in
             missing.append(pid)
         else:
             warnings.append(f"piece {pid!r} is {state}: {why}")
+        if state == "stale":  # not drawn, but still in the fit: the figure's size never changes unsaid
+            (x0, y0, x1, y1), (ix, iy) = r
+            boxes.append((f"piece {pid!r}", place["x"] + (x0 - ix) / PT_PER_MM, place["y"] + (y0 - iy) / PT_PER_MM,
+                          (x1 - x0) / PT_PER_MM, (y1 - y0) / PT_PER_MM))
         return []
     (x0, y0, x1, y1), (ix, iy) = r
     w, h = x1 - x0, y1 - y0
@@ -642,8 +661,11 @@ def _piece(pn: dict, by_id: dict, drawn: dict, manifests: dict, pieces: dict, in
     pieces[pid] = _Piece(of, part, (ox, oy), names)
     box = [round((ox + x0) / PT_PER_MM, 3), round((oy + y0) / PT_PER_MM, 3), round(w / PT_PER_MM, 3), round(h / PT_PER_MM, 3)]
     boxes.append((f"piece {pid!r}", *box))
-    used = PC.cut(drawn[of][1], of, parts, names)
+    used, why_box = PC.cut(drawn[of][1], of, parts, names)
     info.append({**entry, "state": "placed", "box_mm": box, "cut": "parts" if used is not None else "box"})
+    if render != RENDER and (said := f"panel {of!r} was drawn by an idofig of render {render} (this one draws "
+                                     f"{RENDER}); its pieces are cut from that drawing, as it prints") not in warnings:
+        warnings.append(said)
     # the drawing's own coordinates are the manifest's plus a trimmed source's crop corner
     head = (f'<g id="{pid}" data-idofig-panel="{pid}" data-idofig-piece="{of}" '
             f'transform="translate({fmt(ox - tx)} {fmt(oy - ty)})"')
@@ -654,10 +676,12 @@ def _piece(pn: dict, by_id: dict, drawn: dict, manifests: dict, pieces: dict, in
             return [f"{head}>{used}</g>"]
         return [f'{head} clip-path="url(#{pid}.clip)"><clipPath id="{pid}.clip"><rect x="{fmt(tx)}" y="{fmt(ty)}" '
                 f'width="{fmt(trim["w_pt"])}" height="{fmt(trim["h_pt"])}"/></clipPath>{used}</g>']
-    href = of if by_id[of].get("hidden") else f"{of}.drawing"
+    # Said, not silent (0.21.0): the rectangle prints whatever else of the drawing lies in it that is no
+    # other part's (`PC.prune`), and that ink no check reads.
+    warnings.append(f"piece {pid!r} is cut as a rectangle of {of!r}'s drawing: {why_box}")
     return [f'{head} clip-path="url(#{pid}.clip)">'
             f'<clipPath id="{pid}.clip"><rect x="{fmt(x0 + tx)}" y="{fmt(y0 + ty)}" width="{fmt(w)}" '
-            f'height="{fmt(h)}"/></clipPath><use xlink:href="#{href}"/></g>']
+            f'height="{fmt(h)}"/></clipPath>{PC.prune(drawn[of][1], of, parts, names)}</g>']
 
 
 def _image_panel(pid: str, src: Path, x: float, y: float, place: dict) -> str:

@@ -68,8 +68,10 @@ LOCK_SCHEMA = 1
 # (where a canvas puts a handle on each): every panel with such a line has another manifest with
 # no input changed. 9, 0.20.0: a re-boxed axes of fixed aspect is drawn from its top-left corner, a
 # moved inset and a colorbar follow a re-boxed axes, and a limit is the lowest/highest value shown:
-# a panel with any of them is drawn otherwise with no input changed.
-RENDER = 9
+# a panel with any of them is drawn otherwise with no input changed. 10, 0.21.0: a picture
+# `idofig.image` placed keeps its aspect when re-boxed (w_mm/h_mm), as an image axes does: one
+# re-boxed under 9 was stretched to the box, with no input changed.
+RENDER = 10
 
 
 def drawn_under(manifest: dict) -> int:

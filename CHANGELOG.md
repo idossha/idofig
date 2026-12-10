@@ -4,6 +4,38 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.21.0] — unreleased
+
+### Changed
+
+- **Imploding a panel puts it back together and says what it dropped.** A moved piece is put back,
+  and the answer's `notes` list every move, piece letter, `pad_mm`, hand-added piece and annotation
+  that implode dropped or detached. Only a detached piece (its part no longer drawn) still needs
+  `discard: true`. Before, implode refused after any ordinary rebuild — new data or wider tick labels
+  made every untouched piece look moved — and `discard` then dropped real work without a word.
+- **Pieces of a panel drawn by another idofig are drawn.** A panel whose producer runs under its own
+  interpreter stays fresh with a warning; its pieces are now cut from that drawing when it names
+  every artist (idofig 0.14 or later), with one warning. A drawing from before 0.14 leaves its
+  pieces stale, says in words what to do, and keeps them in the figure's size.
+- **Resizing a picture placed with `idofig.image` keeps its shape.** `w_mm`/`h_mm` fit it inside the
+  size asked from its top-left corner, as for an image axes, and the panel's warnings say the size
+  drawn. Before, the picture was stretched to the box. Every panel is rebuilt once after updating.
+- **A figure exploded by idofig 0.17 or 0.18 with a part named `letter`, `clip`, `trim` or `drawing`
+  opens again.** It composes with a warning, and its next edit renames the piece (`grid.letter` →
+  `grid.letter-2`, anchors following), saying so in the answer. A new id of that kind is still refused.
+
+### Fixed
+
+- **A piece prints what the whole panel printed.** A fill, stroke or font set on an enclosing group
+  is kept, and a translucent group over several of a piece's parts blends them once, as before the
+  explode.
+- **Every drawn part is in exactly one piece, stacked where it was drawn.** A part drawn inside
+  another subplot's group goes with that subplot (it printed twice), a legend drawn last stays on top,
+  and explode refuses, naming the parts, rather than leave any out.
+- **A piece that can only be cut as a rectangle says so**, with a warning naming the part, and no
+  longer prints a neighbouring piece's ink a second time. A part whose name holds `#`, `%` or a space
+  is one of these (no renderer references such an id reliably); `(`, `)` and `/` work.
+
 ## [0.20.0] — unreleased
 
 ### Changed

@@ -19,7 +19,7 @@ status        {figures?}                → figure statuses
 compose       {figure}                  → compose result (figure.svg written)
 build         {figures?, only?, force?, include_expensive?, retry_failed?, timeout?}  → build report
 cancel                                  → {cancelled, dropped}: stops the running build, drops queued ones
-update_figure {figure, ops}             → {before, after_sha, doc, compose}
+update_figure {figure, ops}             → {before, after_sha, doc, compose, notes}
 update_style  {figure, panel, part, props}  → {before, after_sha, path}   (props null → reset the part)
 move_style    {figure, panel, from, to}     → {before, after_sha, path}   (re-attach a detached override)
 restore       {path, text, expect_sha}  → restores a file for undo, only if unchanged since;
@@ -307,9 +307,12 @@ class Server:
     def m_update_figure(self, rid, figure, ops):
         path = self.project.figure_json(figure)
         before_text = path.read_text(encoding="utf-8")
-        _, after = S.update_figure(path, ops, width_of=J.width_of(self.project), built_of=lambda pid: self._built(figure, pid))
+        notes: list[str] = []
+        _, after = S.update_figure(path, ops, width_of=J.width_of(self.project),
+                                   built_of=lambda pid: self._built(figure, pid), notes=notes)
         result = compose(self.project, figure, write=True)
-        return {"before": before_text, "after_sha": sha256_file(path), "doc": after, "compose": result.to_json()}
+        return {"before": before_text, "after_sha": sha256_file(path), "doc": after, "compose": result.to_json(),
+                "notes": notes}
 
     def _drawing(self, figure: str, panel: str) -> str:
         """The panel whose drawing ``panel`` shows: a piece's source (0.17.0), else itself. A piece

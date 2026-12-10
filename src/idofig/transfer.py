@@ -20,6 +20,7 @@ import copy
 import re
 from pathlib import Path
 
+from . import pieces as PC
 from . import spec as S
 from .errors import IdofigError, SpecError
 from .fsutil import dump_json, loads, rel, sha256_file, sha256_json, write_atomic
@@ -437,7 +438,7 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
         # new panel there could read fresh with the old drawing), its style.json. The id is free
         # only when nothing is left but the very style travelling (the same panel coming back).
         d = project.panel_dir(to, i)
-        if i in taken or i in locked:
+        if i in taken or i in locked or PC.reserved(i):  # a legacy id (0.17–0.18) is never carried anew
             return False
         kept = {p.name for p in d.iterdir()} if d.is_dir() else set()
         return kept <= {"style.json"} and (not kept or (style is not None

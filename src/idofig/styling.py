@@ -704,9 +704,12 @@ def _follow(cb: Bbox, old: Bbox, new: Bbox, loc: str) -> Bbox:
 
 
 def aspect_locked(ax) -> bool:
-    """Whether matplotlib shrinks the axes' box to an aspect at every draw (an image, an equal
-    aspect, a box aspect, polar, 3D) rather than drawing the box it is given."""
+    """Whether a re-box keeps the axes' aspect: matplotlib shrinks the box to one at every draw (an
+    image, an equal aspect, a box aspect, polar, 3D), or the axes is a picture `idofig.image` placed
+    (0.21.0) — drawn with ``aspect="auto"`` to fill its box exactly, so given a box of another
+    shape it stretched the picture (a brain render drawn wide and flat)."""
     return (getattr(ax, "name", None) == "3d" or ax.get_box_aspect() is not None
+            or getattr(ax, "_idofig_picture", False)
             or (ax.get_aspect() != "auto" and ax.get_adjustable() == "box"))
 
 

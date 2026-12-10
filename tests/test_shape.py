@@ -453,3 +453,42 @@ def test_a_style_json_using_a_newer_key_under_an_older_schema_is_refused_naming_
         S.load_style(path)  # 0.19 read it, and 0.4–0.17 drew it unshaped, fresh
     path.write_text(json.dumps({"schema": 1, "trim": True, "parts": {}}))
     assert any('set "schema": 2' in x for x in S.validate_style(json.loads(read(path))))
+
+
+PICTURE = '''
+import numpy as np
+import idofig as idf
+
+p = idf.panels("pic")
+idf.image(p["pic"], np.linspace(0, 1, 200).reshape(10, 20), 5, 5, 40, 40, name="brain", cmap="gray")
+idf.save(p)
+'''
+
+
+def _picture(project):
+    """The <image> as panel.svg draws it: (x, y, w, h) in pt, from its pixel size and its matrix."""
+    svg = read(project.panel_dir("fig-1", "pic") / "panel.svg")
+    m = re.search(r'<image\b[^>]*?width="([\d.]+)" height="([\d.]+)" transform="matrix\(([^)]*)\)"', svg)
+    a, _, _, d, e, f = (float(v) for v in m.group(3).split())
+    return e, f, float(m.group(1)) * a, float(m.group(2)) * d
+
+
+def test_a_picture_re_boxed_keeps_its_aspect_from_its_top_left(tmp_path, monkeypatch):
+    """`idofig.image` draws with aspect="auto" to fill its box: re-boxed to 30 × 30 mm, 0.20 drew the
+    20 × 10 px picture 30 × 30 mm, stretched. The expectation is the array's own 2:1 shape."""
+    root = tmp_path / "proj"
+    write(root / "idofig.toml", 'journal = "nature"\n')
+    write(root / "figures" / "fig-1" / "figure.json", json.dumps({
+        "schema": 2, "id": "fig-1", "width": {"preset": "double"},
+        "producers": [{"id": "make", "run": ["python", "figures/fig-1/make.py"], "panels": ["pic"]}],
+        "panels": [{"id": "pic", "place": {"x": 0, "y": 0, "w": 50, "h": 50}}], "annotations": []}))
+    write(root / "figures" / "fig-1" / "make.py", PICTURE)
+    monkeypatch.chdir(root)
+    project = find_project(root)
+    assert build(project).ok
+    x0, y0, w0, h0 = _picture(project)
+    assert w0 == pytest.approx(2 * h0, abs=0.01)
+    _style(project, "pic", brain={"w_mm": 30, "h_mm": 30})
+    assert build(project).ok
+    assert _picture(project) == pytest.approx((x0, y0, 30 * PT_PER_MM, 15 * PT_PER_MM), abs=0.01)
+    assert any(w.startswith("brain: w_mm × h_mm 30.00 × 30.00 drawn 30.00 × 15.00 mm") for w in _man(project, "pic")["warnings"])

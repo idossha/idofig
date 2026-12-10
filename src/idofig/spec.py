@@ -250,11 +250,7 @@ def validate_figure(doc: Any, *, expected_id: str | None = None) -> list[str]:
         elif pid in panel_ids:
             p.append(f"{where}.id {pid!r} is used twice")
         else:
-            panel_ids.add(pid)
-            if PC.reserved(pid):
-                # figure.svg gives such an id to something of another panel (pieces.RESERVED_SUFFIXES)
-                p.append(f"{where}.id {pid!r} is an id figure.svg gives something else: it may not be "
-                         f"{' or '.join(PC.RESERVED_IDS)} or end in {', '.join(PC.RESERVED_SUFFIXES)}")
+            panel_ids.add(pid)  # a reserved id is refused only when new: `edited_figure`
         if "letter" in pn and pn["letter"] is not None and not (
             isinstance(pn["letter"], str) and 0 < len(pn["letter"]) <= 3
         ):
@@ -493,17 +489,20 @@ def _find(items: list, key: str, where: str) -> dict:
 
 
 def apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | None = None,
-              built_of: Callable[[str], tuple[dict, str] | None] | None = None) -> dict:
+              built_of: Callable[[str], tuple[dict, str] | None] | None = None,
+              notes: list[str] | None = None) -> dict:
     """Apply edit operations to a copy of ``doc``. Validation happens after, on the result.
 
     ``width_of`` resolves a document's width to millimetres (it needs the journal); with it,
     a ``width`` op scales the layout to the new width (see ``_scale_layout``). ``built_of``
     reads a panel's built manifest and panel.svg (``None``: not built), which ``explode`` cuts its
-    pieces from, in the order the drawing stacks them, and ``implode`` compares its pieces with."""
+    pieces from, in the order the drawing stacks them, and ``implode`` compares its pieces with.
+    ``notes`` receives what an operation did that its caller did not spell out (what ``implode``
+    dropped), for the answer."""
     if not isinstance(ops, list) or not all(isinstance(op, dict) for op in ops):
         raise SpecError("figure.json", ["ops must be a list of objects"])
     try:
-        return _apply_ops(doc, ops, width_of, built_of)
+        return _apply_ops(doc, ops, width_of, built_of, [] if notes is None else notes)
     except KeyError as exc:
         raise SpecError("figure.json", [f"operation is missing the field {exc.args[0]!r}"]) from None
     except NotJSONError:  # the journal preset a `width` op reads (width_of) names itself, not a bad operation
@@ -593,7 +592,10 @@ def _exploded(out: dict, pid: str, built: tuple[dict, str] | None) -> list[dict]
     if not built:
         raise SpecError("figure.json", [f"panel {pid!r} has not been built: build it, then explode it"])
     manifest, svg = built
-    names = PC.explode_parts(manifest, svg)
+    try:
+        names = PC.explode_parts(manifest, svg)
+    except ValueError as exc:  # a drawn part in no piece or in two: refused, never lost
+        raise SpecError("figure.json", [f"panel {pid!r} cannot be exploded: {exc}"]) from None
     inside = PC.nesting(svg, "", manifest.get("parts", {}))
     if not names:
         raise SpecError("figure.json", [f"panel {pid!r} draws no part to cut a piece from"])
@@ -642,52 +644,76 @@ def _explode(out: dict, pid: str, built: tuple[dict, str] | None) -> None:
     src["hidden"] = True
 
 
-def _implode(out: dict, pid: str, built: tuple[dict, str] | None, discard: bool) -> None:
-    """Remove ``pid``'s pieces and show it whole. An annotation anchored to a part or an axes of a
-    piece is re-anchored to the source (the same part, where the source draws it); one anchored to a
-    point of a piece is kept, detached, as for any removed panel.
+def _implode(out: dict, pid: str, built: tuple[dict, str] | None, discard: bool, notes: list[str]) -> None:
+    """Remove ``pid``'s pieces and show it whole: put it back together. An annotation anchored to a
+    part or an axes of a piece is re-anchored to the source (the same part, where the source draws
+    it); one anchored to a point of a piece is kept, detached.
 
-    Nothing is dropped unasked (0.19.0): a piece that is not as explode would make it now — moved,
-    lettered, re-cut, detached, or added by hand — is the author's work, and implode refuses, naming
-    each, unless ``discard`` says to drop them. 0.17 removed them all without a word."""
+    What it drops is listed in ``notes`` (0.21.0): a piece placed elsewhere than the panel draws its
+    part (put back), a letter of its own or printed elsewhere, a ``pad_mm``, a piece explode does not
+    make (added by hand, a duplicate), and each annotation it detaches. Only a detached piece — its
+    part no longer drawn, so the piece is the one record of what it showed — refuses implode until
+    ``discard: true``. 0.19 refused any piece unlike explode's of the moment, so after an ordinary
+    rebuild (new data, wider tick labels) every untouched piece read as moved and implode needed
+    ``discard``, which then dropped real work without a word."""
     src = _find(out["panels"], pid, "panel")
-    gone = set(has_pieces(out, pid))
+    gone = has_pieces(out, pid)
     if not gone and not src.get("hidden"):
         raise SpecError("figure.json", [f"panel {pid!r} has no pieces and is not hidden: nothing to implode"])
-    if gone and not discard:
-        try:
-            fresh = {m["id"]: m for m in _exploded(out, pid, built)}
-        except SpecError:
-            fresh = {}  # not built, or no letter fits: nothing can be shown to be explode's own
-        changed = [q for q in out["panels"] if q.get("id") in gone and fresh.get(q["id"]) != q]
-        if changed:
-            raise SpecError("figure.json", [
-                f"imploding {pid!r} would drop what its pieces hold that explode did not give them: "
-                + "; ".join(f"{q['id']} ({_what_changed(q, fresh.get(q['id']), built)})" for q in changed)
-                + " — put them back, or implode with discard: true"])
+    pieces = [q for q in out["panels"] if q.get("id") in gone]
+    manifest, svg = built if built else ({}, None)
+    inside = PC.nesting(svg, "", manifest.get("parts", {})) if svg is not None else {}
+    lost = {q["id"]: why for q in pieces if built and isinstance(why := PC.region(manifest, pid, q["piece"]["part"], 0, inside), str)}
+    if lost and not discard:
+        raise SpecError("figure.json", [
+            f"imploding {pid!r} would drop detached pieces, the one record of what each showed: "
+            + "; ".join(f"{q} ({why})" for q, why in lost.items())
+            + " — re-attach them (the piece op) or remove them, or implode with discard: true"])
+    try:
+        made = {m["piece"]["part"]: m for m in _exploded(out, pid, built)}
+    except SpecError:
+        made = {}  # not built, or no letter fits: places are then not compared
+    sx, sy = src["place"]["x"], src["place"]["y"]
+    seen: set[str] = set()
+    for q in pieces:
+        part, said = q["piece"]["part"], []
+        if q["id"] in lost:
+            said.append(f"detached ({lost[q['id']]})")
+        elif part not in made or part in seen:
+            said.append(f"a piece explode does not make (of {part!r})")
+        else:
+            seen.add(part)
+            dx, dy = (round(q["place"][k] - made[part]["place"][k], 3) for k in ("x", "y"))
+            if dx or dy:
+                said.append(f"placed {dx:+g}, {dy:+g} mm from where the panel draws it")
+        if not made and not said:
+            said.append("its place (the panel is not built, so it is not compared)")
+        if "pad_mm" in q["piece"]:
+            said.append(f"pad_mm {q['piece']['pad_mm']:g}")
+        if q.get("letter") is not None:
+            if q["letter"] != src.get("letter"):
+                said.append(f"letter {q['letter']!r}")
+            else:  # the panel's own letter, which it prints again: only where it prints can differ
+                qx, qy = q.get("letter_offset_mm", (0, 0))
+                px, py = src.get("letter_offset_mm", (0, 0))
+                if abs(q["place"]["x"] + qx - sx - px) > 0.0005 or abs(q["place"]["y"] + qy - sy - py) > 0.0005:
+                    said.append(f"letter {q['letter']!r} printed elsewhere than the panel's")
+        if said:
+            notes.append(f"implode {pid!r} dropped {q['id']}: " + "; ".join(said))
     out["panels"] = [p for p in out["panels"] if p.get("id") not in gone]
     src.pop("hidden", None)
     for a in out["annotations"]:
         for anchor in [a.get(k) for k in ("at", "from", "to")] + list(a.get("via") or []):
-            if isinstance(anchor, dict) and anchor.get("panel") in gone and ("part" in anchor or "data" in anchor):
-                anchor["panel"] = pid
+            if isinstance(anchor, dict) and anchor.get("panel") in gone:
+                if "part" in anchor or "data" in anchor:
+                    anchor["panel"] = pid
+                else:
+                    notes.append(f"implode {pid!r} detached annotation {a.get('id')!r}: it is anchored to a point "
+                                 f"of piece {anchor['panel']!r}")
 
 
-def _what_changed(q: dict, made: dict | None, built: tuple[dict, str] | None) -> str:
-    """What a piece holds that implode would drop, in a few words."""
-    if not built:
-        return "its source is not built, so its place cannot be compared"
-    if made is None:
-        part = q["piece"].get("part")
-        return (f"detached: part {part!r} is not drawn" if isinstance(PC.region(built[0], "", part, 0), str)
-                else "not one explode makes")
-    what = [w for k, w in (("place", "moved"), ("letter", "lettered"), ("letter_offset_mm", "letter moved"),
-                           ("piece", "re-cut")) if q.get(k) != made.get(k)]
-    return ", ".join(what) or "changed"
-
-
-def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | None = None,
-               built_of: Callable[[str], tuple[dict, str] | None] | None = None) -> dict:
+def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | None,
+               built_of: Callable[[str], tuple[dict, str] | None] | None, notes: list[str]) -> dict:
     for op in ops:
         _check_op_fields(op)
     out = copy.deepcopy(doc)
@@ -857,7 +883,7 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
         elif kind == "implode":
             if op.get("discard", False) not in (True, False):
                 raise SpecError("figure.json", [f"implode's discard must be true or false (got {op['discard']!r})"])
-            _implode(out, op["panel"], built_of(op["panel"]) if built_of else None, op.get("discard", False))
+            _implode(out, op["panel"], built_of(op["panel"]) if built_of else None, op.get("discard", False), notes)
         elif kind == "hide":
             # A panel shown only through its pieces: drawn, built and checked, composed only by them.
             pn = _find(out["panels"], op["panel"], "panel")
@@ -894,15 +920,47 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
     return out
 
 
+def _reserved(before: dict, after: dict, notes: list[str]) -> list[str]:
+    """A panel id figure.svg gives something else (`pieces.reserved`) is refused when an edit brings
+    it, and kept when the figure had it (0.21.0): 0.17–0.18 exploded a part named ``letter`` into
+    piece ``grid.letter``, and 0.19 refusing every such figure on read made each op and compose of it
+    fail until edited by hand. A kept piece is renamed here (it has no files; its anchors follow) and
+    the rename noted; a kept drawn panel stays, warned at compose."""
+    had = {pn.get("id") for pn in before.get("panels", []) if isinstance(pn, dict)}
+    problems, taken = [], {pn.get("id") for pn in after.get("panels", []) if isinstance(pn, dict)}
+    for pn in after.get("panels", []):
+        pid = pn.get("id") if isinstance(pn, dict) else None
+        if not isinstance(pid, str) or not PC.reserved(pid):
+            continue
+        if pid not in had:
+            problems.append(f"panel id {pid!r} is an id figure.svg gives something else: it may not be "
+                            f"{' or '.join(PC.RESERVED_IDS)} or end in {', '.join(PC.RESERVED_SUFFIXES)}")
+        elif "piece" in pn:
+            new, n = f"{pid}-2", 3
+            while new in taken or PC.reserved(new):
+                new, n = f"{pid}-{n}", n + 1
+            taken.add(new)
+            pn["id"] = new
+            for a in after.get("annotations", []):
+                for anchor in [a.get(k) for k in ("at", "from", "to")] + list(a.get("via") or []):
+                    if isinstance(anchor, dict) and anchor.get("panel") == pid:
+                        anchor["panel"] = new
+            notes.append(f"piece {pid!r} renamed {new!r}: figure.svg gives {pid!r} to something of panel "
+                         f"{pid.rsplit('.', 1)[0]!r}")
+    return problems
+
+
 def edited_figure(path: Path | str, ops: list[dict], width_of: Callable[[dict], float] | None = None,
-                  built_of: Callable[[str], tuple[dict, str] | None] | None = None) -> tuple[dict, dict]:
+                  built_of: Callable[[str], tuple[dict, str] | None] | None = None,
+                  notes: list[str] | None = None) -> tuple[dict, dict]:
     """What ``update_figure`` would write, refused as it would be, writing nothing: (before, after).
     A caller that writes another file with the edit (a new producer's script) asks this first, so a
     refused edit leaves nothing behind."""
     path = Path(path)
     before = load_figure(path)
-    after = apply_ops(before, ops, width_of, built_of)
-    problems = validate_figure(after, expected_id=path.parent.name)
+    notes = [] if notes is None else notes
+    after = apply_ops(before, ops, width_of, built_of, notes)
+    problems = validate_figure(after, expected_id=path.parent.name) + _reserved(before, after, notes)
     if problems:
         raise SpecError(path, problems)
     after["schema"] = figure_schema(after)  # on a valid figure; any of 2, 3 and 4 is valid either way
@@ -915,9 +973,11 @@ def edited_figure(path: Path | str, ops: list[dict], width_of: Callable[[dict], 
 
 
 def update_figure(path: Path | str, ops: list[dict], width_of: Callable[[dict], float] | None = None,
-                  built_of: Callable[[str], tuple[dict, str] | None] | None = None) -> tuple[dict, dict]:
-    """Read fresh, apply ``ops``, validate, write atomically. Returns (before, after)."""
-    before, after = edited_figure(path, ops, width_of, built_of)
+                  built_of: Callable[[str], tuple[dict, str] | None] | None = None,
+                  notes: list[str] | None = None) -> tuple[dict, dict]:
+    """Read fresh, apply ``ops``, validate, write atomically. Returns (before, after); ``notes``
+    receives what the edit did beyond its operations (`apply_ops`, `_reserved`)."""
+    before, after = edited_figure(path, ops, width_of, built_of, notes)
     if after != before:
         write_json(path, after)
     return before, after

@@ -123,4 +123,5 @@ def image(fig, src, left: float, bottom: float, width: float, height: float, *, 
     kwargs.setdefault("extent", (left_px - 0.5, left_px + w_px - 0.5, top + h_px - 0.5, top - 0.5))
     mark_part(ax.imshow(pixels, aspect="auto", **kwargs), "image")
     ax.set_axis_off()
+    ax._idofig_picture = True  # aspect="auto" fills the box, so a re-box keeps the box's aspect (styling.aspect_locked)
     return ax

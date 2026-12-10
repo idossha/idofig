@@ -66,7 +66,7 @@ All under `src/idofig/`.
 | `styling.py`, `props.py` | style application and one capability registry: pre-layout styling, legacy post-layout offsets, common `axes_transforms`/`artist_transforms` matrices; `svgpost.transform_groups` applies them and `draw._measure` follows actual SVG ancestry. Validates finite geometry and unsupported setters; `css_color` normalizes colours |
 | `mplsetup.py`, `svgpost.py` | deterministic rc, bundled fonts, SVG post-processing |
 | `compose.py` | figure.json + panels → figure.svg (letters, image panels, pieces, annotations) |
-| `pieces.py` | a piece (0.17.0): what belongs to a part, the box a piece covers, the parts `explode` cuts, and the `<use>` of each part's group a piece draws (0.19.0) — derived from a manifest and the drawing, stdlib only |
+| `pieces.py` | a piece (0.17.0): what belongs to a part (one owner each, read from the drawing first, 0.21.0), the box a piece covers, the parts `explode` cuts, and the `<use>` of each part's group a piece draws (0.19.0; ancestors carried whole and once, 0.21.0) or a rectangle-cut copy — derived from a manifest and the drawing, stdlib only |
 | `images.py` | the natural size of an image panel's file, read from its header (no imaging library) |
 | `build.py` | producers, staging, lock, status, check, compliance |
 | `transfer.py` | a panel moved or copied to another figure or duplicated (0.16.0; a piece takes its source along, hidden, 0.17.0): what travels, what is refused, all-or-nothing `commit`, `restore_files` (one undo step across figures) |
