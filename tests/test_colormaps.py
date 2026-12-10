@@ -12,24 +12,39 @@ from __future__ import annotations
 import io
 import json
 import re
+import time
 
 import matplotlib
+import pytest
 from matplotlib.colors import to_hex
 
 from conftest import read
 from idofig import cli
 from idofig import spec as S
 from idofig.build import build
-from idofig.colormaps import FAMILIES, STOPS, answer
+from idofig.colormaps import FAMILIES, STOPS, ColormapsRefused, answer
 from idofig.serve import Server
 
 HEX = re.compile(r"#[0-9a-f]{6}")
 
 
-def _rpc(server, method):
+def _rpc(server, method, wait_s=60):
+    """One request and its reply. `colormaps` answers from its own thread (the first time), so the
+    reply is waited for, never assumed to be there when dispatch returns."""
     server.out = io.StringIO()
     server.dispatch({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}})
+    until = time.monotonic() + wait_s
+    while not server.out.getvalue() and time.monotonic() < until:
+        time.sleep(0.01)
     return json.loads(server.out.getvalue().splitlines()[-1])
+
+
+def _fake_python(tmp_path, body):
+    """An executable standing in for the child Python: it ignores its arguments and runs `body`."""
+    exe = tmp_path / "fake-python"
+    exe.write_text("#!/bin/sh\n" + body + "\n")
+    exe.chmod(0o755)
+    return str(exe)
 
 
 def test_the_answer_is_the_installed_matplotlibs_and_the_same_twice():
@@ -70,6 +85,38 @@ def test_serve_answers_once_and_keeps_it(project, monkeypatch):
     assert first == answer()
     monkeypatch.setattr("idofig.colormaps.answer", lambda: 1 / 0)  # a second computation would fail
     assert _rpc(srv, "colormaps")["result"] == first
+
+
+def test_a_line_before_the_answer_is_not_the_answer(tmp_path):
+    ok = '{"palettes": [], "colormaps": []}'
+    assert answer(_fake_python(tmp_path, f"echo 'a site hook says hello'; echo '{ok}'")) == json.loads(ok)
+
+
+@pytest.mark.parametrize("body", ["echo 'no json here'", "echo '[1, 2]'", "true"])
+def test_a_child_that_prints_no_answer_is_refused_with_a_code(tmp_path, body):
+    with pytest.raises(ColormapsRefused) as got:
+        answer(_fake_python(tmp_path, body))
+    assert got.value.reason == "error"
+
+
+def test_a_child_that_hangs_is_refused_and_never_holds_the_reader(project, tmp_path, monkeypatch):
+    with pytest.raises(ColormapsRefused) as got:
+        answer(_fake_python(tmp_path, "sleep 30"), timeout=0.3)
+    assert got.value.reason == "error"
+
+    slow = _fake_python(tmp_path, "sleep 1; echo 'not json'")
+    real = answer
+    monkeypatch.setattr("idofig.colormaps.answer", lambda: real(slow))
+    srv = Server(project, out=io.StringIO())
+    began = time.monotonic()
+    srv.dispatch({"jsonrpc": "2.0", "id": 7, "method": "colormaps", "params": {}})
+    assert time.monotonic() - began < 0.5  # dispatch came back while the child still ran
+    assert _rpc(srv, "props")["result"]["kinds"]  # and another request is answered meanwhile
+    until = time.monotonic() + 20
+    while '"id": 7' not in srv.out.getvalue() and time.monotonic() < until:
+        time.sleep(0.01)
+    err = next(m for m in map(json.loads, srv.out.getvalue().splitlines()) if m.get("id") == 7)["error"]
+    assert err["data"]["reason"] == "error" and "traceback" not in err["data"] and srv.colormaps is None
 
 
 def test_without_matplotlib_it_is_refused_with_a_code(project, tmp_path, monkeypatch):

@@ -1916,8 +1916,11 @@ Every colour is `#rrggbb` in lower case. The same matplotlib gives the same byte
 by running `python -m idofig.colormaps` under the server's own Python (the one a `python` producer runs
 under) — the server never imports matplotlib — and kept for the server's life: the first call takes
 the child's start (about 0.4 s), later ones are instant. When that Python cannot import matplotlib the
-call is refused with `data.reason` `no-matplotlib` (any other failure: `error`), and nothing is kept,
-so a later call tries again.
+call is refused with `data.reason` `no-matplotlib` (any other failure: `error` — a child that hangs
+past its 120 s, exits non-zero, or prints no answer), and nothing is kept, so a later call tries again.
+The answer is the child's last line of output: a line a site hook prints before it is not the answer.
+The first call is answered from its own thread, so a slow or hung child never holds another request,
+a cancel or `shutdown`; a second call made meanwhile waits for the first's answer.
 
 **Why `restore` refuses, as codes (0.23.0).** Every refusal of `restore` — one file or `files` — carries
 `data.reason`, one of these (`transfer.RESTORE_REASONS`); **the code is the contract**, the message may be

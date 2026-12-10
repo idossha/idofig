@@ -105,6 +105,7 @@ class Server:
         self.running = True
         self.warm = Warm(project, self.notify, self.reply, self._confirm)
         self.colormaps: dict | None = None  # the `colormaps` answer, kept for the server's life
+        self.colormaps_lock = threading.Lock()  # one child Python at a time computes it
 
     # -- transport
     def send(self, obj: dict) -> None:
@@ -614,11 +615,25 @@ class Server:
         return P.validate(kind, props, group=group, role=role)
 
     def m_colormaps(self, rid):
-        from .colormaps import answer
+        if self.colormaps is not None:
+            return self.colormaps
 
-        if self.colormaps is None:  # a refusal is not kept: matplotlib may be installed later
-            self.colormaps = answer()
-        return self.colormaps
+        def work() -> None:
+            # off the reader thread: the child imports matplotlib (a first import builds a font cache)
+            # and a hung one would hold every other request, cancel and shutdown included, for its
+            # whole timeout (0.25.0 review). A second request waits for the first's answer.
+            from . import colormaps
+
+            try:
+                with self.colormaps_lock:
+                    if self.colormaps is None:  # a refusal is not kept: matplotlib may be installed later
+                        self.colormaps = colormaps.answer()
+                self.reply(rid, self.colormaps)
+            except Exception as exc:  # noqa: BLE001 — every failure goes back to the client
+                self.reply(rid, error=exc)
+
+        threading.Thread(target=work, name="idofig-colormaps", daemon=True).start()
+        return _DEFERRED
 
     def m_shutdown(self, rid):
         self.running = False

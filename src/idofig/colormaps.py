@@ -58,7 +58,16 @@ def answer(python: str | None = None, timeout: float = 120) -> dict:
         raise ColormapsRefused("no-matplotlib", proc.stderr.strip() or f"{python} cannot import matplotlib")
     if proc.returncode != 0:
         raise ColormapsRefused("error", f"listing colormaps with {python} failed: {proc.stderr.strip()[-2000:]}")
-    return json.loads(proc.stdout)
+    # main() prints the answer as its last line; a line before it is a site hook's or a warning's
+    # (0.25.0 review: one stray line was a JSONDecodeError with a traceback, not a coded refusal)
+    lines = proc.stdout.strip().splitlines()
+    try:
+        got = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        got = None
+    if not isinstance(got, dict) or "palettes" not in got or "colormaps" not in got:
+        raise ColormapsRefused("error", f"listing colormaps with {python} printed no answer: {proc.stdout.strip()[-500:]!r}")
+    return got
 
 
 def compute() -> dict:
