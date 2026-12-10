@@ -84,19 +84,21 @@ def is_finite_number(v: Any) -> bool:
         return False
 
 
-def _num(lo: float | None = None, hi: float | None = None, unit: str | None = None) -> Check:
+def _num(lo: float | None = None, hi: float | None = None, unit: str | None = None, integer: bool = False) -> Check:
     def check(v: Any) -> str | None:
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             return "must be a number"
         if not is_finite_number(v):
             return "must be a finite number"
+        if integer and v != int(v):
+            return "must be a whole number"
         if lo is not None and v < lo:
             return f"must be ≥ {lo}"
         if hi is not None and v > hi:
             return f"must be ≤ {hi}"
         return None
 
-    return _described(check, type="number", min=lo, max=hi, unit=unit)
+    return _described(check, type="number", min=lo, max=hi, unit=unit, integer=integer or None)
 
 
 def _color_check(v: Any) -> str | None:
@@ -133,6 +135,17 @@ _bool = _described(_bool_check, type="bool")
 _str = _described(_str_check, type="text")
 _weight = _described(_weight_check, type="enum", options=["normal", "bold", "light", "semibold", "heavy"])
 _cmap = _described(_cmap_check, type="text")
+_ORDER_RE = re.compile(r"(?:0|[1-9][0-9]{0,2})(?:,(?:0|[1-9][0-9]{0,2}))*")
+
+
+def _order_check(v: Any) -> str | None:
+    # A legend's entries are known only at the draw: there, an order that is not each of them once
+    # is reported as invalid (kept in the file), as when the script adds a series.
+    return None if isinstance(v, str) and _ORDER_RE.fullmatch(v) else (
+        'must be the entries\' indices in the order to show them, comma-separated: "2,0,1"')
+
+
+_order = _described(_order_check, type="text", format="indices")
 
 
 _ALPHA = _num(0, 1)
@@ -151,6 +164,15 @@ _ROTATE = _num(unit="deg")
 TICK_MARKS = ("tickdir", "ticklength", "tickwidth")
 # A 3D axes' view (0.11.0), applied before layout; an editor that orients a mesh writes them.
 VIEW = ("elev", "azim", "roll", "zoom", "proj")
+# Shape inside a panel (0.18.0). An axes' plot-area size, re-boxed after the layout where its
+# dx_mm/dy_mm are applied (nothing is scaled: ticks and labels follow at their printed size), and
+# its limits, a view set before the layout as a 3D axes' angles are. A legend's columns and order.
+AXES_SIZE = ("w_mm", "h_mm")
+LIMITS = ("xmin", "xmax", "ymin", "ymax")
+LEGEND_SHAPE = ("ncols", "order")
+# What an idofig older than 0.18 would draw without (it reports them invalid and draws the panel
+# unshaped, reading fresh): a style.json using any is schema 3, which those refuse.
+SCHEMA_3_PROPS = frozenset(AXES_SIZE + LIMITS + LEGEND_SHAPE)
 # A line's vertices (0.15.0): key → [dx_mm, dy_mm], y down, in the line's parent space as drawn
 # (after its own scale, rotate and move), so a vertex lands exactly that far from where the
 # script's points put it. "i" moves point i ("-1" the last, so the end stays the end when a
@@ -240,22 +262,26 @@ PROPS: dict[str, dict[str, Callable[[Any], str | None]]] = {
     "axes": {
         "facecolor": _color, "visible": _bool, "elev": _num(-180, 180, "deg"), "azim": _num(-180, 180, "deg"),
         "roll": _num(-180, 180, "deg"), "zoom": _num(0.1, 10), "proj": _enum({"ortho", "persp"}),
+        "w_mm": _num(1, 1000, "mm"), "h_mm": _num(1, 1000, "mm"),
+        **{k: _num() for k in LIMITS},
     },
     "axis": {"visible": _bool, "tickdir": _enum({"in", "out", "inout"}), "ticklength": _WIDTH, "tickwidth": _WIDTH},
     "spine": {"visible": _bool, "linewidth": _WIDTH, "color": _color},
     "legend": {
         "visible": _bool, "loc": _enum(LEGEND_LOCS), "frameon": _bool, "fontsize": _SIZE, "title": _str,
+        "ncols": _num(1, 50, integer=True), "order": _order,
     },
 }
 
 # Properties that only make sense on one artist, never on a group or a wildcard.
-SINGLE_ONLY = {"text", "title", VERTICES}  # vertices: a key indexes one line's points
+SINGLE_ONLY = {"text", "title", VERTICES, "order"}  # vertices: a key indexes one line's points; order one legend's entries
 
 # Geometry is available for every artist; only unsupported matplotlib setters are refused.
 REFUSED_BY_ROLE = {
     "axis3d": dict.fromkeys(TICK_MARKS, "a 3D axis draws its tick marks from its own settings, not from tick_params"),
     "axes": dict.fromkeys(VIEW, "only a 3D axes has a view"),
-    "colorbar": dict.fromkeys(VIEW, "only a 3D axes has a view"),
+    "colorbar": {**dict.fromkeys(VIEW, "only a 3D axes has a view"),
+                 **dict.fromkeys(LIMITS, "a colorbar's range is its image's or collection's vmin/vmax")},
 }
 
 
@@ -273,14 +299,38 @@ def allowed(kind: str) -> list[str]:
     return sorted(PROPS.get(kind, {}))
 
 
+# style.json's panel-wide keys, as `update_panel_style` takes them. A grid's ratios are a list, one
+# positive number per column (row): `numbers`, the one type the part table has no use for.
+MAX_RATIOS = 64
+_LAYOUT_MM = _num(0, 100, "mm")
+
+
+def ratios_problem(v: Any) -> str | None:
+    if not (isinstance(v, list) and 1 <= len(v) <= MAX_RATIOS):
+        return f"must be a list of 1 to {MAX_RATIOS} positive numbers, one per column (row) of the grid"
+    if not all(is_finite_number(x) and 0 < x <= 1000 for x in v):
+        return "must hold positive finite numbers, each at most 1000"
+    return None
+
+
+LAYOUT: dict[str, Check] = {
+    "hspace_mm": _LAYOUT_MM, "wspace_mm": _LAYOUT_MM, "pad_mm": _LAYOUT_MM,
+    "width_ratios": _described(ratios_problem, type="numbers", exclusiveMin=0, max=1000, maxItems=MAX_RATIOS),
+    "height_ratios": _described(ratios_problem, type="numbers", exclusiveMin=0, max=1000, maxItems=MAX_RATIOS),
+}
+
+
 def describe() -> dict:
-    """The property table as JSON: ``{kinds: {kind: {prop: {type, min?, max?, unit?, options?}}},
-    single_only, refused_by_role: {role: [prop…]}}``."""
+    """The property table as JSON: ``{kinds: {kind: {prop: {type, min?, max?, unit?, options?,
+    integer?, format?}}}, single_only, refused_by_role: {role: [prop…]}, panel: {layout: {key: spec},
+    trim, trim_mm}}``."""
     return {
         "kinds": {kind: {prop: dict(check.spec) for prop, check in table.items()}  # type: ignore[attr-defined]
                   for kind, table in PROPS.items()},
         "single_only": sorted(SINGLE_ONLY),
         "refused_by_role": {role: sorted(props) for role, props in REFUSED_BY_ROLE.items()},
+        "panel": {"layout": {k: dict(c.spec) for k, c in LAYOUT.items()},  # type: ignore[attr-defined]
+                  "trim": {"type": "bool"}, "trim_mm": {"type": "number", "min": 0, "max": 50, "unit": "mm"}},
     }
 
 

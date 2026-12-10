@@ -334,7 +334,8 @@ class Server:
         return {"before": before_text, "after_sha": sha256_file(path), "path": rel(path, self.project.root)}
 
     def m_update_panel_style(self, rid, figure, panel, props):
-        """style.json's panel-wide keys (``layout``, ``trim``, ``trim_mm``); undone with ``restore``."""
+        """style.json's panel-wide keys (``layout``: spacing and, 0.18.0, a grid's ratios; ``trim``,
+        ``trim_mm``); undone with ``restore``."""
         path = self.project.panel_dir(figure, self._drawing(figure, panel)) / "style.json"
         before_text = path.read_text(encoding="utf-8") if path.exists() else None
         S.update_panel_style(path, props)

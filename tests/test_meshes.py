@@ -507,7 +507,9 @@ def test_a_view_is_refused_on_a_2d_axes_and_a_colorbar(project):
     assert P.validate("axes", {"elev": 10, "azim": -180, "roll": 180, "zoom": 2, "proj": "persp"}, role="axes3d") == []
     assert P.validate("axes", {"elev": 181, "zoom": 0, "proj": "fish"}, role="axes3d") == [
         "elev must be ≤ 180", "zoom must be ≥ 0.1", "proj must be one of ['ortho', 'persp']"]
-    assert P.describe()["refused_by_role"]["axes"] == sorted(P.VIEW) == P.describe()["refused_by_role"]["colorbar"]
+    assert P.describe()["refused_by_role"]["axes"] == sorted(P.VIEW)
+    # a colorbar refuses limits too (0.18.0): its range is its image's vmin/vmax
+    assert P.describe()["refused_by_role"]["colorbar"] == sorted(P.VIEW + P.LIMITS)
     assert P.describe()["kinds"]["axes"]["proj"] == {"type": "enum", "options": ["ortho", "persp"]}
 
     # conftest's panels are 2D: the build reports the entry invalid and draws as before

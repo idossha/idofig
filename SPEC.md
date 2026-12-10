@@ -198,6 +198,7 @@ see Pieces)
 | `line` | `from`, `to`, `via?`, `head` (default `none`) |
 | `bracket` | `from`, `to`, `label?`, `side: above\|below`; the bar clears the outer anchor by `gap_mm`, both legs are `leg_mm` |
 | `box` | `from`, `to` (opposite corners) |
+| `ellipse` | `from`, `to` (opposite corners of the box it is inscribed in; 0.18.0) |
 
 `via` (0.15.0, schema 4): a list of at most 64 anchors, the bend points of an arrow or a line —
 its path runs `from` → each `via` in order → `to`, straight between them. An end's head points
@@ -445,18 +446,27 @@ lettered and moved alone, while its script runs once and is never edited.
   whole and draw no piece, calling figure.svg fresh; an edit writes `6` when a panel has `piece` or
   `hidden` (else 5, 4, 3 or 2), and 0.16 and older refuse it ("schema must be 2, 3, 4 or 5").
 
-## style.json — schema 1 and 2
+## style.json — schema 1, 2 and 3
 
 ```json
 { "schema": 1, "parts": { "<part name or pattern>": { "<property>": <value>, … } } }
 { "schema": 2, "layout": {"hspace_mm": 4, "wspace_mm": 6, "pad_mm": 1}, "trim_mm": 1, "parts": { … } }
+{ "schema": 3, "layout": {"width_ratios": [2, 1]}, "parts": { "main": {"w_mm": 60, "xmin": 0} } }
 ```
+
+**Schema 3 (0.18.0)** is schema 2 plus the shape keys (Shape inside a panel, below): a part's
+`w_mm`, `h_mm`, `xmin`, `xmax`, `ymin`, `ymax`, `ncols` or `order`, or `layout`'s `width_ratios` or
+`height_ratios`. idofig 0.4–0.17 check a part's values only for their JSON type and report a property
+they do not know as invalid at the draw: they would draw the panel unshaped and call it fresh. An
+edit writes `3` while the file uses one (else 2 or 1), and those releases refuse it ("schema must be
+1 or 2"); idofig reads 1, 2 and 3.
 
 **Panel-wide keys (0.4).** Schema 2 is schema 1 plus the keys an idofig older than 0.4 would
 ignore without a word (it checks no top-level key but `parts`): an edit writes `2` when the
 file uses one and `1` when it uses none, so 0.3 refuses the one file it would draw wrong.
 
-* `layout` — the constrained layout engine's spacing, in mm on paper, applied before the save
+* `layout` — the constrained layout engine's spacing, in mm on paper (and, 0.18.0, a grid's
+  `width_ratios`/`height_ratios`: Shape inside a panel), applied before the save
   lays the panel out, so matplotlib re-flows the axes. `pad_mm` is the clear space around
   every axes' ink, the panel's edges included (the engine's `w_pad`/`h_pad`, in inches).
   `wspace_mm`/`hspace_mm` is the clear gap between neighbouring axes' ink, tick and axis
@@ -464,7 +474,7 @@ file uses one and `1` when it uses none, so 0.3 refuses the one file it would dr
   so idofig sets each gridspec's own `wspace` to `wspace_mm × ncols / W_mm` (one engine-wide
   fraction would be wrong for a grid of another shape). Where a gap is less than twice the pad,
   matplotlib uses the pads (its rule, kept: set `pad_mm` lower for a narrower gap). Each value
-  is a finite number from 0 to 100; any other key is an error. A panel with no constrained
+  is a finite number from 0 to 100 (a ratio list: below); any other key is an error. A panel with no constrained
   layout (`idofig.panels(..., layout=None)`, axes placed with `axes_mm`) takes no spacing: the
   manifest's `warnings` say `style.json layout had no effect: …` and nothing moves — spacing never
   rewrites where a script placed an axes. To move one (or a group of them), give it an
@@ -491,10 +501,10 @@ geometry properties described below. Other properties by part kind:
 | patch | facecolor, edgecolor, color, linewidth, linestyle, alpha, visible, hatch |
 | collection | facecolor, edgecolor, color, linewidth, alpha, visible, size, cmap, vmin, vmax |
 | image | alpha, visible, cmap, vmin, vmax |
-| axes | facecolor, visible, dx_mm, dy_mm, scale, rotate; a 3D axes also elev, azim, roll, zoom, proj |
+| axes | facecolor, visible, dx_mm, dy_mm, scale, rotate, w_mm, h_mm, xmin, xmax, ymin, ymax (0.18.0; a colorbar takes no limits: its range is its image's `vmin`/`vmax`); a 3D axes also elev, azim, roll, zoom, proj |
 | axis | visible, tickdir (in\|out\|inout), ticklength (pt), tickwidth (pt) |
 | spine | visible, linewidth, color |
-| legend | visible, loc, frameon, fontsize, title, dx_mm, dy_mm, scale, rotate |
+| legend | visible, loc, frameon, fontsize, title, ncols, order (0.18.0), dx_mm, dy_mm, scale, rotate |
 
 `text` and `title` apply only to single parts. Overrides are applied with matplotlib
 setters before layout, so they reflow the panel. Restyling a series restyles its legend key.
@@ -629,6 +639,80 @@ rebuild draws it:
 A 2D axes (role `axes`) and a colorbar refuse them, `only a 3D axes has a view`; the manifest's
 `props` of a 3D axes carry the five as drawn (`zoom` read back from the box: its length over
 matplotlib's 1.8294640721620434, × 25/24 since 3.9).
+
+## Shape inside a panel (0.18.0)
+
+An author reshapes a subplot by hand — on a canvas, or through an agent — with named overrides in
+style.json; the script still draws what it draws and is never edited. All of them are in the
+panel's fingerprint (style.json's sha), last one save, and are applied by `idofig.save()` itself, so a
+direct `python make.py` run writes the bytes `idofig build` writes (`test_shape`).
+
+**An axes' size — `w_mm`, `h_mm`** (each 1–1000 mm, either alone). The axes' plot area (its frame) is
+re-boxed to that size after the layout, where `dx_mm`/`dy_mm` are applied, the layout frozen first.
+Nothing is scaled: its ticks, tick labels, axis labels, title and legend are placed from the box at
+the draw, at their printed size, so a canvas resize never changes a font. What stays fixed is the
+frame's **top-left corner**, where the layout and `dx_mm`/`dy_mm` put it: a canvas resizes by the
+bottom-right handle by writing `w_mm`/`h_mm` alone, and by the top-left one by writing `dx_mm`/`dy_mm`
+with them. `scale` and `rotate` then turn the re-boxed frame about its own centre. Neighbours do not
+move (the layout is frozen: a larger axes may overlap one — move it, or give a grid column room with
+`width_ratios`, which re-flows); a colorbar the layout placed beside it stays where it was (give it its
+own `dy_mm`/`h_mm`); an inset follows its host's new box; twins share the box and are re-boxed with it.
+An axes with a fixed aspect (an image, `set_aspect("equal")`) keeps it: its frame is the largest box of
+that aspect inside `w_mm × h_mm`, placed by its anchor (the centre unless the script set another). The
+manifest's `frame`, `bbox` and matrices are measured after the re-box: they describe what prints.
+**A piece** (Pieces) shows its part's ink, so resizing a piece on a canvas is writing its part's
+`w_mm`/`h_mm` in the source's style.json: the piece's `place` is its ink's top-left, which the frame's
+corner holds still, so the piece grows from its corner and does not jump (`test_shape`; a part grown
+past its panel's edge loses the margin there, as Pieces says).
+
+**Grid ratios — `layout.width_ratios`, `layout.height_ratios`**: a list of 1–64 positive numbers (each
+at most 1000), one per column (row) of the panel's grid, set on the gridspec before the layout, so the
+constrained layout re-flows the panel exactly as a script passing `gridspec_kw={"width_ratios": …}`
+lays it out (`test_shape` compares the two). A canvas drags the divider between two subplots by
+rewriting the two ratios beside it. Applied only where every axes of the panel that is in a grid is in
+one and the same grid; otherwise nothing moves and the manifest's `warnings` say why — `style.json
+layout width_ratios had no effect: its grid has 2 columns; width_ratios lists 3`, `… its axes are in
+2 grids (side by side, nested, or a colorbar made with its own gridspec), not one …`, `… no axes of
+this panel is in a grid …` — and the key is kept, so it applies again once the grid fits. A panel
+without the constrained layout (`layout=None`, axes placed with `axes_mm`) takes none, as for spacing.
+
+**Limits — `xmin`, `xmax`, `ymin`, `ymax`** (finite numbers, any of them). A view, like an image's
+`vmin`/`vmax` or a 3D axes' `elev`/`azim`: it chooses which part of the data the axes shows, set before
+the layout (so tick labels are laid out for it) with `set_xlim`/`set_ylim`. It is a refinement, not a
+redraw of the analysis: the script still computes and draws every value, nothing is filtered, and new
+data is shown through the same window; removing the key shows the script's own limits again on the
+next build. `xmin > xmax` inverts the axis, as matplotlib does. On a log axis a limit at or below 0 is
+**invalid** at the draw (reported in the manifest's `style.invalid`, kept in the file). On a **shared
+axis** the limit is the share group's — matplotlib sets every sibling, so one entry shows on all of
+them (`sharex=True` panels stay aligned); two axes of one group given different values print the one
+applied last (entries apply in resolution order: by specificity, then name) and the manifest warns
+`left and right share their x axis and set xmax to 1.5 and 1.8: one limit prints for both (1.8, …)`.
+A colorbar refuses them (`a colorbar's range is its image's or collection's vmin/vmax`). The limits as
+drawn are the manifest's `axes.<name>.xlim`/`ylim`, which an inspector shows as the script's value.
+
+**A legend's columns and order — `ncols`** (a whole number, 1–50) **and `order`** (a single legend
+only: its entries' indices in the order to show them, comma-separated, `"2,0,1"`, the index being an
+entry's place in the order the script made them). The legend's entries are re-packed, column by
+column as matplotlib packs them (`test_shape` compares with `legend(handles in that order, ncols=…)`);
+the entries themselves, their names and the series they are joined to are the script's. An `order`
+that does not list each entry once — the script added a series — is **invalid**, reported and kept.
+Its location is `loc`, as before.
+
+**The `ellipse` annotation** (figure.json): `{id, type: "ellipse", from, to, style?}`, the ellipse
+inscribed in the box `from` and `to` span (opposite corners, as `box`), with `box`'s style keys
+(`color`, `fill`, `width_pt`, `dash`). idofig 0.17 and older refuse a figure with one ("type must be one
+of …"), so no figure schema is needed.
+
+**Detached, never dropped.** A shape key on a part that stops resolving is detached with its entry, as
+every override is; one that no longer fits what the script draws (an `order` for another number of
+entries, ratios for another grid, a log-axis limit) is reported and kept, never applied elsewhere.
+
+**The property table** (`props`) describes every shape key in the types an inspector already knows:
+`w_mm`/`h_mm` and the four limits are `number` (`{type, min?, max?, unit?}`), `ncols` is `number` with
+`integer: true`, `order` is `text` with `format: "indices"`. Its `panel` section (0.18.0) describes
+style.json's panel-wide keys — `layout` (`hspace_mm`, `wspace_mm`, `pad_mm` as `number`; the ratios as
+`{"type": "numbers", "exclusiveMin": 0, "max": 1000, "maxItems": 64}`, a list: the one new type), `trim`
+and `trim_mm`.
 
 ## Part names
 
@@ -866,6 +950,11 @@ build fails`, and gives the same step. The lock does not see that upgrade, so th
 reads fresh; `check`, which runs the producer, then reports ``drawn by idofig 0.2.2 (render
 1); its producer now draws with render 2 — `idofig build --force <fig>` redraws it`` rather
 than "not reproducible".
+
+**Upgrading to 0.18.0.** Render 8 still: no panel is drawn differently and no manifest changes.
+The lock records a producer's `unplaced` and a panel's `draws` (only when set), and both count: a
+panel of a producer with `unplaced` built by 0.16–0.17 is stale once ("the producer's unplaced panels
+changed"); one build makes it fresh.
 
 **Upgrading to 0.13.0.** Render 6 still: nothing is stale and no panel is drawn differently.
 `idofig.image` and `idofig.neuro` are new; a producer that imports mne or nibabel records their
@@ -1320,7 +1409,7 @@ once, through the same code, and prints `{result}` or `{error}`. Every method
 | `cancel` | | stops the running build and drops the queued ones |
 | `update_figure` | `figure, ops` | applies [edit operations](#edit-operations) and recomposes |
 | `update_style` | `figure, panel, part, props` | merges `props` into a part's overrides (a `null` value removes one; `props: null` resets the part) |
-| `update_panel_style` | `figure, panel, props` | sets style.json's panel-wide keys — `layout` {hspace_mm, wspace_mm, pad_mm} (merged; `null` removes), `trim`, `trim_mm`; answers like `update_style` |
+| `update_panel_style` | `figure, panel, props` | sets style.json's panel-wide keys — `layout` {hspace_mm, wspace_mm, pad_mm, width_ratios, height_ratios} (merged key by key; `null` removes; a ratio list is replaced whole), `trim`, `trim_mm`; answers like `update_style` |
 | `move_style` | `figure, panel, from, to` | re-attaches a detached override to a part's new name |
 | `restore` | `path, text, expect_sha` | undo: puts a figure.json or style.json back, only if unchanged since; answers the text it replaced (for redo). Only `figures/<id>/figure.json` or `figures/<id>/panels/<id>/style.json` (0.18.0: with figures at the project root, any such name in the project was in reach); a figure.json is never deleted |
 | `restore` | `files: [{path, text, expect_sha}]` | undo of a step that wrote several files (a transfer's `undo`, sent whole), all or nothing, refused whole if any changed since; only an undo the engine issued and has not used (see Moving and copying panels); answers `{restored, compose: {figure: …}}` |
@@ -1332,7 +1421,7 @@ once, through the same code, and prints `{result}` or `{error}`. Every method
 | `locate` | `figure, panel, part` | candidate code lines that make the part |
 | `journal` | | the project's journal preset, resolved |
 | `journals` | | the bundled journal presets |
-| `props` | | the style property table, per part kind, and the properties refused by part role |
+| `props` | | the style property table, per part kind, the properties refused by part role, and (0.18.0) `panel`: style.json's panel-wide keys |
 | `validate_style` | `kind, props, group?, role?` | problems with setting `props` on a part of `kind` (and the manifest's `role`; empty: valid) |
 | `shutdown` | | stops the server |
 

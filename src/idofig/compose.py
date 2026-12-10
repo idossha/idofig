@@ -380,13 +380,16 @@ def _annotation(a: dict, anchors: _Anchors, journal: dict
         lw = 0.55 * s["size_pt"] * len(a.get("label") or "") / 2
         box = (min(x1, x2, (x1 + x2) / 2 - lw), min(ys), max(x1, x2, (x1 + x2) / 2 + lw), max(ys))
         return f'<g id="{aid}" data-idofig-annotation="bracket"><path d="{d}" style="{stroke}"/>{label}</g>', None, box
-    if t == "box":
-        x, y = min(x1, x2), min(y1, y2)
+    if t in {"box", "ellipse"}:
+        x, y, w_, h_ = min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1)
         fill = s["fill"]
         style = stroke.replace("fill: none", f"fill: {fill}")
+        if t == "ellipse":  # 0.18.0: the ellipse inscribed in the box `from` and `to` span
+            return (f'<ellipse id="{aid}" data-idofig-annotation="ellipse" cx="{fmt(x + w_ / 2)}" '
+                    f'cy="{fmt(y + h_ / 2)}" rx="{fmt(w_ / 2)}" ry="{fmt(h_ / 2)}" style="{style}"/>'), None, \
+                (x, y, x + w_, y + h_)
         return (f'<rect id="{aid}" data-idofig-annotation="box" x="{fmt(x)}" y="{fmt(y)}" '
-                f'width="{fmt(abs(x2 - x1))}" height="{fmt(abs(y2 - y1))}" style="{style}"/>'), None, \
-            (x, y, x + abs(x2 - x1), y + abs(y2 - y1))
+                f'width="{fmt(w_)}" height="{fmt(h_)}" style="{style}"/>'), None, (x, y, x + w_, y + h_)
     return None, f"unknown annotation type {t!r}", None
 
 

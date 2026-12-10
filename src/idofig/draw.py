@@ -597,6 +597,7 @@ def _save_one(ctx: Context, pid: str, fig, report: SaveReport) -> tuple[str, str
         naming.assign_ticks(fig, table)
         naming.legend_series(fig, table)
         styling.apply(table, style, sreport, final=True)
+        limit_warnings = styling.shared_limit_warnings(table)
 
         moves = styling.offsets(table)
         if moves or styling.bent_lines(table):
@@ -646,7 +647,7 @@ def _save_one(ctx: Context, pid: str, fig, report: SaveReport) -> tuple[str, str
         svg_text = marks.annotate(svg_text, table, parts)
         build = marks.build_steps(fig, table, parts)
 
-    warnings = list(table.warnings) + layout_warnings + _check_fonts(table)
+    warnings = list(table.warnings) + layout_warnings + limit_warnings + _check_fonts(table)
     warnings += [f"{name}: scale/rotate had no effect: its group is not in panel.svg (a rasterized axes "
                  f"with a positional name); name it" for name in unplaced]
     trim = None

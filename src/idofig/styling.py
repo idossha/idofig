@@ -23,7 +23,7 @@ from matplotlib.collections import PathCollection
 from matplotlib.colors import to_hex, to_rgba
 from matplotlib.legend import Legend
 from matplotlib.text import Annotation
-from matplotlib.transforms import ScaledTranslation
+from matplotlib.transforms import Bbox, ScaledTranslation
 
 from . import props as P
 from .naming import PartTable, all_axes, axis_letters, host_axes, kind_of
@@ -296,6 +296,14 @@ def _set(artist: Any, kind: str, key: str, value: Any) -> None:
     elif kind == "axes":
         if key in P.VIEW:
             _set_view(artist, key, value)
+        elif key in P.AXES_SIZE:  # recorded now, applied once the layout is frozen (apply_offsets)
+            setattr(artist, f"_idofig_{key}", float(value))
+        elif key in P.LIMITS:
+            # A view, set before the layout so tick labels are laid out for it; on a shared axis
+            # the limit is the share group's (matplotlib sets every sibling).
+            {"xmin": lambda v: artist.set_xlim(left=v), "xmax": lambda v: artist.set_xlim(right=v),
+             "ymin": lambda v: artist.set_ylim(bottom=v), "ymax": lambda v: artist.set_ylim(top=v)}[key](value)
+            artist.__dict__.setdefault("_idofig_limits", {})[key] = value
         else:
             {"facecolor": artist.set_facecolor, "visible": artist.set_visible}[key](value)
     elif kind == "axis":
@@ -322,6 +330,79 @@ def _set(artist: Any, kind: str, key: str, value: Any) -> None:
                 artist.set_loc(value)
             else:  # matplotlib < 3.8
                 artist._loc = artist.codes[value]
+        elif key in P.LEGEND_SHAPE:
+            setattr(artist, f"_idofig_{key}", value)
+            _repack_legend(artist)
+
+
+def _legend_entries(legend) -> list:
+    """A legend's entry boxes (each a marker and its label) in the order the script made them,
+    kept the first time a style reorders it: re-packed from what an earlier save packed, an order
+    applied at every save turned the entries again each time."""
+    entries = legend.__dict__.get("_idofig_entries")
+    if entries is None:
+        entries = [e for column in legend._legend_handle_box.get_children() for e in column.get_children()]
+        legend._idofig_entries = entries
+        legend._idofig_script_ncols = legend._ncols
+    return entries
+
+
+def _order(value: str) -> list[int]:
+    return [int(i) for i in value.split(",")]
+
+
+def _repack_legend(legend) -> None:
+    """Pack a legend's entries in ``ncols`` columns and in ``order`` (each the script's when not set),
+    filled column by column as matplotlib packs them; the entries themselves (and so their names
+    and the series they are joined to) are the script's."""
+    from matplotlib.offsetbox import VPacker
+
+    entries = _legend_entries(legend)
+    if not entries:  # a legend with no entry has nothing to pack (an order on it is invalid, late_problem)
+        return
+    order = getattr(legend, "_idofig_order", None)
+    ncols = int(getattr(legend, "_idofig_ncols", None) or legend._idofig_script_ncols)
+    shown = [entries[i] for i in _order(order)] if order else list(entries)
+    first = legend._legend_handle_box.get_children()[0]
+    columns = [VPacker(pad=0, sep=first.sep, align=first.align, children=list(c))
+               for c in np.array_split(np.array(shown, dtype=object), ncols) if len(c)]
+    legend._ncols = ncols
+    legend._legend_handle_box._children = columns
+    figure = legend.figure
+    if figure is not None:
+        for c in columns:
+            c.set_figure(figure)
+
+
+def late_problem(artist: Any, kind: str, key: str, value: Any) -> str | None:
+    """Why a value valid on its own does not fit the part as the script drew it (known only at
+    the draw), or None: reported as invalid, kept in the file, applied to nothing."""
+    if kind == "legend" and key == "order":
+        n = len(_legend_entries(artist))
+        if sorted(_order(value)) != list(range(n)):
+            return f"order must list each of the legend's {n} entries once, 0 to {n - 1} (got {value!r})"
+    if kind == "axes" and key in P.LIMITS and value <= 0:
+        scale = artist.get_xscale() if key[0] == "x" else artist.get_yscale()
+        if scale == "log":
+            return f"{key} must be positive on a log axis (got {value:g})"
+    return None
+
+
+def shared_limit_warnings(table: PartTable) -> list[str]:
+    """Two axes of one share group given different limits: one value prints for all of them (the
+    one applied last), and the other entry must not look applied."""
+    seen: dict[tuple[int, str], tuple[str, Any]] = {}
+    out = []
+    for name, part in sorted(table.parts.items()):
+        for ax in part.artists if not part.group else []:
+            for key, value in (getattr(ax, "_idofig_limits", None) or {}).items() if isinstance(ax, Axes) else []:
+                group = ax.get_shared_x_axes() if key[0] == "x" else ax.get_shared_y_axes()
+                rep = min(id(a) for a in group.get_siblings(ax))
+                first = seen.setdefault((rep, key), (name, value))
+                if first[0] != name and first[1] != value:
+                    out.append(f"{first[0]} and {name} share their {key[0]} axis and set {key} to {first[1]:g} and "
+                               f"{value:g}: one limit prints for both ({value:g}, the one applied last)")
+    return out
 
 
 _LEGEND_KEYS = {"color", "facecolor", "edgecolor", "linewidth", "linestyle", "alpha", "marker", "markersize",
@@ -447,6 +528,11 @@ def apply(table: PartTable, style: dict, report: StyleReport, *, final: bool) ->
                     if key not in base and key in current:
                         was = earlier.get(key)  # (the script's value, the value set) at an earlier save
                         base[key] = was[0] if was and was[1] == current[key] else current[key]
+                    if why := late_problem(artist, kind, key, value):
+                        entry = {"part": pattern, "prop": key, "reason": why}
+                        if entry not in report.invalid:
+                            report.invalid.append(entry)
+                        continue
                     _set(artist, kind, key, value)
                 after = get_props(artist, kind) if good else {}
                 for key in good:
@@ -468,7 +554,7 @@ def offsets(table: PartTable) -> list[tuple[Any, float, float]]:
             continue
         for artist in part.artists:
             dx, dy = _offsets(artist).values()
-            if dx or dy:
+            if dx or dy or any(hasattr(artist, f"_idofig_{k}") for k in P.AXES_SIZE):
                 out.append((artist, dx, dy))
     return out
 
@@ -479,7 +565,7 @@ def forget_offsets(table: PartTable) -> None:
     script draws it."""
     for part in table.parts.values():
         for artist in part.artists:
-            for key in (*_MOVES, P.VERTICES, "script_xy", "vertex_keys", "vertex_count"):
+            for key in (*_MOVES, *P.AXES_SIZE, P.VERTICES, "script_xy", "vertex_keys", "vertex_count", "limits"):
                 vars(artist).pop(f"_idofig_{key}", None)
 
 
@@ -550,7 +636,16 @@ def _move_axes(ax, dx_in: float, dy_in: float, fig, undo: Undo, moved: set[int])
         undo.callback(t._set_position, t.get_position(), "active")
         t.set_axes_locator(None)
     w_in, h_in = fig.get_size_inches()
-    ax._set_position(drawn.translated(dx_in / w_in, dy_in / h_in), "both")  # its twins too
+    box = drawn.translated(dx_in / w_in, dy_in / h_in)
+    w_mm, h_mm = getattr(ax, "_idofig_w_mm", None), getattr(ax, "_idofig_h_mm", None)
+    if w_mm or h_mm:
+        # A re-box (0.18.0), its top-left corner kept where the layout and dx_mm/dy_mm put it, so a
+        # canvas resizes by the bottom-right handle without moving anything. Nothing is scaled: its
+        # ticks, labels, title and legend are placed from the box at the draw, at their printed size.
+        w = w_mm / MM_PER_IN / w_in if w_mm else box.width
+        h = h_mm / MM_PER_IN / h_in if h_mm else box.height
+        box = Bbox.from_extents(box.x0, box.y1 - h, box.x0 + w, box.y1)
+    ax._set_position(box, "both")  # its twins too
 
 
 def _flat_line(artist) -> bool:
@@ -826,6 +921,7 @@ def apply_layout(fig, layout: dict, undo: Undo) -> list[str]:
                 "or space the axes in the script"]
     params = dict(engine._params)
     undo.callback(engine._params.update, params)
+    warnings = _apply_ratios(fig, layout, undo)
     if "pad_mm" in layout:
         pad_in = layout["pad_mm"] / MM_PER_IN
         engine.set(w_pad=pad_in, h_pad=pad_in)
@@ -840,4 +936,29 @@ def apply_layout(fig, layout: dict, undo: Undo) -> list[str]:
                 continue
             name = attr if hasattr(gs, attr) else f"_{attr}"  # GridSpecFromSubplotSpec keeps `_wspace`
             undo.set(gs, name, layout[key] * n / span)
-    return []
+    return warnings
+
+
+def _apply_ratios(fig, layout: dict, undo: Undo) -> list[str]:
+    """A grid's ``width_ratios``/``height_ratios`` (0.18.0), set on the gridspec before the layout,
+    so the constrained layout re-flows the panel as if the script had passed them: a canvas drags
+    the divider between two subplots. Only where every axes in a grid is in one and the same grid
+    (a colorbar or an inset placed beside one is not in it); anything else is said, and nothing moves."""
+    warnings = []
+    for key, i, what in (("width_ratios", 1, "columns"), ("height_ratios", 0, "rows")):
+        if key not in layout:
+            continue
+        grids = {id(g): g for ax in fig.axes if (ss := ax.get_subplotspec()) is not None for g in [ss.get_gridspec()]}
+        gs = next(iter(grids.values())) if len(grids) == 1 else None
+        if gs is None:
+            why = ("no axes of this panel is in a grid (its axes are placed by the script)" if not grids else
+                   f"its axes are in {len(grids)} grids (side by side, nested, or a colorbar made with its own "
+                   "gridspec), not one: lay the panel out as one grid, or space it with wspace_mm/hspace_mm")
+        elif len(layout[key]) != gs.get_geometry()[i]:
+            why = f"its grid has {gs.get_geometry()[i]} {what}; {key} lists {len(layout[key])}"
+        else:
+            undo.callback(getattr(gs, f"set_{key}"), getattr(gs, f"get_{key}")())
+            getattr(gs, f"set_{key}")(layout[key])
+            continue
+        warnings.append(f"style.json layout {key} had no effect: {why}")
+    return warnings

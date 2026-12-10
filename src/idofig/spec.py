@@ -21,21 +21,23 @@ from .errors import NotJSONError, SpecError
 from .fsutil import read_json, write_json
 from .project import ID_RE
 from .props import _num as _num_check
-from .props import VERTICES, is_color, is_finite_number, vertices_problem
+from .props import SCHEMA_3_PROPS, VERTICES, is_color, is_finite_number, ratios_problem, vertices_problem
 from .units import PT_PER_MM
 
 FIGURE_SCHEMA = 2  # a new figure's; see figure_schema
 STYLE_SCHEMA = 1  # a new style's; see style_schema
 OWNED_KEYS = {"schema", "id", "width", "height", "journal", "letters", "producers", "panels", "annotations",
               "fit_margin_mm"}
-# style.json's panel-wide keys (0.4): the layout engine's spacing, and the crop to the drawn ink.
-LAYOUT_KEYS = ("hspace_mm", "wspace_mm", "pad_mm")
+# style.json's panel-wide keys (0.4): the layout engine's spacing, and the crop to the drawn ink;
+# a grid's column and row ratios (0.18.0).
+LAYOUT_KEYS = ("hspace_mm", "wspace_mm", "pad_mm", "width_ratios", "height_ratios")
+RATIO_KEYS = ("width_ratios", "height_ratios")
 PANEL_STYLE_KEYS = ("layout", "trim", "trim_mm")
 _LAYOUT_MM = _num_check(0, 100, "mm")
 _TRIM_MM = _num_check(0, 50, "mm")
 _FIT_MM = _num_check(0, 50, "mm")
 _PAD_MM = _num_check(0, PC.MAX_PAD_MM, "mm")
-ANNOTATION_TYPES = {"text", "arrow", "line", "bracket", "box"}
+ANNOTATION_TYPES = {"text", "arrow", "line", "bracket", "box", "ellipse"}
 ANCHOR_POSITIONS = {
     "center", "top", "bottom", "left", "right", "top-left", "top-right", "bottom-left", "bottom-right",
 }
@@ -866,8 +868,8 @@ def validate_style(doc: Any) -> list[str]:
     if not isinstance(doc, dict):
         return ["the file must contain a JSON object"]
     p: list[str] = []
-    if doc.get("schema") not in (1, 2):
-        p.append("schema must be 1 or 2")
+    if doc.get("schema") not in (1, 2, 3):
+        p.append("schema must be 1, 2 or 3")
     p += _panel_style_problems(doc)
     parts = doc.get("parts", {})
     if not isinstance(parts, dict):
@@ -904,7 +906,7 @@ def _panel_style_problems(doc: dict) -> list[str]:
             for k, v in lay.items():
                 if k not in LAYOUT_KEYS:
                     p.append(f"layout.{k} is not a layout key (allowed: {', '.join(LAYOUT_KEYS)})")
-                elif why := _LAYOUT_MM(v):  # NaN passes every bound (props.is_finite_number)
+                elif why := (ratios_problem(v) if k in RATIO_KEYS else _LAYOUT_MM(v)):  # NaN passes every bound
                     p.append(f"layout.{k} {why}")
     if "trim" in doc and not isinstance(doc["trim"], bool):
         p.append("trim must be true or false")
@@ -916,7 +918,13 @@ def _panel_style_problems(doc: dict) -> list[str]:
 def style_schema(doc: dict) -> int:
     """2 when style.json uses a panel-wide key (`layout`, `trim`, `trim_mm`) an idofig older than
     0.4 would ignore without a word — it checks no top-level key but `parts`, and would draw the
-    panel unspaced and uncropped, calling it fresh — else 1, which every idofig reads."""
+    panel unspaced and uncropped, calling it fresh — else 1, which every idofig reads.
+    3 (0.18.0) when it shapes inside the panel (`props.SCHEMA_3_PROPS` on a part, a grid's ratios):
+    0.4–0.17 report such a property invalid and draw the panel unshaped, reading fresh."""
+    parts = doc.get("parts") if isinstance(doc.get("parts"), dict) else {}
+    if (any(isinstance(pr, dict) and SCHEMA_3_PROPS & set(pr) for pr in parts.values())
+            or (isinstance(doc.get("layout"), dict) and any(k in doc["layout"] for k in RATIO_KEYS))):
+        return 3
     return 2 if any(k in doc for k in PANEL_STYLE_KEYS) else 1
 
 

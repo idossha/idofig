@@ -6,7 +6,24 @@ Releases before 0.7.0 are described in their commit messages (`git log`) and in 
 
 ## [0.18.0] — unreleased
 
+### Added
+
+- **A subplot can be reshaped by hand without touching its script.** In a panel's `style.json`, an
+  axes takes `w_mm` and `h_mm` (its plot area's size; its top-left corner stays put and its labels
+  keep their printed size), and `xmin`, `xmax`, `ymin`, `ymax` (which part of the data it shows; the
+  script still draws all of it). A legend takes `ncols` and `order` (`"2,0,1"`). `layout` takes
+  `width_ratios` and `height_ratios` for a panel laid out as one grid, so the divider between two
+  subplots can be dragged. Each draws exactly what the script saying it would draw, by `idofig build`
+  and by a direct run alike. Resizing a piece is resizing its part. A value that no longer fits the
+  drawing (an order for another number of entries, ratios for another grid, a limit at 0 on a log
+  axis) is reported and kept. The property table describes every new key; the ratios are its one new
+  type, a list of numbers.
+- **An `ellipse` annotation,** drawn in the box its two corners span, styled like `box`.
+
 ### Changed
+
+- **A style.json that uses a shape key is written as schema 3,** which idofig 0.17 and older refuse
+  rather than drawing the panel unshaped. Other style files are written as before.
 
 - **Removing the last panel of a script keeps its producer,** with `panels: []` and every panel in
   `unplaced`, so its inputs, cost, timeout and panel sizes are not lost and `panel.add` with
