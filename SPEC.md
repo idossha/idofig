@@ -23,6 +23,9 @@ One user unit in every SVG idofig writes is one typographic point. All placement
     build.lock              one builder per project at a time (an app's server and a terminal)
     edit.lock               one writer of figure.json/style.json at a time (serve, rpc, `idofig style`)
     state.json              each producer's last failure, with the inputs it failed on
+    undo/                   the undo records a transfer issued, and marks of used and expired ones (0.22.0)
+    journal.jsonl           what the engine did that leaves no other trace (0.22.0): an undo that overwrote
+                            later work, a warm preview a run of the script replaced; one JSON object a line
     staging/<run>/          a producer run's private output directory, removed after the run
 ```
 
@@ -319,10 +322,17 @@ resolve unchanged. Refused, with nothing written:
 | a script with an `input` inside A's directory, or a module it imports from there — read from its text (0.18.0: `import helpers` with `helpers.py` beside it, any relative import), and from the lock's `discovered` when its last build ran the same command | the copy would read A's file, and A's edits would change B's panel. Read from the text, a producer never built is checked too: 0.17 read only the lock, so one never built passed unchecked |
 | a script whose `__file__` may read beside it (0.18.0): `Path(__file__)` whose `.parent`/`.parents[n]` chain stops inside A's directory, any other use of `__file__` (`os.path.dirname(__file__)`, `.with_name(…)`), or `sys.argv[0]` | `Path(__file__).parent / "data.csv"` reads A's file from the copy. A chain that climbs out of the figure (`Path(__file__).resolve().parents[2]`, the project root) reaches the same place from the copy, at the same depth, and is accepted; what idofig cannot follow it refuses rather than guesses |
 | a string or path the script builds that reaches into A's directory (0.20.0): `figures/<A>/` in a string literal or an f-string's text, a `+`, a `/` or `os.path.join`/`Path(…)` of literals that spells it, or `figures/` followed by a value idofig cannot read (`f"figures/{fid}/x.csv"`, `Path("figures") / FID`) | the working directory is the project root under `build` and a direct run alike, so `np.loadtxt("figures/A/data.csv")` reads A's file from the copy. A string that merely equals an id (`"a"`, a category label) is no path and is not refused (0.18–0.19 refused it). With figures at the project root a computed `f"{fid}/x.csv"` is not seen |
-| an import by name or a run of another file (0.20.0): `importlib.import_module`/`__import__` of a module beside the script or of a name only known at run time, `runpy`, `exec`, `spec_from_file_location`; a `sys.path` assignment, or a `sys.path.insert`/`append` of a folder that is not a literal path or one climbing from `Path(__file__)` out of the figure (`sys.path.insert(0, str(ROOT / "code"))` is accepted) | each can load code from A's directory, as `import helpers` beside it does |
-| a script that may name its figure (0.20.0, read from its syntax tree): `figure=` or `**kwargs` passed to idofig's `panels`/`panel`/`save`/`resolve_context` (under any alias it is imported as), a positional figure given to `resolve_context`, or the text `IDOFIG_FIGURE` (and the other `IDOFIG_*` variables a run is told its figure by) | it draws into A wherever it runs: the copy would overwrite A's panels. 0.18–0.19 matched `figure =` anywhere in the text, so a comment, a docstring or a variable called `figure` refused a copy, while `idf.panels(sorted(x), **kw)` passed |
+| an import by name or a run of another file (0.20.0): `importlib.import_module`/`__import__` of a module beside the script or of a name only known at run time, `runpy`, `exec`, `spec_from_file_location`; a `sys.path` assignment, or a `sys.path.insert`/`append` of a folder that is not a literal path or one climbing from `Path(__file__)` out of the figure (`sys.path.insert(0, str(ROOT / "code"))` is accepted, and — 0.22.0 — so is a name built from such a path: `CODE = ROOT / "code"`, an annotated `ROOT: Path = …` or a tuple `ROOT, X = …, …`, the chain written inline, `.parent`/`.parents[n]`/`.resolve()`/`str()`/`Path()` of it; a name bound twice to different values, or by a loop, `+=` or `:=`, is not followed, and is refused with its line) | each can load code from A's directory, as `import helpers` beside it does. 0.20–0.21 followed only a name assigned straight from `Path(__file__)`, and refused the common `CODE = ROOT / "code"; sys.path.insert(0, str(CODE))` |
+| a script that may name its figure (0.20.0, read from its syntax tree): `figure=` or `**kwargs` passed to idofig's `panels`/`panel`/`save`/`resolve_context` — under any alias it is imported as, and (0.22.0) any name a plain assignment binds to idofig or one of those (`fn = idf.panels`, `m = idf`) — a positional figure given to `resolve_context`, `getattr` on idofig (0.22.0), `figure=` or `**kwargs` passed to a call idofig cannot follow (0.22.0: a parameter, a name bound by a loop, a call's result; not an import's, a `def`'s, a builtin's or a method of another name, such as `ax.plot(**kw)`), or the text `IDOFIG_FIGURE` (and the other `IDOFIG_*` variables a run is told its figure by) | it draws into A wherever it runs: the copy would overwrite A's panels. 0.18–0.19 matched `figure =` anywhere in the text, so a comment, a docstring or a variable called `figure` refused a copy, while `idf.panels(sorted(x), **kw)` passed; 0.20–0.21 let `fn = idf.panels; fn(figure=…)` and `getattr(idf, "panels")(**kw)` through |
+| a script idofig cannot analyse (0.22.0): an expression nested more than 100 deep, or one the parser gives up on | refused in words (`… could not be analysed …`): 0.21 recursed past Python's limit on a 1000-term sum and the server answered a traceback |
 | a figure directory (A's or B's) that is a link out of the project's figures folder (0.20.0) | 0.19 wrote through the link, and the undo then refused every path there: a transfer that could not be undone |
 | a panel no producer draws, a `move` within one figure (that is `place`), a `mode` other than `move`/`copy`, a figure or panel that does not exist, an `id` B has, a `place` key other than `x`, `y`, `w`, `h` | nothing to carry, or nothing to do |
+
+**What this check is (0.22.0).** A guard against honest mistakes, not a sandbox: it reads what a figure
+script plainly writes, refuses where it cannot follow and a figure could be named or a file beside the
+script read, and a script written to evade it (idofig's function set as an attribute of an object, code
+built at run time) can. A script is read as Python reads it, a byte-order mark included (0.22.0; 0.21
+refused such a script as unreadable).
 
 A duplicate is refused for neither the figure-local reads nor `figure=`: its copy stays beside what it
 reads, in the figure it names. Comments, docstrings and bare string statements never count, and every
@@ -377,8 +387,15 @@ refused. **The engine notices a later edit (0.20.0):** each file must still hold
 edits, reported in the answer's `overwritten`. 0.18–0.19 keyed the record by path and text and compared
 the caller's sha, so an old undo re-sent with each file's current sha rolled figure.json back past
 every later edit, silently. A record lives until it is used, until 64 newer ones are issued, or for a
-week (pruned whenever the store is read or written): an undo older than that is no step an editor still
-offers, and its files have moved on. So what an undo may delete or
+week (pruned whenever the store is read or written, safely while another server prunes it too — 0.22.0;
+0.21 raised when a record vanished between listing and reading it): an undo older than that is no step an
+editor still offers, and its files have moved on. **Why an undo is refused is machine-readable (0.22.0):**
+the error's `data.reason` is `used` (taken already), `expired` (past the 64 newest or a week) or `unknown`
+(never issued here, or forgotten); a used or expired record leaves an empty mark (`<key>.used`,
+`<key>.expired`) for a month (at most 1024), so a GUI whose history still holds the step can say which —
+0.21 answered one error for all three. An `overwrite: true` that replaced later work is also recorded in
+the engine's journal (`.idofig/journal.jsonl`: `{"at", "event": "undo.overwrite", "undo", "files"}`), not
+only in the answer a client may drop. So what an undo may delete or
 write is what the engine decided when it wrote the files, never what a request says: a request is
 untrusted (a GUI and agents send them), and 0.17 deleted any file under `figures/` named with its
 sha — a figure.json too — and made a figure.json or style.json wherever asked. A figure.json is never
@@ -774,7 +791,12 @@ frame's **top-left corner**, where the layout and `dx_mm`/`dy_mm` put it: a canv
 bottom-right handle by writing `w_mm`/`h_mm` alone, and by the top-left one by writing `dx_mm`/`dy_mm`
 with them. `scale` and `rotate` then turn the re-boxed frame about its own centre. Neighbours do not
 move (the layout is frozen: a larger axes may overlap one — move it, or give a grid column room with
-`width_ratios`, which re-flows); twins share the box and are re-boxed with it. What follows a re-box
+`width_ratios`, which re-flows); twins share the box and are re-boxed with it. **Twins are one frame
+(0.22.0):** a `dx_mm`, `dy_mm`, `w_mm` or `h_mm` on either twin applies to the group, merged key by key;
+where two twins set one key to different values, the first twin in drawing order wins and the manifest's
+`warnings` say so (`main and right are twins and share one frame, but set w_mm to 30 and 40: 30 (main's)
+applies to all of them`). 0.21 moved the group with the first twin it came to, and a `w_mm` set only on the
+other was dropped without a word. What follows a re-box
 (0.20.0; 0.18–0.19 said so of an inset and did not do it, and left a colorbar under a grown axes):
 
 * **an inset** keeps its place and proportion in its host's new frame — as matplotlib's own locator
@@ -786,7 +808,15 @@ move (the layout is frozen: a larger axes may overlap one — move it, or give a
   any colorbar. Its own `dx_mm`/`dy_mm`/`w_mm`/`h_mm` then apply.
 
 What does not follow: a colorbar shared by several axes, any other axes (a neighbour, a legend of the
-figure), and a colorbar when its axes is only moved (`dx_mm`/`dy_mm` alone: as before 0.20.0).
+figure), and a colorbar when its axes is only moved (`dx_mm`/`dy_mm` alone: as before 0.20.0). **A shared
+colorbar is said (0.22.0):** `cbar.both is shared by left, other, so it does not follow left's w_mm/h_mm
+and may overlap it: …` in the manifest's `warnings`. **So is an inset placed against a frame that may move
+(0.22.0):** a moved inset is placed in its host's frame as the host would be drawn after the axes around it
+moved or were re-boxed; a host that keeps a locator of its own — an inset of fixed size in inches
+(mpl_toolkits' `inset_axes(width=1.0)`), one placed in figure coordinates — is drawn where that locator
+puts it instead, which cannot be asked before the draw, so the manifest warns (`inner is placed in mid's
+frame … but mid keeps its own locator …: give mid its own w_mm/h_mm or dx_mm/dy_mm`). 0.21 placed it
+without a word against a box the host was not drawn at.
 **An axes with a fixed aspect** (an image, `set_aspect("equal")`, a box aspect, polar, 3D, and —
 0.21.0 — a picture `idofig.image` placed, which is drawn with `aspect="auto"` to fill its box, so
 0.20 stretched it to any box asked: a brain render drawn wide and flat) keeps it:
@@ -1096,6 +1126,11 @@ build fails`, and gives the same step. The lock does not see that upgrade, so th
 reads fresh; `check`, which runs the producer, then reports ``drawn by idofig 0.2.2 (render
 1); its producer now draws with render 2 — `idofig build --force <fig>` redraws it`` rather
 than "not reproducible".
+
+**Upgrading to 0.22.0.** Render 11: a re-boxed axes with a twin is drawn from both twins' keys, and a
+manifest says what does not follow a re-box (a shared colorbar, an inset placed in a host with a locator of
+its own). Every panel is stale once; a panel with none of these is drawn as before but for its manifest's
+`render`.
 
 **Upgrading to 0.18.0.** Render 8 still: no panel is drawn differently and no manifest changes.
 The lock records a producer's `unplaced` and a panel's `draws` (only when set), and both count: a
@@ -1557,7 +1592,7 @@ once, through the same code, and prints `{result}` or `{error}`. Every method
 | `update_style` | `figure, panel, part, props` | merges `props` into a part's overrides (a `null` value removes one; `props: null` resets the part) |
 | `update_panel_style` | `figure, panel, props` | sets style.json's panel-wide keys — `layout` {hspace_mm, wspace_mm, pad_mm, width_ratios, height_ratios} (merged key by key; `null` removes; a ratio list is replaced whole), `trim`, `trim_mm`; answers like `update_style` |
 | `move_style` | `figure, panel, from, to` | re-attaches a detached override to a part's new name |
-| `restore` | `path, text, expect_sha` | undo: puts a figure.json or style.json back, only if unchanged since; answers the text it replaced (for redo). Only `figures/<id>/figure.json` of a figure that exists, or `figures/<id>/panels/<id>/style.json` of one, valid ids both (0.18.0: with figures at the project root, any such name in the project was in reach; 0.20.0: 0.19 made `figures/Zz/panels/!!/style.json`, directories and all). A style.json is written for a panel the figure has, or put back where a removed panel's kept one is; it is deleted (undoing a panel's first style edit) only for a panel the figure has — a removed panel's kept style is never deleted, and a piece or image panel has none. A figure.json is never made or deleted |
+| `restore` | `path, text, expect_sha` | undo: puts a figure.json or style.json back, only if unchanged since; answers the text it replaced (for redo). A style.json's undo reads figure.json only to learn whether the panel exists, without validating it (0.22.0: an invalid figure.json blocked undoing a style edit; unreadable, the panel counts as unknown — its style.json is put back if there, never made or deleted). Only `figures/<id>/figure.json` of a figure that exists, or `figures/<id>/panels/<id>/style.json` of one, valid ids both (0.18.0: with figures at the project root, any such name in the project was in reach; 0.20.0: 0.19 made `figures/Zz/panels/!!/style.json`, directories and all). A style.json is written for a panel the figure has, or put back where a removed panel's kept one is; it is deleted (undoing a panel's first style edit) only for a panel the figure has — a removed panel's kept style is never deleted, and a piece or image panel has none. A figure.json is never made or deleted |
 | `restore` | `files: [{path, text, expect_sha}], overwrite?` | undo of a step that wrote several files (a transfer's `undo`, sent whole), all or nothing; only an undo the engine issued and has not used, refused whole — `data.changed` naming the files — if any changed since, unless `overwrite: true` (0.20.0; see Moving and copying panels); answers `{restored, overwritten, compose: {figure: …}}` |
 | `transfer_panel` | `figure, panel, mode: move\|copy, to?, id?, place?` | moves or copies a panel to another figure, or duplicates it (`to` omitted); a piece takes its source along, hidden; see Moving and copying panels |
 | `new_figure` | `figure, width?, extra?` | creates a figure (`extra`: application keys) |
@@ -1601,5 +1636,6 @@ they replaced (`before`) and the new file's sha256 (`after_sha`), which is what 
 takes; `update_figure` also answers `notes` (0.21.0), what the edit did beyond its operations —
 what `implode` dropped, a kept reserved piece id renamed — one sentence each, empty when nothing.
 A failed method answers an error with `data.type`, and `data.problems` when a file
-would be invalid, and `data.changed` when an undo's files changed since (0.20.0).
+would be invalid, and `data.changed` when an undo's files changed since (0.20.0), and `data.reason`
+(`used` | `expired` | `unknown`) when an undo cannot be taken (0.22.0).
 

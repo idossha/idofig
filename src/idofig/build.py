@@ -70,8 +70,10 @@ LOCK_SCHEMA = 1
 # moved inset and a colorbar follow a re-boxed axes, and a limit is the lowest/highest value shown:
 # a panel with any of them is drawn otherwise with no input changed. 10, 0.21.0: a picture
 # `idofig.image` placed keeps its aspect when re-boxed (w_mm/h_mm), as an image axes does: one
-# re-boxed under 9 was stretched to the box, with no input changed.
-RENDER = 10
+# re-boxed under 9 was stretched to the box, with no input changed. 11, 0.22.0: twins re-box as one
+# frame (a w_mm on the second twin was dropped), and a manifest warns of a shared colorbar or an inset
+# that does not follow a re-box: such a panel is drawn, or described, otherwise with no input changed.
+RENDER = 11
 
 
 def drawn_under(manifest: dict) -> int:

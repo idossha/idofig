@@ -339,12 +339,13 @@ def test_an_unchanged_undo_restores_and_records_neither_pile_up_nor_outlive_a_we
     undos = [T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2", new_id=f"c{i}")["undo"]
              for i in range(T.UNDO_KEPT + 2)]
     assert len(list(d.glob("*.json"))) == T.UNDO_KEPT
-    with pytest.raises(IdofigError, match="older than the 64 newest"):
+    with pytest.raises(T.UndoUnavailable, match="expired") as err:
         T.restore_files(project, undos[0], overwrite=True)
+    assert err.value.reason == "expired"
     week = T.UNDO_MAX_AGE_S + 60
     for rec in d.glob("*.json"):
         os.utime(rec, (rec.stat().st_atime - week, rec.stat().st_mtime - week))
-    with pytest.raises(IdofigError, match="a week"):
+    with pytest.raises(T.UndoUnavailable, match="a week"):
         T.restore_files(project, undos[-1])
     assert list(d.glob("*.json")) == []  # an expired record is deleted when the store is next read
 
@@ -722,3 +723,132 @@ def test_paths_into_the_figure_dynamic_imports_and_splats_are_refused_by_line(pr
     with pytest.raises(IdofigError, match=message):
         T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")
     assert sorted(_files(project.figure_dir("fig-2"))) == ["figure.json"]
+
+
+# ----------------------------------------------------------------------------- 0.22.0: review of 45196ae
+# Each test below failed on 0.21.0 (13c1a9e); the comment says how.
+
+CHAINS = '''import sys
+from pathlib import Path
+ROOT: Path = Path(__file__).resolve().parents[2]
+CODE = ROOT / "code"
+HERE, N = Path(__file__).resolve().parents[2], 1
+sys.path.insert(0, str(CODE))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "code" / "study"))
+sys.path.append(str(HERE.parent / "lib"))
+'''
+
+
+def test_a_name_built_from_a_path_climbing_out_of_the_figure_travels(project):
+    # 0.21 followed only a name assigned straight from Path(__file__): `CODE = ROOT / "code"`, an
+    # annotated or tuple assignment, and the chain used inline all refused "adds to sys.path".
+    write(project.figure_dir("fig-1") / "make.py", CHAINS + PRODUCER.format(panels=("a", "b")))
+    _new_figure(project)
+    assert T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")["script"] == "figures/fig-2/make.py"
+
+
+@pytest.mark.parametrize("line, message", [
+    # a chain that climbs out, then back into the figure, is the figure
+    ('from pathlib import Path\nUP = Path(__file__).resolve().parents[1]\nX = UP / "fig-1" / "x.csv"',
+     "line 3: reads a path in figures/fig-1/"),
+    # a name idofig cannot resolve is still refused, with its line
+    ('import sys\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parents[2]\nfor ROOT in [ROOT]: pass\n'
+     'sys.path.insert(0, str(ROOT / "code"))', "line 5: adds to sys.path"),
+    ('import sys\nfrom pathlib import Path\nA = Path(__file__).resolve().parents[2]\nA = Path(".")\n'
+     'sys.path.insert(0, str(A))', "line 5: adds to sys.path"),
+])
+def test_a_name_chain_idofig_cannot_resolve_or_that_reaches_the_figure_is_refused(project, line, message):
+    write(project.figure_dir("fig-1") / "make.py", line + "\n" + PRODUCER.format(panels=("a", "b")))
+    _new_figure(project)
+    with pytest.raises(IdofigError, match=message):
+        T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")
+
+
+@pytest.mark.parametrize("line, message", [
+    # 0.21 matched only idofig.<call>(...) and from-imports by name: an alias drew the copy into fig-1
+    ('import idofig as idf\nfn = idf.panels\nif False: fn(figure="fig-1")', "line 3: names its figure"),
+    ('import idofig as idf\nm = idf\nKW = {}\nif False: m.save(**KW)', "line 4: names its figure"),
+    ('import idofig as idf\nKW = {}\nif False: getattr(idf, "panels")(**KW)', "line 3: reaches idofig by getattr"),
+    ('from idofig import panels as p\nKW = {}\nif False: p(**KW)', "line 3: names its figure"),
+    ('KW = {}\ndef run(fn): fn(**KW)', "line 2: passes figure= or \\*\\*kwargs to a call idofig cannot follow"),
+])
+def test_idofig_reached_under_an_alias_or_by_a_call_idofig_cannot_follow_is_refused(project, line, message):
+    write(project.figure_dir("fig-1") / "make.py", line + "\n" + PRODUCER.format(panels=("a", "b")))
+    _new_figure(project)
+    with pytest.raises(IdofigError, match=message):
+        T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")
+
+
+def test_ordinary_calls_with_keyword_splats_travel(project):
+    ok = ('import matplotlib.pyplot as plt\nfrom json import dumps\nKW = {}\ndef style(**kw): return kw\n'
+          'if False:\n    plt.figure(**KW)\n    dumps({}, **KW)\n    style(**KW)\n    dict(**KW)\n'
+          '    plt.gca().plot([0], [0], **KW)\n')
+    write(project.figure_dir("fig-1") / "make.py", ok + PRODUCER.format(panels=("a", "b")))
+    _new_figure(project)
+    assert T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")["script"] == "figures/fig-2/make.py"
+
+
+def test_a_script_too_deep_to_analyse_is_refused_in_words_through_the_server(project):
+    # 0.21 recursed past Python's limit on a 1000-term sum; the server answered a RecursionError's traceback
+    write(project.figure_dir("fig-1") / "make.py",
+          "X = " + " + ".join(['"a"'] * 1000) + "\n" + PRODUCER.format(panels=("a", "b")))
+    _new_figure(project)
+    err = _rpc(Server(project, out=io.StringIO()), "transfer_panel",
+               {"figure": "fig-1", "panel": "a", "mode": "copy", "to": "fig-2"})["error"]
+    assert "could not be analysed" in err["message"] and "traceback" not in err["data"]
+    assert sorted(_files(project.figure_dir("fig-2"))) == ["figure.json"]
+
+
+def test_a_script_saved_with_a_byte_order_mark_travels(project):
+    # Python runs it; 0.21 read it as UTF-8 and refused it as "not Python idofig can read"
+    path = project.figure_dir("fig-1") / "make.py"
+    path.write_bytes(b"\xef\xbb\xbf" + PRODUCER.format(panels=("a", "b")).encode())
+    _new_figure(project)
+    assert T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")["script"] == "figures/fig-2/make.py"
+
+
+def test_pruning_survives_a_record_another_server_unlinked(project, monkeypatch):
+    # 0.21 stat-ed each record in the sort key and again in the loop: one unlinked between raised
+    _undo_of_a_transfer(project)
+    d = project.state_dir / "undo"
+    real = type(d).stat
+    gone = next(d.glob("*.json"))
+
+    def racing(self, *a, **kw):
+        if self == gone:
+            gone.unlink(missing_ok=True)
+            raise FileNotFoundError(self)
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(type(d), "stat", racing)
+    T._prune(d)  # raised FileNotFoundError
+
+
+def test_an_undo_that_cannot_be_taken_says_why_and_an_overwrite_is_journalled(project):
+    # 0.21 answered one error for an undo used, expired or never issued
+    srv = Server(project, out=io.StringIO())
+    undo = _undo_of_a_transfer(project)
+    forged = [dict(undo[0], text="{}")]
+    assert _rpc(srv, "restore", {"files": forged})["error"]["data"]["reason"] == "unknown"
+    S.update_figure(project.figure_json("fig-2"), [{"op": "place", "panel": "a", "y": 9}])
+    assert _rpc(srv, "restore", {"files": undo, "overwrite": True})["result"]["overwritten"]
+    err = _rpc(srv, "restore", {"files": undo})["error"]
+    assert err["data"]["reason"] == "used" and "used already" in err["message"]
+    lines = [json.loads(x) for x in read(project.state_dir / "journal.jsonl").splitlines()]
+    assert [(x["event"], x["files"]) for x in lines] == [("undo.overwrite", ["figures/fig-2/figure.json"])]
+    undos = [T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2", new_id=f"c{i}")["undo"]
+             for i in range(T.UNDO_KEPT + 1)]
+    err = _rpc(srv, "restore", {"files": undos[0]})["error"]
+    assert err["data"]["reason"] == "expired" and "expired" in err["message"]
+
+
+def test_a_style_undo_works_while_the_figure_json_is_broken(project):
+    # 0.21 validated figure.json to learn whether the panel exists, and refused the undo
+    srv = Server(project, out=io.StringIO())
+    res = srv.m_update_style(1, "fig-1", "a", "main.title", {"color": "#cc0000"})
+    fig = project.figure_json("fig-1")
+    write(fig, read(fig).replace('"schema": 2', '"schema": 99'))
+    with pytest.raises(SpecError):
+        S.load_figure(fig)
+    assert _rpc(srv, "restore", {"path": res["path"], "text": None, "expect_sha": res["after_sha"]})["result"]
+    assert not (project.panel_dir("fig-1", "a") / "style.json").exists()

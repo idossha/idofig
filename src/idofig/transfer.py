@@ -16,7 +16,9 @@ Every write is all-or-nothing across both directories (:func:`commit`), and the 
 from __future__ import annotations
 
 import ast
+import builtins
 import copy
+import posixpath
 import re
 from pathlib import Path
 
@@ -134,47 +136,122 @@ def _climb(node: ast.Name, parents: dict) -> tuple[int, ast.AST] | None:
     return up, cur
 
 
-def _flat(node, roots: set[str]) -> str | None:
-    """A string or path expression as text — what cannot be read is ``\0``, a name bound to a path
-    that climbs out of the figure ``\1`` — or None when ``node`` builds no string or path."""
+class _Unreadable(Exception):
+    """A script idofig cannot analyse (an expression nested past ``_MAX_DEPTH``)."""
+
+
+# How deep `_flat` follows one expression. A 1000-term `"a" + "a" + …` recursed past Python's limit and
+# the server answered a RecursionError's traceback (0.21.0); no script spells a path 100 deep.
+_MAX_DEPTH = 100
+_OUTSIDE = "\1"  # a folder above the project root, reached by climbing from Path(__file__)
+
+
+def _up(text: str, n: int) -> str:
+    """``text`` (a project-relative posix path, ``\0`` unknown, ``\1`` above the project) ``n`` folders up."""
+    if "\0" in text:
+        return "\0"
+    out = posixpath.normpath(text + "/.." * n)
+    return out if not out.startswith("..") and (out.startswith(_OUTSIDE) or not text.startswith(_OUTSIDE)) else _OUTSIDE
+
+
+def _flat(node, known: dict, depth: int = 0) -> str | None:
+    """A string or path expression as text — what cannot be read is ``\0`` — or None when ``node``
+    builds no string or path. ``known`` holds what is resolved: a ``Path(__file__)`` chain (keyed by
+    the id of its node) or a name bound to one, as the project-relative folder it reaches."""
+    if depth > _MAX_DEPTH:
+        raise _Unreadable(f"an expression on line {getattr(node, 'lineno', '?')} is nested more than {_MAX_DEPTH} deep")
+
+    def flat(n):
+        return _flat(n, known, depth + 1)
+
     def piece(n):
-        f = _flat(n, roots)
-        return f if f is not None else "\1" if isinstance(n, ast.Name) and n.id in roots else "\0"
+        f = flat(n)
+        return f if f is not None else "\0"
+    if id(node) in known:
+        return known[id(node)]
+    if isinstance(node, ast.Name):
+        return known.get(node.id)
     if isinstance(node, ast.Constant):
         return node.value if isinstance(node.value, str) else None
     if isinstance(node, ast.JoinedStr):
         return "".join(v.value if isinstance(v, ast.Constant) else "\0" for v in node.values)
+    if isinstance(node, ast.Attribute) and node.attr == "parent":
+        base = flat(node.value)
+        return None if base is None else _up(base, 1)
+    if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == "parents"
+            and isinstance(node.slice, ast.Constant) and type(node.slice.value) is int and node.slice.value >= 0):
+        base = flat(node.value.value)
+        return None if base is None else _up(base, node.slice.value + 1)
     if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Div)):
-        left, right = _flat(node.left, roots), _flat(node.right, roots)
+        left, right = flat(node.left), flat(node.right)
         if left is None and right is None:
             return None
         return piece(node.left) + ("/" if isinstance(node.op, ast.Div) else "") + piece(node.right)
     if isinstance(node, ast.Call):
+        if (isinstance(node.func, ast.Attribute) and node.func.attr in ("resolve", "absolute")
+                and not node.args and not node.keywords):
+            return flat(node.func.value)
         d = _dotted(node.func)
         if d in _PATHS and node.args:
             return "/".join(piece(x) for x in node.args)
         if d in {"str", "os.fspath"} and node.args:
-            return _flat(node.args[0], roots)
+            return flat(node.args[0])
     return None
 
 
-def _script_problems(text: str, script: Path, fdir: Path, prefix: str, figures: str) -> list[str]:
+def _bindings(tree) -> tuple[dict[str, list], set[str]]:
+    """Each name a plain assignment binds (``x = v``, ``x: T = v``, ``a, b = u, v``) with the values it
+    is given, and the names bound any other way (a loop, ``+=``, ``:=``, a ``with``, a tuple unpacked
+    from one value), which nothing follows."""
+    binds: dict[str, list] = {}
+    plain: set[int] = set()
+
+    def pair(t, v):
+        if isinstance(t, ast.Name):
+            binds.setdefault(t.id, []).append(v)
+            plain.add(id(t))
+        elif (isinstance(t, (ast.Tuple, ast.List)) and isinstance(v, (ast.Tuple, ast.List)) and len(t.elts) == len(v.elts)
+              and not any(isinstance(x, ast.Starred) for x in (*t.elts, *v.elts))):
+            for a, b in zip(t.elts, v.elts):
+                pair(a, b)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                pair(t, node.value)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            pair(node.target, node.value)
+    other = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and id(n) not in plain}
+    return binds, other
+
+
+def _script_problems(text: str, script: Path, fdir: Path, prefix: str, figures: str, root: Path) -> list[str]:
     """Why a copy of the script, elsewhere, would read the source figure's files or draw into it:
-    each as ``line N: what it does: what to change``. Comments and docstrings never count."""
+    each as ``line N: what it does: what to change``. Comments and docstrings never count.
+
+    A guard against honest mistakes, not a sandbox: it follows what a figure script plainly writes
+    (names bound by plain assignment, idofig imported under an alias), refuses what it cannot follow
+    where a figure could be named or a file beside the script read, and a script written to evade it
+    can (SPEC.md, Moving and copying panels)."""
     tree = ast.parse(text)
     parents = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
     out: list[str] = []
+    binds, other = _bindings(tree)
     modules, funcs = {"idofig"}, {}
+    imported: set[str] = set()  # names an import binds to something that is not idofig's
+    defined = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            modules |= {a.asname or a.name for a in node.names if a.name.split(".")[0] == "idofig"}
-        elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "idofig":
             for a in node.names:
-                if a.name in _IDOFIG_CALLS:
+                (modules if a.name.split(".")[0] == "idofig" else imported).add(a.asname or a.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                if (node.module or "").split(".")[0] != "idofig" or node.level:
+                    imported.add(a.asname or a.name)
+                elif a.name in _IDOFIG_CALLS:
                     funcs[a.asname or a.name] = a.name
                 else:
                     modules.add(a.asname or a.name)
-    roots: set[str] = set()  # names bound to a Path(__file__) chain that climbs out of the figure
+    known: dict = {}  # what is resolved (see _flat)
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Name) and node.id == "__file__"):
             continue
@@ -187,8 +264,53 @@ def _script_problems(text: str, script: Path, fdir: Path, prefix: str, figures: 
         if up == 0 or up > len(script.parents) or (d := script.parents[up - 1]) == fdir or fdir in d.parents:
             out.append(f"line {node.lineno}: reads from its own directory (Path(__file__) climbs {up}, not out of "
                        f"{prefix}/): {_MOVE_OUT}")
-        elif isinstance(asg := parents.get(id(top)), ast.Assign) and [type(t) for t in asg.targets] == [ast.Name]:
-            roots.add(asg.targets[0].id)
+        else:
+            known[id(top)] = d.relative_to(root).as_posix() if d == root or root in d.parents else _OUTSIDE
+
+    def ref(node):
+        """What ``node`` names of idofig's: ``"module"``, one of its figure-taking functions, or None."""
+        d = _dotted(node)
+        if d is None:
+            return None
+        head, *rest = d.split(".")
+        if head in funcs and not rest:
+            return funcs[head]
+        if head in modules:
+            return "module" if not rest or rest[-1] not in _IDOFIG_CALLS else rest[-1]
+        return None
+
+    # Names a plain assignment binds to a resolved path (`CODE = ROOT / "code"`), or to idofig or one of
+    # its functions (`fn = idf.panels`), followed until nothing more resolves; a name given values that
+    # disagree, or bound any other way, is not.
+    for _ in range(len(binds) + 1):
+        grew = False
+        for name, values in binds.items():
+            if name in other or name in known or name in funcs or name in modules:
+                continue
+            refs = {ref(v) for v in values}
+            if len(refs) == 1 and (r := refs.pop()) is not None:
+                (modules.add(name) if r == "module" else funcs.__setitem__(name, r))
+                grew = True
+                continue
+            if not all(any(id(n) in known or isinstance(n, ast.Name) and n.id in known for n in ast.walk(v))
+                       for v in values):
+                continue  # built from no resolved path: a string is not followed (`FID = "fig-1"`)
+            texts = {_flat(v, known) for v in values}
+            if len(texts) == 1 and (t := texts.pop()) is not None and "\0" not in t:
+                known[name] = t
+                grew = True
+        if not grew:
+            break
+
+    def resolved(func) -> bool:
+        """Whether a call is known not to be idofig's: an import's, a def's, a builtin's, or a method
+        whose name no figure-taking idofig function has."""
+        if isinstance(func, ast.Name):
+            return func.id not in other and (func.id in imported or func.id in defined
+                                             or (func.id not in binds and hasattr(builtins, func.id)))
+        if isinstance(func, ast.Attribute):
+            return func.attr not in _IDOFIG_CALLS or (_dotted(func) or "").split(".")[0] in imported
+        return False
     for node in ast.walk(tree):
         line = getattr(node, "lineno", 0)
         if isinstance(node, ast.Subscript) and _dotted(node.value) == "sys.argv" \
@@ -200,12 +322,18 @@ def _script_problems(text: str, script: Path, fdir: Path, prefix: str, figures: 
                        "sys.path.insert(0, str(ROOT / \"code\")) instead")
         elif isinstance(node, ast.Call):
             d = _dotted(node.func)
-            name = funcs.get(d) if d in funcs else (node.func.attr if isinstance(node.func, ast.Attribute) and
-                                                     _dotted(node.func.value) and _dotted(node.func.value).split(".")[0]
-                                                     in modules and node.func.attr in _IDOFIG_CALLS else None)
-            if name and any(k.arg in ("figure", None) for k in node.keywords) or name == "resolve_context" and node.args:
+            name = ref(node.func)
+            name = None if name == "module" else name
+            names_figure = any(k.arg in ("figure", None) for k in node.keywords)
+            if name and names_figure or name == "resolve_context" and node.args:
                 out.append(f"line {line}: names its figure (figure=, a figure id or **kwargs passed to idofig.{name}): "
                            "remove it — a script in figures/<id>/ needs none, build and a direct run both know its figure")
+            elif d == "getattr" and node.args and ref(node.args[0]) == "module":
+                out.append(f"line {line}: reaches idofig by getattr, so idofig cannot tell whether it names its figure: "
+                           "call idofig's function by name")
+            elif names_figure and not resolved(node.func):
+                out.append(f"line {line}: passes figure= or **kwargs to a call idofig cannot follow, which may be "
+                           "idofig's and name its figure: call idofig's function by name, without figure=")
             elif d in {"importlib.import_module", "import_module", "__import__"}:
                 arg = node.args[0] if node.args else None
                 mod = arg.value.split(".")[0] if isinstance(arg, ast.Constant) and isinstance(arg.value, str) else None
@@ -215,7 +343,7 @@ def _script_problems(text: str, script: Path, fdir: Path, prefix: str, figures: 
             elif d in _DYNAMIC:
                 out.append(f"line {line}: runs code from a file ({d}): import it from code/ instead")
             elif d is not None and d.startswith("sys.path.") and node.args:
-                where = _flat(node.args[-1], roots)
+                where = _flat(node.args[-1], known)
                 if where is None or "\0" in where or prefix in where.replace("\\", "/"):
                     out.append(f"line {line}: adds to sys.path a folder idofig cannot tell is outside {prefix}/: "
                                "use sys.path.insert(0, str(ROOT / \"code\")), ROOT climbing from Path(__file__)")
@@ -223,7 +351,7 @@ def _script_problems(text: str, script: Path, fdir: Path, prefix: str, figures: 
             continue  # a docstring, or a bare string: it reads nothing
         if isinstance(node, ast.Constant) and isinstance(parents.get(id(node)), ast.Expr):
             continue
-        flat = _flat(node, roots) if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Call)) else None
+        flat = _flat(node, known) if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Call)) else None
         if flat is None:
             continue
         flat = flat.replace("\\", "/")
@@ -251,14 +379,24 @@ def _refuse_local(project: Project, fid: str, producer: dict, script: str, path:
     # what its last build imported, when that build ran this command (another run, another script)
     discovered = built.get("discovered", []) if built.get("run") == producer.get("run") else []
     local += [x for x in discovered if _inside(x, prefix) and x != rel(path, project.root)]
-    text = path.read_text(encoding="utf-8")
+    try:  # utf-8-sig: Python runs a script saved with a byte-order mark, so idofig reads it too
+        text = path.read_text(encoding="utf-8-sig")
+    except (UnicodeDecodeError, OSError) as exc:
+        raise IdofigError(f"{script} cannot be read as UTF-8 text ({exc}): idofig cannot tell what a copy of it "
+                          "would read") from None
     try:
         local += [f"module {m}" for m in _local_imports(text, path)]
         figures = rel(project.figures_dir, project.root)
-        problems = _script_problems(text, path, fdir, prefix, "" if figures == "." else figures)
+        problems = _script_problems(text, path, fdir, prefix, "" if figures == "." else figures,
+                                    project.root.resolve())
     except SyntaxError as exc:
         raise IdofigError(f"{script} is not Python idofig can read ({exc.msg}, line {exc.lineno}): fix it, then "
                           "move or copy its panel") from None
+    except (_Unreadable, RecursionError, MemoryError, ValueError) as exc:
+        # Refused rather than guessed, and answered as a refusal: a RecursionError reached the client as
+        # a traceback (0.21.0).
+        raise IdofigError(f"{script} could not be analysed ({exc or type(exc).__name__}), so idofig cannot tell what "
+                          "a copy of it would read or which figure it draws: move or copy it by hand") from None
     if local:
         raise IdofigError(f"{script} reads {', '.join(sorted(set(local)))} beside it in {prefix}/: a copy "
                           f"elsewhere would read the old figure's file. {_MOVE_OUT[0].upper()}{_MOVE_OUT[1:]} first")
@@ -567,25 +705,86 @@ class UndoConflict(IdofigError):
                          "restored; send overwrite: true to put the files back anyway")
 
 
+class UndoUnavailable(IdofigError):
+    """An undo the engine cannot take, and why (0.22.0): ``reason`` is ``used`` (taken already),
+    ``expired`` (past the 64 newest or a week old) or ``unknown`` (never issued here, or forgotten)."""
+
+    MESSAGES = {
+        "used": "this undo was used already: nothing restored",
+        "expired": f"this undo expired (an undo lasts until {UNDO_KEPT} newer ones are issued, or a week): its files "
+                   "have moved on; nothing restored",
+        "unknown": "files is not an undo this project's idofig issued (a transfer's `undo`, sent whole and unchanged), "
+                   "or one so old it is forgotten: nothing restored",
+    }
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(self.MESSAGES[reason])
+
+
+# A used or expired record leaves a mark (`<key>.used`, `<key>.expired`, empty) so a GUI whose history
+# still holds the step can tell it from one never issued (0.22.0: all three were one error). Marks are
+# kept a month, at most MARKS_KEPT of them.
+MARKS_KEPT = 1024
+MARKS_MAX_AGE_S = 30 * 24 * 3600
+
+
 def _undo_key(files: list[dict]) -> str:
     return sha256_json([[f.get("path"), f.get("text"), f.get("expect_sha")] for f in files])
+
+
+def _aged(d: Path, pattern: str) -> list[tuple[int, Path]]:
+    """``(mtime_ns, path)`` of each file matching ``pattern``, oldest first; one gone by the time it
+    is read (another server pruned it) is left out: 0.21 stat-ed it twice and raised."""
+    out = []
+    for p in d.glob(pattern):
+        try:
+            out.append((p.stat().st_mtime_ns, p))
+        except FileNotFoundError:
+            pass
+    return sorted(out)
 
 
 def _prune(d: Path) -> None:
     import time
 
-    kept = sorted(d.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
-    old = time.time() - UNDO_MAX_AGE_S
-    for i, rec in enumerate(kept):
-        if i < len(kept) - UNDO_KEPT or rec.stat().st_mtime < old:
-            rec.unlink(missing_ok=True)
+    now = time.time_ns()
+    kept = _aged(d, "*.json")
+    for i, (mtime, rec) in enumerate(kept):
+        if i < len(kept) - UNDO_KEPT or mtime < now - UNDO_MAX_AGE_S * 10**9:
+            try:
+                rec.replace(rec.with_suffix(".expired"))  # the mark is dated now, kept a month from now
+                rec.with_suffix(".expired").touch()
+            except FileNotFoundError:
+                pass
+    marks = _aged(d, "*.used") + _aged(d, "*.expired")
+    marks.sort()
+    for i, (mtime, mark) in enumerate(marks):
+        if i < len(marks) - MARKS_KEPT or mtime < now - MARKS_MAX_AGE_S * 10**9:
+            mark.unlink(missing_ok=True)
 
 
 def _issue(project: Project, undo: list[dict]) -> None:
     d = project.state_dir / "undo"
     d.mkdir(exist_ok=True)
-    write_atomic(d / f"{_undo_key(undo)}.json", dump_json(undo))
+    key = _undo_key(undo)
+    for mark in (".used", ".expired"):  # the same step issued again is a new undo
+        (d / f"{key}{mark}").unlink(missing_ok=True)
+    write_atomic(d / f"{key}.json", dump_json(undo))
     _prune(d)
+
+
+def journal(project: Project, event: str, **fields) -> None:
+    """Append one line to the engine's journal, ``.idofig/journal.jsonl`` (0.22.0): what the engine did
+    that leaves no other trace — an undo that overwrote later work, a warm preview a run of the script
+    replaced. Machine-local, like everything under ``.idofig``.
+    shortcut: never trimmed; each line is a rare event. Rotate it if a project ever writes thousands."""
+    import json
+    import time
+
+    line = json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": event, **fields}, ensure_ascii=False)
+    with open(project.state_dir / "journal.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
 
 
 def restore_files(project: Project, files: list[dict], *, overwrite: bool = False) -> tuple[list[str], list[str]]:
@@ -606,9 +805,7 @@ def restore_files(project: Project, files: list[dict], *, overwrite: bool = Fals
         _prune(d)
     record = d / f"{_undo_key(files)}.json"
     if not record.is_file():
-        raise IdofigError("files is not an undo this project's idofig issued (a transfer's `undo`, sent whole and "
-                          "unchanged), or it was used already, or is older than the 64 newest or a week: nothing "
-                          "restored")
+        raise UndoUnavailable(next((r for r in ("used", "expired") if record.with_suffix(f".{r}").is_file()), "unknown"))
     figures_dir = project.figures_dir.resolve()
     changes: list[tuple[Path, str | None]] = []
     changed: list[str] = []
@@ -636,7 +833,10 @@ def restore_files(project: Project, files: list[dict], *, overwrite: bool = Fals
     if changed and not overwrite:
         raise UndoConflict(changed)
     commit(changes)
-    record.unlink(missing_ok=True)
+    record.replace(record.with_suffix(".used"))
+    record.with_suffix(".used").touch()
+    if changed:  # the caller chose to lose later work: said beyond the answer, which a client may drop
+        journal(project, "undo.overwrite", undo=record.stem, files=changed)
     for target, text in changes:
         # A file the transfer created leaves no directory it made (panels/<id>/, a script's folder).
         d, top = target.parent, figures_dir / target.relative_to(figures_dir).parts[0]

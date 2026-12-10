@@ -4,6 +4,28 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.22.0] — unreleased
+
+### Fixed
+
+- **A script that adds the project's code folder through a name can be moved or copied to another
+  figure.** `CODE = ROOT / "code"; sys.path.insert(0, str(CODE))`, an annotated or tuple assignment, and
+  the `Path(__file__)…/"code"` chain written inline are followed; what idofig cannot follow is still
+  refused, naming the line.
+- **A script that names its figure through an alias is refused before it is copied.** `fn = idf.panels;
+  fn(figure=…)`, `getattr(idf, "panels")(**kw)` and `figure=`/`**kwargs` passed to a call idofig cannot
+  follow no longer slip through and draw the copy into the old figure. The check is described as what it
+  is: a guard against honest mistakes, not a sandbox.
+- **A script idofig cannot analyse is refused in words**, not answered with a traceback; a script saved
+  with a byte-order mark is read as Python reads it.
+- **An undo that cannot be taken says why** — `used`, `expired` or `unknown` in the error's `reason` —
+  and an undo that overwrote later work is recorded in `.idofig/journal.jsonl`. Pruning undo records no
+  longer fails when a second server removes one at the same moment.
+- **A style edit can be undone while figure.json is invalid.**
+- **Resizing either of two twin axes resizes their shared frame**, and two twins sized differently are
+  reported; a colorbar shared by several axes, and an inset placed in an inset of fixed size, are reported
+  when a resize leaves them behind. Every panel is rebuilt once after updating.
+
 ## [0.21.0] — unreleased
 
 ### Changed

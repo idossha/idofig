@@ -71,7 +71,7 @@ from .compose import compose
 from .errors import IdofigError, SpecError
 from .fsutil import loads, read_json, rel, sha256_file, write_atomic
 from .project import Project, check_id
-from .transfer import UndoConflict, restore_files, transfer_panel
+from .transfer import UndoConflict, UndoUnavailable, restore_files, transfer_panel
 
 
 class Server:
@@ -108,6 +108,8 @@ class Server:
             data["problems"] = error.problems
         if isinstance(error, UndoConflict):
             data["changed"] = error.changed
+        if isinstance(error, UndoUnavailable):
+            data["reason"] = error.reason  # used | expired | unknown (0.22.0)
         if not isinstance(error, IdofigError):
             data["traceback"] = traceback.format_exc()[-4000:]
         self.send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": str(error), "data": data}})
@@ -413,7 +415,15 @@ class Server:
             raise IdofigError(f"{path}: restore never deletes a figure.json")
         if target.name == "style.json":
             check_id("panel", where[2])
-            entry = S.panel_entry(S.load_figure(fjson), where[2])
+            # Whether the figure has the panel is all a style undo needs, read without validating the
+            # figure (0.22.0): one broken figure.json blocked undoing a style edit. Unreadable, the panel
+            # counts as unknown: its style.json is put back if it is there, never made or deleted.
+            try:
+                panels = read_json(fjson).get("panels")
+            except (ValueError, AttributeError):
+                panels = None
+            entry = next((p for p in panels if isinstance(p, dict) and p.get("id") == where[2]), None) \
+                if isinstance(panels, list) else None
             if entry is not None and ("piece" in entry or "image" in entry):
                 raise IdofigError(f"{path}: panel {where[2]!r} is a {'piece' if 'piece' in entry else 'image panel'}, "
                                   "which has no style.json of its own")

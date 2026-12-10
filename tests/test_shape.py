@@ -492,3 +492,81 @@ def test_a_picture_re_boxed_keeps_its_aspect_from_its_top_left(tmp_path, monkeyp
     assert build(project).ok
     assert _picture(project) == pytest.approx((x0, y0, 30 * PT_PER_MM, 15 * PT_PER_MM), abs=0.01)
     assert any(w.startswith("brain: w_mm × h_mm 30.00 × 30.00 drawn 30.00 × 15.00 mm") for w in _man(project, "pic")["warnings"])
+
+
+# ----------------------------------------------------------------------------- 0.22.0: review of 45196ae
+# What does not follow a re-box is said; twins re-box as one frame. Each failed on 0.21.0 (13c1a9e).
+
+FOLLOW = '''
+import numpy as np
+import idofig as idf
+from mpl_toolkits.axes_grid1.inset_locator import inset_axes
+
+p = idf.panels("twin", "shared", "nest")
+ax = p["twin"].subplots()
+idf.name(ax, "main")
+ax.plot([0, 1], [0, 1])
+idf.name(ax.twinx(), "right").plot([0, 1], [5, 3], color="#D55E00")
+a, b = p["shared"].subplots(1, 2)
+idf.name(a, "left")
+idf.name(b, "other")
+m = a.pcolormesh(np.arange(16).reshape(4, 4))
+b.pcolormesh(np.arange(16).reshape(4, 4))
+idf.colorbar(m, ax=[a, b], name="both")
+ax = p["nest"].subplots()
+idf.name(ax, "main")
+ax.plot([0, 1], [0, 1])
+mid = inset_axes(ax, width=1.0, height=0.7, loc="upper right")  # inches: a size of its own
+idf.name(mid, "mid")
+inner = mid.inset_axes([0.1, 0.1, 0.4, 0.4])
+idf.name(inner, "inner")
+idf.save(p)
+'''
+
+
+@pytest.fixture
+def follow(tmp_path, monkeypatch):
+    root = tmp_path / "proj"
+    write(root / "idofig.toml", 'journal = "nature"\n')
+    names = ("twin", "shared", "nest")
+    write(root / "figures" / "fig-1" / "figure.json", json.dumps({
+        "schema": 2, "id": "fig-1", "width": {"preset": "double"},
+        "producers": [{"id": "make", "run": ["python", "figures/fig-1/make.py"], "panels": list(names)}],
+        "panels": [{"id": n, "place": {"x": 0, "y": 70 * i, "w": 90, "h": 60}} for i, n in enumerate(names)],
+        "annotations": []}))
+    write(root / "figures" / "fig-1" / "make.py", FOLLOW)
+    monkeypatch.chdir(root)
+    return find_project(root)
+
+
+def test_a_re_box_of_either_twin_re_boxes_their_one_frame_and_a_conflict_is_said(follow):
+    assert build(follow).ok
+    x0, y0, x1, y1 = _frames(follow, "twin")["main"]
+    # w_mm on the second twin only: 0.21 moved the group with the first and dropped it without a word
+    _style(follow, "twin", main={"dx_mm": 2}, right={"w_mm": 40})
+    assert build(follow).ok
+    got = _frames(follow, "twin")["main"]
+    assert got == pytest.approx((x0 + 2 * PT_PER_MM, y0, x0 + 2 * PT_PER_MM + 40 * PT_PER_MM, y1), abs=0.01)
+    assert not any("twins" in w for w in _man(follow, "twin")["warnings"])
+    _style(follow, "twin", main={"w_mm": 30})  # both set it: the first twin's applies, and it is said
+    assert build(follow).ok
+    assert _frames(follow, "twin")["main"][2] - _frames(follow, "twin")["main"][0] == pytest.approx(30 * PT_PER_MM, abs=0.01)
+    assert any(w.startswith("main and right are twins and share one frame, but set w_mm to 30 and 40: 30 (main's)")
+               for w in _man(follow, "twin")["warnings"])
+
+
+def test_a_colorbar_shared_by_a_re_boxed_axes_is_said_not_to_follow(follow):
+    _style(follow, "shared", left={"w_mm": 20})
+    assert build(follow).ok
+    assert any(w.startswith("cbar.both is shared by left, other, so it does not follow left's w_mm/h_mm")
+               for w in _man(follow, "shared")["warnings"])
+
+
+def test_an_inset_in_an_inset_of_its_own_size_is_said_to_be_placed_against_a_frame_that_may_move(follow):
+    _style(follow, "nest", main={"w_mm": 40}, inner={"dx_mm": 1})
+    assert build(follow).ok
+    assert any(w.startswith("inner is placed in mid's frame") and "keeps its own locator" in w
+               for w in _man(follow, "nest")["warnings"])
+    _style(follow, "nest", main={"w_mm": None})  # nothing around it changed: nothing to say
+    assert build(follow).ok
+    assert not any("keeps its own locator" in w for w in _man(follow, "nest")["warnings"])

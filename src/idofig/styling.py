@@ -589,26 +589,68 @@ def forget_offsets(table: PartTable) -> None:
                 vars(artist).pop(f"_idofig_{key}", None)
 
 
-def apply_offsets(fig, moves: list[tuple[Any, float, float]], undo: Undo) -> list[tuple[Any, tuple, tuple]]:
+def apply_offsets(fig, moves: list[tuple[Any, float, float]], undo: Undo,
+                  name_of: Callable[[Any], str] = lambda ax: "an axes") -> tuple[list[tuple[Any, tuple, tuple]], list[str]]:
     """Move each part by its offset (mm, y down) on a figure a save has just laid out, its
     layout frozen first: applied before the layout, a constrained layout absorbed the move (a
     3 pt xlabel nudge shrank the axes instead). A move is a translation evaluated at draw
     time, in the drawing's own dpi. Returns ``(axes, (w, h) asked, (w, h) drawn)`` in mm for each
-    re-boxed axes whose fixed aspect drew it at another size than asked."""
+    re-boxed axes whose fixed aspect drew it at another size than asked, and the warnings for what
+    does not follow a move or re-box (0.22.0), each naming its axes by ``name_of``."""
     _freeze(fig, undo)
     moved_axes: set[int] = set()
     hosts = host_axes(fig)
+    order = {id(a): i for i, a in enumerate(all_axes(fig))}
+    notes: list[str] = []
     by_axes = {id(a): (a, dx, dy) for a, dx, dy in moves if isinstance(a, Axes)}
-    reboxed = {k for k, (a, _, _) in by_axes.items() if any(getattr(a, f"_idofig_{s}", None) for s in P.AXES_SIZE)}
+    size = {k: (getattr(a, "_idofig_w_mm", None), getattr(a, "_idofig_h_mm", None)) for k, (a, _, _) in by_axes.items()}
+    # Twins share one frame (0.22.0): a move or re-box of any of them is the group's, merged key by
+    # key, the first twin in drawing order winning where two disagree, which is said. 0.21 moved the
+    # group with the first twin it came to, and a w_mm on the other was dropped without a word.
+    rep_of: dict[int, Any] = {}
+    for k in list(by_axes):
+        if k not in by_axes:
+            continue
+        twins = sorted(by_axes[k][0]._twinned_axes.get_siblings(by_axes[k][0]), key=lambda t: order.get(id(t), 0))
+        if len(twins) < 2:
+            continue
+        rep = twins[0]
+        rep_of.update((id(t), rep) for t in twins)
+        merged = []
+        for i, key in enumerate(("dx_mm", "dy_mm", "w_mm", "h_mm")):
+            vals = [(t, v) for t in twins if id(t) in by_axes
+                    and (v := (by_axes[id(t)][1:] if i < 2 else size[id(t)])[i % 2])]
+            if len({v for _, v in vals}) > 1:
+                notes.append(f"{' and '.join(name_of(t) for t in twins)} are twins and share one frame, but set {key} "
+                             f"to {' and '.join(f'{v:g}' for _, v in vals)}: {vals[0][1]:g} ({name_of(vals[0][0])}'s) "
+                             "applies to all of them")
+            merged.append(vals[0][1] if vals else (0.0 if i < 2 else None))
+        for t in twins:
+            by_axes.pop(id(t), None)
+            size.pop(id(t), None)
+        by_axes[id(rep)] = (rep, merged[0], merged[1])
+        size[id(rep)] = (merged[2], merged[3])
+    reboxed = {k for k, wh in size.items() if any(wh)}
+
+    def frame(ax):  # the axes whose box a twin draws in
+        return rep_of.get(id(ax), ax)
     # A colorbar made for one re-boxed axes follows it (0.20.0): it is a separate axes the frozen
     # layout left where it was, and a grown axes ran under it.
     followers = {}
     for cax in all_axes(fig):
         info = getattr(cax, "_colorbar_info", None) or {}
         parents = info.get("parents") or []
-        if len(parents) == 1 and id(parents[0]) in reboxed and id(cax) not in hosts:
-            followers[id(cax)] = (parents[0], info.get("location", "right"))
+        if id(cax) in hosts:
+            continue
+        if len(parents) == 1 and id(frame(parents[0])) in reboxed:
+            followers[id(cax)] = (frame(parents[0]), info.get("location", "right"))
             by_axes.setdefault(id(cax), (cax, 0.0, 0.0))
+        elif len(parents) > 1 and (grown := [p for p in parents if id(frame(p)) in reboxed]):
+            # Not followed (it would have to follow several frames at once), and said (0.22.0): 0.21
+            # documented it and let a grown axes run under the colorbar without a word.
+            notes.append(f"{name_of(cax)} is shared by {', '.join(name_of(p) for p in parents)}, so it does not follow "
+                         f"{' or '.join(name_of(p) for p in grown)}'s w_mm/h_mm and may overlap it: move it with its own "
+                         "dx_mm/dy_mm, or size it with w_mm/h_mm")
     # Where the save drew each axes involved, read before any locator is set aside: without one,
     # `get_position` goes back to the box the axes was made with (an inset moved 3 mm landed 7 mm
     # away at another size, 0.14.0).
@@ -620,12 +662,43 @@ def apply_offsets(fig, moves: list[tuple[Any, float, float]], undo: Undo) -> lis
             ax = h
     lookup = {id(ax): ax for ax in all_axes(fig)}
     involved |= {id(p) for p, _ in followers.values()}
+    involved |= {id(frame(lookup[k])) for k in list(involved) if k in lookup}
     drawn = {k: lookup[k].get_position() for k in involved if k in lookup}
     w_in, h_in = fig.get_size_inches()
     final: dict[int, Bbox] = {}
     fitted: list[tuple[Any, tuple, tuple]] = []
 
+    # A host between a moved inset and a changed axes that keeps its own locator, not one in its host's
+    # frame (an inset of fixed size in inches, mpl_toolkits' inset_axes, one placed in figure
+    # coordinates), is drawn where that locator puts it, not where its host's change would take it: the
+    # inset placed in it would land off it. Said (0.22.0), as the locator cannot be asked before the draw.
+    def subtree(h) -> set[int]:
+        out = set()
+        for k in lookup:
+            a = lookup[k]
+            while (a := hosts.get(id(a))) is not None:
+                if a is h:
+                    out.add(k)
+                    break
+        return out
+    for k, (ax, _, _) in list(by_axes.items()):
+        h = hosts.get(id(ax))
+        while h is not None:
+            loc = h.get_axes_locator()
+            up = hosts.get(id(h))
+            own = loc is not None and not (type(loc).__name__ == "_TransformedBoundsLocator" and up is not None
+                                           and getattr(loc, "_transform", None) in (up.transAxes, up.transData))
+            if id(frame(h)) not in by_axes and own and set(by_axes) - subtree(h) - {id(h)}:
+                notes.append(f"{name_of(ax)} is placed in {name_of(h)}'s frame where it would be drawn after the axes "
+                             f"around it moved or were re-boxed, but {name_of(h)} keeps its own locator (an inset of "
+                             f"fixed size, or placed in figure coordinates) and may be drawn elsewhere: give "
+                             f"{name_of(h)} its own w_mm/h_mm or dx_mm/dy_mm so both are placed together")
+                break
+            h = up
+
     def box_of(ax) -> Bbox:
+        if frame(ax) is not ax:
+            return box_of(frame(ax))
         if id(ax) in final:
             return final[id(ax)]
         box = drawn[id(ax)]
@@ -634,13 +707,13 @@ def apply_offsets(fig, moves: list[tuple[Any, float, float]], undo: Undo) -> lis
             # A moved inset is taken off its locator, which is what made it follow its host: it
             # keeps its place and proportion in the host's frame as drawn after the host's own
             # move and re-box (as its locator places an inset that is not moved).
-            box = _map_box(box, drawn[id(host)], box_of(host))
+            box = _map_box(box, drawn[id(frame(host))], box_of(host))
         elif id(ax) in followers:
             parent, loc = followers[id(ax)]
             box = _follow(box, drawn[id(parent)], box_of(parent), loc)
         _, dx, dy = by_axes.get(id(ax), (ax, 0.0, 0.0))
         box = box.translated(dx / MM_PER_IN / w_in, -dy / MM_PER_IN / h_in)
-        w_mm, h_mm = getattr(ax, "_idofig_w_mm", None), getattr(ax, "_idofig_h_mm", None)
+        w_mm, h_mm = size.get(id(ax), (None, None))
         if w_mm or h_mm:
             box = _rebox(ax, box, w_mm, h_mm, w_in, h_in)
             got = (box.width * w_in * MM_PER_IN, box.height * h_in * MM_PER_IN)
@@ -676,7 +749,7 @@ def apply_offsets(fig, moves: list[tuple[Any, float, float]], undo: Undo) -> lis
         else:
             undo.keep(artist, "_transform", "_transformSet")
             artist.set_transform(artist.get_transform() + shift)
-    return fitted
+    return fitted, notes
 
 
 def _map_box(box: Bbox, old: Bbox, new: Bbox) -> Bbox:

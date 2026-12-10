@@ -604,14 +604,15 @@ def _save_one(ctx: Context, pid: str, fig, report: SaveReport) -> tuple[str, str
         limit_warnings = styling.shared_limit_warnings(table)
 
         moves = styling.offsets(table)
-        fitted = []
+        fitted, follow_warnings = [], []
         if moves or styling.bent_lines(table):
             # Parts move within the layout a save computes, frozen: `fig.canvas.draw()` measures
             # text otherwise, and frozen after it the axes sat 0.68 pt off. A panel with no
             # offset is saved once, as before (tests/golden/). A line is bent in that layout too:
             # a vertex goes where its axes is drawn.
             _svg(fig)
-            fitted = styling.apply_offsets(fig, moves, undo)
+            fitted, follow_warnings = styling.apply_offsets(
+                fig, moves, undo, lambda ax: table.axes_names.get(id(ax), "an unnamed axes"))
             styling.apply_vertices(table, sreport, undo)
         _instrument(table, undo)
         svg_text = _svg(fig)
@@ -652,7 +653,7 @@ def _save_one(ctx: Context, pid: str, fig, report: SaveReport) -> tuple[str, str
         svg_text = marks.annotate(svg_text, table, parts)
         build = marks.build_steps(fig, table, parts)
 
-    warnings = list(table.warnings) + layout_warnings + limit_warnings + _check_fonts(table)
+    warnings = list(table.warnings) + layout_warnings + limit_warnings + follow_warnings + _check_fonts(table)
     warnings += [f"{table.axes_names.get(id(ax), 'an axes')}: w_mm × h_mm {asked[0]:.2f} × {asked[1]:.2f} drawn "
                  f"{got[0]:.2f} × {got[1]:.2f} mm: its aspect is fixed (an image, an equal aspect, polar or 3D), so "
                  "it fits inside the size asked, from its top-left corner" for ax, asked, got in fitted]
