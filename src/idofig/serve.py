@@ -52,8 +52,8 @@ journal                                 → the project's journal preset (resolv
 journals                                → bundled journal presets
 props                                   → the style property table, per part kind
 validate_style {kind, props, group?, role?}  → the problems with setting props on a part of kind ([]: valid)
-warm_start    {figure, producers?}      → {figure, producers: {id: starting|ready|"not warm: …"},
-                                          refused: {id: {code, reason}}}: keeps each producer's live
+warm_start    {figure, producers?, retry?} → {figure, producers: {id: starting|ready|"not warm: …"},
+                                          refused: {id: {code, reason, retryable?}}}: keeps each producer's live
                                           figures in a worker (events warm.ready / warm.failed /
                                           warm.stopped)
 warm_save     {figure, panels?}         → {figure, panels: {id: {state: warm|starting|refused|fresh, svg?,
@@ -87,7 +87,7 @@ from .compose import compose
 from .errors import IdofigError, SpecError
 from .fsutil import loads, read_json, rel, sha256_file, write_atomic
 from .project import Project, check_id
-from .warm import Warm
+from .warm import REMEMBERED_FAILURES, Warm
 from .transfer import RestoreRefused, _clip, restore_files, transfer_panel, undo_list
 
 
@@ -562,15 +562,17 @@ class Server:
         """A figure's warm edits paused: queue the build that confirms them (no client waits on it)."""
         self.m_build(None, figures=[fid], include_expensive=True)
 
-    def m_warm_start(self, rid, figure, producers=None):
+    def m_warm_start(self, rid, figure, producers=None, retry=False):
         doc = S.load_figure(self.project.figure_json(figure))
         states, refused = {}, {}
         for p in doc.get("producers", []):
             if p.get("panels") and (producers is None or p["id"] in producers):
-                state, code = self.warm.start(figure, p["id"])
+                state, code = self.warm.start(figure, p["id"], retry=retry is True)
                 states[p["id"]] = state
                 if code is not None:  # 0.23.0: why, as a code (warm.CODES) beside the words
                     refused[p["id"]] = {"code": code, "reason": state.removeprefix("not warm: ")}
+                    if code in REMEMBERED_FAILURES:  # 0.24.1: a boot failure `retry: true` tries again
+                        refused[p["id"]]["retryable"] = True
         return {"figure": figure, "producers": states, "refused": refused}
 
     def m_warm_save(self, rid, figure, panels=None):

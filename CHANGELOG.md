@@ -4,6 +4,20 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.24.1] — unreleased
+
+### Fixed
+
+- **A producer whose script failed or timed out once gets instant previews back.** 0.24.0 remembered such a
+  failure until the script, its inputs or idofig changed, so a timeout under machine load, or a data file since
+  fixed, disabled warm previews for that producer for good. The failure is now remembered for an hour, then
+  tried again; an app can offer **Try again** at once — the refusal is marked `retryable`, and `warm_start` with
+  `retry: true` runs the script again. A producer refused for its memory is still refused: retrying never
+  overrides the memory budget.
+- **Restarting a warm worker no longer makes its first check skip panels.** A restart landing while the previous
+  worker was finishing could delete the new worker's first output, so the check that its drawing equals the
+  build's was skipped for those panels. Each worker now keeps its own. Built files are byte for byte unchanged.
+
 ## [0.24.0] — unreleased
 
 ### Added

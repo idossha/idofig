@@ -59,6 +59,10 @@ PROTOCOL = 2
 CODES = ("no-producer", "not-a-script", "version", "failed", "timeout", "memory", "diverged", "removed-override",
          "stopped", "unreadable", "not-saved", "error", "unavailable")
 REMEMBERED_FAILURES = ("failed", "timeout")  # a script's own failure at boot, remembered with its cost (0.24.0)
+# How long a remembered failure is honoured (0.24.1): its cause may lie outside the fingerprint (machine load, a
+# data file it does not list), and a failing boot costs at most BOOT_TIMEOUT_S once an hour.
+FAILURE_MEMORY_S = 3600
+RETRY_WORDS = "remembered for an hour; warm_start with retry: true tries again now"
 DROPPED = ("superseded", "raced", "failed", "undecided")  # why a warm result ends without a decision
 KEPT_RECORDS = 256  # entries of each kind in .idofig/warm.json, the newest
 _TIMEOUT = object()
@@ -314,7 +318,8 @@ def diverged(project, fid: str, prid: str, shared: str, versions: dict | None = 
 
 def remembered_cost(project, fid: str, prid: str, shared: str, extra: dict | None = None) -> dict | None:
     """What keeping this producer warm cost — ``{fingerprint, versions, seconds, rss_mb, at, failed?}`` —
-    for its inputs and versions now; ``failed`` (0.24.0): ``{code, reason}`` of its script's failure at boot."""
+    for its inputs and versions now; ``failed`` (0.24.0): ``{code, reason, at_s}`` of its script's failure at boot
+    (``at_s``, 0.24.1: when, in seconds since the epoch; honoured FAILURE_MEMORY_S)."""
     v = _records(project, extra)["costs"].get(f"{fid}/{prid}")
     return v if isinstance(v, dict) and v.get("fingerprint") == shared \
         and v.get("versions") == built_versions(project, fid, prid) else None
@@ -338,6 +343,7 @@ class _Worker:
         self.reason: str | None = None
         self.code: str | None = None
         self.failed = False  # stopped because it cannot be warm (not idle, evicted or stopped): not started again
+        self.failed_at = 0.0  # when (time.time()): a REMEMBERED_FAILURES code is tried again FAILURE_MEMORY_S later
         self.panels: list[str] = []
         self.used = time.monotonic()
         self.rss_mb = 0.0
@@ -409,9 +415,9 @@ class Warm:
         return [argv[0], "-m", "idofig.warm", "{rfd}", "{wfd}", str(IDLE_S), *argv[1:]]
 
     # -- workers
-    def start(self, fid: str, prid: str) -> tuple[str, str | None]:
+    def start(self, fid: str, prid: str, retry: bool = False) -> tuple[str, str | None]:
         """Start the producer's worker unless it runs or cannot: ``(its state, None)``, or
-        ``("not warm: why", code)``."""
+        ``("not warm: why", code)``. ``retry`` ignores a remembered boot failure (never the memory budget)."""
         if self.unavailable is not None:
             return f"not warm: {self.unavailable}", "unavailable"
         doc, pr, shared = self._producer(fid, prid)
@@ -423,7 +429,10 @@ class Warm:
             if w is not None and w.state != "stopped" and w.shared == shared:
                 return w.state, None
             if w is not None and w.failed and w.shared == shared:
-                return f"not warm: {w.reason}", w.code  # until its script or inputs change: it would fail again
+                if w.code not in REMEMBERED_FAILURES:  # until its script or inputs change: it would fail again
+                    return f"not warm: {w.reason}", w.code
+                if not retry and time.time() - w.failed_at < FAILURE_MEMORY_S:
+                    return f"not warm: {w.reason} ({RETRY_WORDS})", w.code
             if w is not None:
                 self._stop(w, "its script or inputs changed")
             if (d := diverged(self.project, fid, prid, shared, extra=self.mem).get(("*", "run"))) is not None:
@@ -437,11 +446,14 @@ class Warm:
             if cost is not None and (cost.get("rss_mb") or 0) > (budget := budget_mb()):
                 return (f"not warm: its live figures took {cost['rss_mb']:.0f} MB when last measured ({cost['at']}), "
                         f"more than the {budget:.0f} MB warm workers may hold (IDOFIG_WARM_MB sets it)"), "memory"
-            # Its script failed at boot for these inputs and versions (0.24.0: 0.23 ran it once more in every
-            # new server to learn it again).
+            # Its script failed at boot for these inputs and versions, within the last FAILURE_MEMORY_S (0.24.0:
+            # 0.23 ran it once more in every new server to learn it again; 0.24.1: 0.24.0 refused it for good).
             failed = (cost or {}).get("failed")
-            if isinstance(failed, dict) and failed.get("code") in REMEMBERED_FAILURES:
-                return f"not warm: {failed.get('reason')} (when last run, {cost.get('at')})", failed["code"]
+            at_s = failed.get("at_s") if isinstance(failed, dict) else None
+            if (not retry and isinstance(failed, dict) and failed.get("code") in REMEMBERED_FAILURES
+                    and isinstance(at_s, (int, float)) and time.time() - at_s < FAILURE_MEMORY_S):
+                return (f"not warm: {failed.get('reason')} (when last run, {cost.get('at')}; {RETRY_WORDS})",
+                        failed["code"])
             w = _Worker(fid, prid, shared)
             w.sizes = _sizes(doc, pr)
             w.known_mb = float((cost or {}).get("rss_mb") or 0)
@@ -455,20 +467,25 @@ class Warm:
         """Run the worker's script and make it ready; whatever goes wrong ends in ``warm.failed`` with the
         worker stopped (0.24.0: an error here — a disk, ``figure_status`` — left it ``starting`` for ever,
         its process alive, every save answered ``starting``)."""
+        # Its own (0.24.1): 0.24.0 used one per producer, and a boot thread stopped by a restart removed it
+        # while the new worker's script wrote into it — the new worker's birth gate then skipped those panels.
+        # id(w): unique among live workers, and this thread keeps w alive until its own is removed. Not uuid4:
+        # os.urandom releases the GIL here, which let a warm_stop overtake every boot before its Popen.
+        birth = self.dir / "birth" / f"{w.fid}-{w.prid}-{id(w):x}"
         try:
-            self._boot_inner(w, doc, pr, argv)
+            self._boot_inner(w, doc, pr, argv, birth)
         except Exception as exc:  # noqa: BLE001 — never a worker left starting
             self._failed(w, f"the worker could not be started ({type(exc).__name__}: {exc})", "error")
             self._done_reading(w)
+        finally:
+            shutil.rmtree(birth, ignore_errors=True)
 
-    def _boot_inner(self, w: _Worker, doc: dict, pr: dict, argv: list[str]) -> None:
+    def _boot_inner(self, w: _Worker, doc: dict, pr: dict, argv: list[str], birth: Path) -> None:
         from ._version import __version__
         from .build import figure_status, producer_env
 
         if w.state == "stopped":  # stopped (or its server closed) before this thread ran: nothing to make
             return
-        birth = self.dir / "birth" / f"{w.fid}-{w.prid}"
-        shutil.rmtree(birth, ignore_errors=True)
         birth.mkdir(parents=True)
         env = producer_env(self.project, w.fid, doc, pr, list(pr["panels"]), birth)  # before a pipe is open
         r1, w1 = os.pipe()  # engine → worker
@@ -526,7 +543,6 @@ class Warm:
                 why = f"its script run under the warm worker draws {pid!r} otherwise than a build"
                 self._record_divergence(w.fid, w.prid, "*", "run", w.shared, pid, why)
                 return self._failed(w, why, "diverged")
-        shutil.rmtree(birth, ignore_errors=True)
         with self.lock:
             if w.state == "stopped":
                 return
@@ -602,11 +618,11 @@ class Warm:
         with self.lock:
             if w.state == "stopped":
                 return
-            w.failed = True
+            w.failed, w.failed_at = True, time.time()
             self._stop(w, reason, code)
             batch, w.waiting = w.waiting, []
-        if remember:  # its script's own failure: a later server refuses it without running it (0.24.0)
-            self._remember_cost(w, None, None, failed={"code": code, "reason": reason})
+        if remember:  # its script's own failure: a later server refuses it, for a while, without running it (0.24.0)
+            self._remember_cost(w, None, None, failed={"code": code, "reason": reason, "at_s": round(w.failed_at)})
         self.notify({"event": "warm.failed", "figure": w.fid, "producer": w.prid, "reason": reason, "code": code,
                      "log": str(Path(self.dir.name) / f"{w.fid}-{w.prid}.log")})
         self._deliver(w.fid, batch, {p: _refused(code, f"not warm: {reason}") for _, ps, _ in batch for p in ps}, {})

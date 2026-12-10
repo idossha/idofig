@@ -1705,8 +1705,14 @@ a 35 s, 2 GB producer in full after every server start to learn it again). **Tim
 script that has not saved its panels within its producer's `timeout_s` (as a cold run), else
 `BOOT_TIMEOUT_S` (300 s), and a warm save that takes longer than `SAVE_TIMEOUT_S` (120 s) end the worker
 (`timeout`). **A script that fails at boot** (`failed` — the script's own error, not a worker that ended unsaid, which may have been killed — or `timeout`) is remembered with its cost, keyed the same
-way (`costs.<fig>/<producer>.failed: {code, reason}`, 0.24.0), so a later server refuses it with that code without
-running it, until its script, inputs, journal or versions change (0.23 ran it once more in every new server).
+way (`costs.<fig>/<producer>.failed: {code, reason, at_s}`, 0.24.0), so a later server refuses it with that code without
+running it, until its script, inputs, journal or versions change (0.23 ran it once more in every new server) — or
+for `FAILURE_MEMORY_S` (one hour) after `at_s`, when it was recorded, in seconds since the epoch (0.24.1: 0.24.0
+refused it for good, though a timeout under load or a data file the fingerprint does not list may have been the
+cause; a record without `at_s` has expired). The server that saw it fail holds it as long. Its refusal says so,
+in its reason and by `retryable: true`, and `warm_start` with `retry: true` tries those producers again at once;
+`retry` overrides only these two codes — never `memory`, whose remembered cost still refuses without running
+the script.
 Resident memory is the worker process's own: a child process its script leaves running is not counted. A
 starting worker counts against the budget what it held when last measured (0.24.0; 0.23 counted only ready
 workers, so several large ones starting together overshot it). A stopped worker is sent SIGTERM at once and
@@ -1834,7 +1840,7 @@ once, through the same code, and prints `{result}` or `{error}`. Every method
 | `new_figure` | `figure, width?, extra?` | creates a figure (`extra`: application keys) |
 | `add_panel` | `figure, panel, template?, script?, image?, place?, letter?, mesh?` | adds a drawn panel (and a producer), or an image panel; `mesh` (a project mesh file) writes the `mesh` template's producer with the file in its `inputs` |
 | `check` | `figures?, run?` | CI's verdict: fresh, reproducible, within the journal's rules; builds any figure with unconfirmed warm results first (0.22.0) |
-| `warm_start` | `figure, producers?` | 0.22.0 (Edits land warm): starts a warm worker per producer (default: every one; a worker that failed is not started again until its script or inputs change); answers `{figure, producers: {id: "starting" \| "ready" \| "not warm: …"}, refused: {id: {code, reason}}}` (`refused`, 0.23.0); events `warm.ready {figure, producer, seconds, rss_mb}`, `warm.failed {figure, producer, reason, code, log}` or `warm.stopped {figure, producer, reason, code: "evicted"}` |
+| `warm_start` | `figure, producers?, retry?` | 0.22.0 (Edits land warm): starts a warm worker per producer (default: every one; a worker that failed is not started again until its script or inputs change — a boot failure, `failed` or `timeout`, for an hour, or at once with `retry: true`, 0.24.1); answers `{figure, producers: {id: "starting" \| "ready" \| "not warm: …"}, refused: {id: {code, reason, retryable?}}}` (`refused`, 0.23.0; `retryable: true`, 0.24.1, on a refusal `retry` overrides); events `warm.ready {figure, producer, seconds, rss_mb}`, `warm.failed {figure, producer, reason, code, log}` or `warm.stopped {figure, producer, reason, code: "evicted"}` |
 | `warm_save` | `figure, panels?` | re-saves the panels (default: the stale ones) from the live figures, starting workers as needed; answers once saved `{figure, panels: {id: {state: "warm", svg, manifest, seconds, kind, seq} \| {state: "starting" \| "fresh"} \| {state: "refused", code, reason}}, preview, confirm_after_s}` — `svg`, `manifest` and `preview` (the figure composed with them) are project-relative paths under `.idofig/warm/`, never a build's. Then each `seq` ends in exactly one of `warm.confirmed {figure, panels, seq}`, `warm.diverged {figure, producer, panels, seq, kind, reason}` or `warm.dropped {figure, panels, seq, code, reason}` (`seq`: `{panel: n}`; 0.23.0). A status panel's `warm` carries its `seq` |
 | `warm_flush` | `figures?` | builds every figure with unconfirmed warm results (answers the build report, or `{ok: true, figures: []}`) |
 | `warm_stop` | `figure?` | `{stopped: [producer ids]}` |

@@ -807,3 +807,100 @@ def test_a_warm_save_reports_the_scripts_own_limits_though_the_live_figure_keeps
         reply = client.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]
         man = json.loads((project.root / reply["manifest"]).read_text())["axes"]["main"]
         assert man["xlim"][0] == xmin and man["script"] == script
+
+
+# Each test below failed on 0.24.0 (9bb6c8c); the comment says how.
+
+FAILABLE = 'import os\nif os.environ.get("FAIL_BOOT"):\n    raise SystemExit("no data today")\n' + SLOW
+
+
+@pytest.fixture
+def failable(project, monkeypatch):
+    """A producer whose script fails at boot while FAIL_BOOT is set: a cause outside its fingerprint."""
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 0.3)
+    write(project.root / "figures/fig-1/make.py", FAILABLE)
+    build(project)
+    monkeypatch.setenv("FAIL_BOOT", "1")
+    c = Client(project)
+    c.call("warm_start", figure="fig-1")
+    assert c.event("warm.failed")["code"] == "failed"
+    monkeypatch.delenv("FAIL_BOOT")  # the cause is gone; script, inputs and versions are unchanged
+    yield c
+    c.close()
+
+
+def test_a_remembered_boot_failure_expires_and_is_tried_again(failable, project, monkeypatch):
+    # 0.24.0 refused the producer for good, in this server and every later one, until its files changed.
+    c2 = Client(project)
+    try:
+        r = c2.call("warm_start", figure="fig-1")["result"]["refused"]["make"]
+        assert r["code"] == "failed" and r["retryable"] is True and "retry: true" in r["reason"]
+        path = project.state_dir / "warm.json"
+        doc = json.loads(read(path))
+        doc["costs"]["fig-1/make"]["failed"]["at_s"] -= W.FAILURE_MEMORY_S + 1  # recorded longer ago than it holds
+        write(path, json.dumps(doc))
+        assert c2.call("warm_start", figure="fig-1")["result"]["producers"]["make"] == "starting"
+        c2.event("warm.ready")
+        assert "failed" not in json.loads(read(path))["costs"]["fig-1/make"]  # a good run forgets the failure
+    finally:
+        c2.close()
+    # the server that saw it fail (its worker and its memory of the record) forgets it too, once it is as old
+    assert failable.call("warm_start", figure="fig-1")["result"]["refused"]["make"]["retryable"] is True
+    monkeypatch.setattr(W, "FAILURE_MEMORY_S", 0)
+    assert failable.call("warm_start", figure="fig-1")["result"]["producers"]["make"] == "starting"
+    failable.event("warm.ready")
+
+
+def test_retry_tries_a_remembered_failure_at_once(failable, project):
+    # 0.24.0 had no way to ask: a timeout under load disabled warm previews for that producer indefinitely.
+    c2 = Client(project)
+    try:
+        r = c2.call("warm_start", figure="fig-1", retry=True)["result"]
+        assert r["producers"]["make"] == "starting" and r["refused"] == {}
+        c2.event("warm.ready")
+    finally:
+        c2.close()
+    r = failable.call("warm_start", figure="fig-1", retry=True)["result"]  # the server that saw it fail
+    assert r["producers"]["make"] == "starting"
+    failable.event("warm.ready")
+
+
+def test_retry_does_not_override_the_memory_budget(client, project, monkeypatch):
+    monkeypatch.setenv("IDOFIG_WARM_MB", "1")
+    client.call("warm_start", figure="fig-1")
+    assert client.event("warm.failed")["code"] == "memory"
+    for c in (client, Client(project)):  # its own failed worker, and a new server's remembered cost
+        try:
+            r = c.call("warm_start", figure="fig-1", retry=True)["result"]["refused"]["make"]
+            assert r["code"] == "memory" and "retryable" not in r
+            assert c is client or ("fig-1", "make") not in c.srv.warm.workers
+        finally:
+            if c is not client:
+                c.close()
+
+
+def test_a_stale_boot_thread_never_removes_a_new_workers_birth_output(client, project, monkeypatch):
+    # 0.24.0: every worker of a producer was born in one directory, and a boot thread stopped by a restart
+    # between its read and its cleanup removed it while the new worker's script had written into it.
+    import idofig.build as B
+
+    real, warm = B.figure_status, client.srv.warm
+    seen: dict = {}
+    b_in_gap = threading.Event()
+
+    def figure_status_in_gap(project_, fid):
+        if "a" not in seen:  # the first worker, after its script ran: a restart lands here
+            seen["a"] = threading.current_thread()
+            warm.stop("fig-1")
+            assert warm.start("fig-1", "make") == ("starting", None)
+            assert b_in_gap.wait(DEADLINE)
+        else:  # the new worker, its script done and its birth output written: let the old thread end first
+            b_in_gap.set()
+            seen["a"].join(DEADLINE)
+            seen["b"] = sorted(p.parent.name for p in (warm.dir / "birth").rglob("panel.svg"))
+        return real(project_, fid)
+
+    monkeypatch.setattr(B, "figure_status", figure_status_in_gap)
+    client.call("warm_start", figure="fig-1")
+    client.event("warm.ready")
+    assert seen["b"] == ["a", "b"]
