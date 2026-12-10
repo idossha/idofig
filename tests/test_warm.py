@@ -496,7 +496,9 @@ def test_a_worker_stopped_while_it_starts_stays_stopped(slow, project, monkeypat
     for boot in [t for t in threading.enumerate() if t.name == "warm-fig-1-make"]:
         boot.join(DEADLINE)  # its boot thread is done: nothing more can be said of it (0.24.0: a 0.5 s sleep)
         assert not boot.is_alive()
-    assert w.proc is not None and _ended(w.proc) and w.state == "stopped" and not w.failed
+    # Either order is right: stopped before its process was made (none is made), or after (it is ended).
+    # Asserting only the second made this test depend on which thread ran first.
+    assert (w.proc is None or _ended(w.proc)) and w.state == "stopped" and not w.failed
     assert not slow.events("warm.ready") and not slow.events("warm.failed")
     assert ("fig-1", "make") not in slow.srv.warm.workers
 

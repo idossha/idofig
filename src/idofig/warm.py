@@ -469,8 +469,7 @@ class Warm:
         its process alive, every save answered ``starting``)."""
         # Its own (0.24.1): 0.24.0 used one per producer, and a boot thread stopped by a restart removed it
         # while the new worker's script wrote into it — the new worker's birth gate then skipped those panels.
-        # id(w): unique among live workers, and this thread keeps w alive until its own is removed. Not uuid4:
-        # os.urandom releases the GIL here, which let a warm_stop overtake every boot before its Popen.
+        # id(w): unique among live workers, and this thread keeps w alive until its own is removed.
         birth = self.dir / "birth" / f"{w.fid}-{w.prid}-{id(w):x}"
         try:
             self._boot_inner(w, doc, pr, argv, birth)
@@ -622,7 +621,7 @@ class Warm:
             self._stop(w, reason, code)
             batch, w.waiting = w.waiting, []
         if remember:  # its script's own failure: a later server refuses it, for a while, without running it (0.24.0)
-            self._remember_cost(w, None, None, failed={"code": code, "reason": reason, "at_s": round(w.failed_at)})
+            self._remember_cost(w, None, None, failed={"code": code, "reason": reason, "at_s": int(w.failed_at)})  # floored, never rounded: a time in the future would outlive its window
         self.notify({"event": "warm.failed", "figure": w.fid, "producer": w.prid, "reason": reason, "code": code,
                      "log": str(Path(self.dir.name) / f"{w.fid}-{w.prid}.log")})
         self._deliver(w.fid, batch, {p: _refused(code, f"not warm: {reason}") for _, ps, _ in batch for p in ps}, {})
