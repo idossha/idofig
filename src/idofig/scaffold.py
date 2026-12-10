@@ -41,6 +41,7 @@ def new_figure(project: Project, fid: str, *, width: dict | None = None, extra: 
     problems = S.validate_figure(doc, expected_id=fid)
     if problems:
         raise IdofigError("; ".join(problems))
+    J.width_of(project)(doc)  # a width the journal does not state is refused before anything is written
     write_json(path, doc)
     return path
 
@@ -97,7 +98,7 @@ def add_image_panel(project: Project, fid: str, pid: str, image: str, *, place: 
     lt = _next_letter(doc) if letter == "auto" else letter
     if lt:
         entry["letter"] = lt
-    S.update_figure(path, [entry])
+    S.update_figure(path, [entry], J.width_of(project))
     return {"figure": fid, "panel": pid, "script": None, "created": None, "image": entry["image"]}
 
 
@@ -152,8 +153,10 @@ def add_panel(project: Project, fid: str, pid: str, *, template: str | None = No
         text = text.replace("{{figure}}", fid).replace("{{panel}}", pid).replace("{{script}}", script)
         if inputs:  # a path is a Python string literal in the code, plain text in the docstring
             text = text.replace('"{{mesh}}"', repr(inputs[0])).replace("{{mesh}}", inputs[0])
+        ops.append({"op": "producer.set", "id": pid, "run": ["python", script], "inputs": inputs, "panels": [pid]})
+        # Refused edits write nothing: the script is written only once figure.json would take it.
+        S.edited_figure(path, ops, J.width_of(project))
         write_atomic(target, text)
         created = script
-        ops.append({"op": "producer.set", "id": pid, "run": ["python", script], "inputs": inputs, "panels": [pid]})
-    S.update_figure(path, ops)
+    S.update_figure(path, ops, J.width_of(project))
     return {"figure": fid, "panel": pid, "script": script, "created": created}

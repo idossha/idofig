@@ -237,7 +237,9 @@ name one of the figure's panels: a new anchor to no panel is a typo, refused.
 
 Applications and agents edit figure.json with a list of operations (`update_figure` on the
 server, `idofig rpc update_figure`), applied all-or-nothing to a fresh read and validated
-before the atomic write. A field an operation does not take is an error, never ignored.
+before the atomic write. A refused edit writes nothing, on every path that writes figure.json
+(0.19.0: `add-panel` and `new` resolve the journal's column first, and `add-panel` writes its
+script only once figure.json would take it; it left a script behind for a refused panel). A field an operation does not take is an error, never ignored.
 
 | op | fields | effect |
 |---|---|---|
@@ -257,8 +259,8 @@ before the atomic write. A field an operation does not take is an error, never i
 | `letters` | `patch` | merge into `letters`; a `null` value removes that field |
 | `journal` | `journal` | per-figure journal; `null` removes it |
 | `app.set` | `key`, `value` | set an application key (`caption`, …); idofig's own keys are refused |
-| `explode` | `panel` | a piece of every top-level part of a built panel, each where it was, and the panel hidden (0.17.0; see Pieces). Needs the panel's manifest: the server passes it, a bare `spec.update_figure` refuses |
-| `implode` | `panel` | remove the panel's pieces and show it whole; part and data anchors of the pieces move to the panel |
+| `explode` | `panel` | a piece of every top-level part of a built panel, each where it was, and the panel hidden (0.17.0; see Pieces). Needs the panel's manifest and panel.svg (0.19.0: the drawing says how the pieces stack): the server passes them, a bare `spec.update_figure` refuses |
+| `implode` | `panel`, `discard?` | remove the panel's pieces and show it whole; part and data anchors of the pieces move to the panel. Refused, naming each, while a piece holds what explode did not give it — moved, lettered, re-cut, detached, or added by hand — unless `discard: true` (0.19.0; see Pieces) |
 | `hide` | `panel`, `hidden` | `true` hides a drawn panel (composed only through its pieces); `false` shows it |
 | `piece` | `panel`, `part?`, `pad_mm?` | a piece's part (re-attach a detached piece to its part's new name) or margin (`null`: the default 0.5 mm) |
 
@@ -380,25 +382,63 @@ lettered and moved alone, while its script runs once and is never edited.
 * **What it shows.** The part and every part that belongs to it: whose `parent` chain reaches it,
   that a group in it lists, or whose name is under it (`<part>.…`). The name counts because a part a
   script names itself (`idf.name(im, "map-3.field")`) has no `parent` even when it is drawn in that
-  axes: by parents alone, exploding a grid of maps lost every map image. The piece shows the region
-  of `of`'s drawing covered by the union of those parts' `bbox`, widened by `pad_mm` (0–20, default
-  0.5) on each side but never past `of`'s own frame (ink past it is kept): padded past it, a part
-  touching the panel's edge grew the exploded figure by white the panel never had. It is cut at
-  compose from the manifest (compose imports no matplotlib), at printed size, never scaled, and its
-  size is derived at every compose and stored nowhere.
+  axes: by parents alone, exploding a grid of maps lost every map image. A parent outranks a name
+  (0.19.0): only a part with no parent joins by name, so `left.x` drawn in `right` is `right`'s and no
+  part belongs to two pieces; and `left2` is never under `left` (the name must continue with `.`).
+  A part with no parent whose group the drawing nests in another part's group belongs to that part
+  (0.19.0) before its name is read: an `ax.annotate` text given a gid has no parent but is drawn by
+  its axes' group, so it is in that axes' piece and is not a piece of its own (as one, it was drawn
+  twice; on a real figure, a region label in a scatter).
+  A `parent` the manifest does not have is no parent: such a part was in no piece, and its ink showed
+  only where a neighbour's rectangle happened to cover it.
+* **A piece is cut by its parts' groups (0.19.0).** It draws a `<use>` of each of those parts' groups
+  in `of`'s drawing (`<g id="<of>::<part>">`) that no other of them contains, in drawing order, each
+  inside the transforms, clips and styles its ancestors in the drawing carry — so it shows its own ink
+  and nothing else, at printed size, never scaled; compose imports no matplotlib. A trimmed source's
+  crop still clips its pieces. 0.17–0.18 showed a padded rectangle of the drawing, and one cause did
+  four kinds of harm: overlapping rectangles drew shared translucent ink twice (an alpha band, a
+  scatter), a neighbour's opaque background could white out ink, a neighbour's ink inside the
+  rectangle printed as a sliver and moved with the piece (a view label carried a sliver of the brain
+  surface under it; a `fig.legend` over an axes left a copy behind when the legend moved), and that
+  ink was held to no rule (a 4 pt label inside another piece's rectangle passed the font floor).
+  **The rectangle stays only where a drawn part has no group of its own and lies in none of the
+  others'** (a part matplotlib draws without opening a group for its gid, outside its parent's
+  group); such a piece is `cut: "box"` in the answers below, and shows what its rectangle covers, as
+  before. The region — the union of the parts' `bbox`, widened by `pad_mm` (0–20, default 0.5) on
+  each side but never past `of`'s own frame (padded past it, a part touching the panel's edge grew
+  the exploded figure by white the panel never had) — is still the piece's box: what the fit
+  measures and what an editor selects, derived at every compose and stored nowhere.
 * **`place: {x, y}` is where the part's own ink corner goes** — the union's top-left, not the padded
   region's — so `pad_mm` only widens or narrows the clip and never moves what is drawn. (Planned as
   the padded region's corner; setting `pad_mm` then moved the piece's content by the change.)
-* **Neighbouring ink is a known limit.** A piece is a rectangle of its source's drawing: ink of
-  another part that falls inside that rectangle is shown too, and moves with the piece (on a real
-  figure, a view label 0.5 mm above a brain surface carried a sliver of the surface's top). `pad_mm`
-  is the margin for an antialiased edge and a stroke's half-width; lower it (0 is the part's exact
-  box) when a neighbour shows. Cutting by the SVG group instead of a rectangle is not done.
-* **Composed once.** figure.svg holds a source's drawing once and each piece `<use>`s it, clipped
-  (`<g id="<piece>" data-idofig-panel="<piece>" data-idofig-piece="<of>">`): a copy per piece made a
-  2 MB panel exploded into 51 pieces a 100 MB figure.svg. A hidden source's drawing is in `<defs>`
-  under its own id (its stylesheet is scoped to `#<id> *`); a shown one's is wrapped in
-  `<g id="<of>.drawing">` inside its panel. A figure with no piece composes byte for byte as before.
+* **Composed once.** figure.svg holds a source's drawing once and each piece `<use>`s its parts'
+  groups from it (`<g id="<piece>" data-idofig-panel="<piece>" data-idofig-piece="<of>"
+  transform="translate(…)">`, then `<use xlink:href="#<of>::<part>"/>`…; a box-cut piece `<use>`s
+  the whole drawing inside a `<clipPath id="<piece>.clip">`): a copy per piece made a 2 MB panel
+  exploded into 51 pieces a 100 MB figure.svg. A hidden source's drawing is in `<defs>` under its own
+  id (its stylesheet is scoped to `#<id> *`); a shown one's is wrapped in `<g id="<of>.drawing">`
+  inside its panel. A figure with no piece composes byte for byte as before.
+* **Reserved ids (0.19.0).** figure.svg names a panel's drawing, clip, crop and letter `<id>.drawing`,
+  `<id>.clip`, `<id>.trim` and `<id>.letter`, and has its own `annotations` and `figure.background`:
+  a panel or piece id may not end in those suffixes or be those ids. 0.17 checked neither: a part
+  named `drawing` of `grid` made piece `grid.drawing`, the id of grid's drawing, and the `<use>`
+  drew the wrong element. Explode suffixes such an id (`grid.drawing-2`); one typed by hand is
+  refused.
+* **A shown source with pieces draws both (0.17.0, stated 0.19.0).** `hide {hidden: false}` on a
+  source, or a `panel.add` piece of a shown panel, is accepted: a whole panel and a detail of it
+  elsewhere (its legend, one subplot enlarged by placement) is a figure an author may want. Each
+  part is then checked once, named by the source (`fig-1/grid: …`); the piece's copy adds no finding.
+  Re-shown in place after an explode, every part prints twice on top of itself: hide it again, or
+  implode.
+* **A source drawn under another render is not cut (0.19.0).** Its boxes were measured by another
+  idofig (0.2.x boxed parts it never drew; a `set_dpi(300)` panel at 300/72 its size), so a piece
+  of it is `stale` — kept, not drawn, reported with `panel 'grid' was drawn by an idofig of another
+  render (…): rebuild it` — as compliance skips such boxes. 0.17 cut it from the wrong boxes and
+  called it `placed`.
+* **A hidden source no piece shows is reported (0.19.0).** Its last piece moved to another figure
+  or removed, it still runs its script on every build for nothing: its status entry carries
+  `"unused": true` and a warning, so an editor can offer to remove it. It is never removed
+  unasked.
 * **`hidden: true`** on a drawn panel: it is drawn, saved, recorded in the lock and checked as any
   panel, and composed only through its pieces — no body, no letter, not in the fit. A panel whose
   every part is placed as a piece is hidden; a panel with one piece cut out (a copy of its legend
@@ -426,22 +466,36 @@ lettered and moved alone, while its script runs once and is never edited.
   colorbar, a figure-level legend, title, text or line — less the figure's background and any part
   that already belongs to another of them, so everything a reader sees is in one piece; each is
   placed exactly where it was, ids `<panel>.<part>` (`[a-z0-9._-]`, suffixed `-2`… when taken),
-  stacked where the source was, and the source becomes hidden. The source's letter goes to the
-  piece nearest its corner, offset to print where it was (kept on the hidden source too, for
-  implode; not given when the offset would pass ±100 mm). The figure looks the same: every part
-  keeps the matrix it was drawn with and is inside its piece's clip (`test_pieces`), and rendered
-  pixels agree within antialiasing (rsvg-convert, 300 dpi: mean 0.02 of 255, max 17); only the
-  fitted size can shrink by the source panel's empty margin, as fit measures what is drawn.
-  Refused for a panel not built yet (no manifest to cut from), a piece, an image panel, or a panel
-  that already has pieces or is hidden.
-* **`implode {panel}`** removes the panel's pieces and un-hides it. An annotation anchored to a part
-  or an axes of one of them is re-anchored to the source (the same part, where the source draws
-  it); one anchored to a point of a piece is kept, detached. Explode then implode gives back
-  figure.json and figure.svg byte for byte.
+  stacked where the source was in the order the drawing stacks them (0.19.0: in the manifest's
+  order, a figure legend drawn over an axes went under that axes' background), and the source
+  becomes hidden. Every drawn part but the background is in exactly one piece. The source's letter
+  goes to the nearest piece to its corner that can print it where it was — its offset within
+  ±100 mm — and is kept on the hidden source too, for implode; when no piece can, explode is refused
+  (`move the letter nearer the panel, then explode it`). 0.17 tried the nearest piece only and, past
+  the limit, gave the letter to none: the exploded figure printed no letter. The figure looks the
+  same: figure.svg paints the same primitives with the same matrices and clips in the same order as
+  the whole panel did, read by the test's own SVG walker with no renderer (`test_pieces`), and
+  rendered pixels agree within antialiasing where rsvg-convert is installed; only the fitted size
+  can shrink by the source panel's empty margin, as fit measures what is drawn. Refused for a panel
+  not built yet (no manifest to cut from), a piece, an image panel, or a panel that already has
+  pieces or is hidden.
+* **`implode {panel, discard?}`** removes the panel's pieces and un-hides it. An annotation anchored
+  to a part or an axes of one of them is re-anchored to the source (the same part, where the source
+  draws it); one anchored to a point of a piece is kept, detached. Explode then implode gives back
+  figure.json and figure.svg byte for byte. **Nothing is dropped unasked (0.19.0):** each piece is
+  compared with the one explode would make now, and while any differs — moved, lettered, re-cut
+  (`pad_mm`, `part`), detached, or a piece explode does not make (added by hand, a duplicate) —
+  implode is refused, naming each (`grid.right (lettered); grid.left (detached: part 'left' is not
+  drawn)`); `discard: true` drops them. Refusing, rather than keeping a record for the next explode,
+  keeps figure.json the only record: a stored copy of dropped pieces would be a second model of the
+  figure that the next edit could contradict. 0.17 removed every piece without a word, detached ones
+  and per-piece letters included.
 * **Checks read a part where it prints.** A hidden panel's findings are named by the first piece
   that shows the part (`fig-1/grid.left: left.xlabel is 4 pt …`), so an editor selects that piece; a
   part no piece shows is not printed and is not a finding; its ink is not held to the panel's box.
-  A shown source is checked as before. A piece has no findings of its own.
+  A shown source is checked as before. A piece has no findings of its own. Cut by its parts' groups,
+  a piece prints exactly the parts the checks read for it (`test_pieces` walks figure.svg to hold
+  this); a box-cut piece may print a neighbour's ink the checks do not read (the one gap left).
 * **Schema 6.** 0.16 checks no panel key it does not know, so it would compose a hidden panel
   whole and draw no piece, calling figure.svg fresh; an edit writes `6` when a panel has `piece` or
   `hidden` (else 5, 4, 3 or 2), and 0.16 and older refuse it ("schema must be 2, 3, 4 or 5").
@@ -1430,16 +1484,20 @@ once, through the same code, and prints `{result}` or `{error}`. Every method
 `pieces`, one entry per piece in `panels` order, so a canvas can select and drag each:
 
 ```json
-{"id": "grid.left", "of": "grid", "part": "left", "state": "placed", "box_mm": [10.558, 9.993, 72.365, 54.449]}
+{"id": "grid.left", "of": "grid", "part": "left", "state": "placed", "box_mm": [10.558, 9.993, 72.365, 54.449], "cut": "parts"}
 {"id": "grid.old", "of": "grid", "part": "first", "state": "detached", "reason": "part 'first' is not in panel 'grid' any more"}
 {"id": "grid.cbar", "of": "grid", "part": "cbar.heat", "state": "missing", "reason": "panel 'grid' has not been built"}
 ```
 
+`cut` (0.19.0) is `parts` for a piece drawn from its parts' groups, `box` for one that falls back to
+a rectangle of its source's drawing (see Pieces). `state` may be `stale` (0.19.0): the source was
+drawn under another render.
+
 `box_mm` is `[x, y, w, h]` in figure.json's frame: the region drawn, margin included (its corner is
 up to `pad_mm` up and left of `place`: that piece's place is `{x: 11.058, y: 10.493}`); dragging the piece by `(dx, dy)` is `place` by the same.
-In a status's `panels`, a piece is `{"id", "state": "piece" | "detached" | "missing", "piece": {"of",
-"part"}, "reasons"?}` — never stale itself (its source's entry says whether the drawing is) — and a
-hidden panel is a panel like any other. `figure`/`workspace` give no manifest or style for a piece:
+In a status's `panels`, a piece is `{"id", "state": "piece" | "detached" | "missing" | "stale", "piece":
+{"of", "part"}, "reasons"?}` — stale only when its source's manifest is another render's (0.19.0) — and
+a hidden panel is a panel like any other, with `"unused": true` when no piece shows it (0.19.0). `figure`/`workspace` give no manifest or style for a piece:
 its parts are its source's (`manifests[<of>]`). `update_style`, `update_panel_style`, `move_style`, `parts` and `locate` given a
 piece's id act on its source (the answer's `path` is the source's style.json): a style.json written
 under a piece's id would never be read.

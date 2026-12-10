@@ -4,13 +4,17 @@ part prints, detach and re-attach, and a piece carried to another figure with it
 
 Where the expected values come from, never compose agreeing with itself:
 * "looks the same" is read from figure.svg by a transform walker written here (it follows <use> and
-  clip paths as SVG does), against the part boxes the producer's own save measured (manifest.json),
-  and, where `rsvg-convert` is installed, from rendered pixels: an independent renderer;
+  clip paths as SVG does): the exploded figure must paint the same primitives, with the same matrices
+  and clips, in the same order, as the whole panel did (`_paint`, no external binary, so the claim is
+  always tested); against the part boxes the producer's own save measured (manifest.json); and,
+  where `rsvg-convert` is installed, from rendered pixels: an independent renderer;
+* "a piece shows its own ink and nothing else" (0.19.0) is the same walker listing which part ids
+  each piece renders, against the members the checks read for it;
 * explode then implode must give back figure.json and figure.svg byte for byte;
 * a moved piece must move an anchored annotation by exactly the distance the edit asked;
 * a transferred figure built by `idofig build` must equal a direct `python <script>` run of it.
 
-Reproduce: `.venv/bin/python -m pytest tests/test_pieces.py`. Written 2026-12-09.
+Reproduce: `.venv/bin/python -m pytest tests/test_pieces.py`. Written 2026-12-09; cut by group 2026-12-09 (0.19.0).
 """
 
 from __future__ import annotations
@@ -371,8 +375,9 @@ def test_a_piece_takes_a_letter_and_anchors_follow_it_when_it_moves(grid):
     assert abs(s1[0] - s0[0] - 7 * PT_PER_MM) < 0.01 and abs(s1[1] - s0[1] - 3 * PT_PER_MM) < 0.01
     a1 = re.search(r'id="on-data".*?M [-\d.]+ [-\d.]+ L ([-\d.]+) ([-\d.]+)', svg)
     assert abs(float(a1.group(2)) - float(a0.group(2)) - 2 * PT_PER_MM) < 0.01
-    # implode re-anchors a part or data anchor of a piece to the same part of the source
-    doc = _edit(grid, {"op": "implode", "panel": "grid"})["doc"]
+    # implode re-anchors a part or data anchor of a piece to the same part of the source (asked to
+    # drop the moved places and the letter explode did not give)
+    doc = _edit(grid, {"op": "implode", "panel": "grid", "discard": True})["doc"]
     ann = {a["id"]: a for a in doc["annotations"]}
     assert ann["on-piece"]["at"]["panel"] == "grid" and ann["on-data"]["to"]["panel"] == "grid"
 
@@ -507,3 +512,290 @@ def test_a_second_piece_of_one_panel_is_cut_from_the_source_already_in_the_figur
     S.update_style(grid.panel_dir("fig-2", "grid") / "style.json", "right.title", {"color": "#00aa00"})
     third = T.transfer_panel(grid, "fig-1", "grid.legend", mode="copy", to="fig-2")
     assert third["source"] == "grid-2" and third["script"] == "figures/fig-2/make-2.py"
+
+
+# ----------------------------------------------------------------------------- 0.19.0: cut by group
+
+# A translucent band and translucent dots, a figure legend drawn over the axes and a label 0.2 mm
+# above it: every way a rectangle of the drawing showed a neighbour's ink or drew shared ink twice.
+# And a gid'd annotation: a part with no parent that the axes' group draws (it must not be a piece too).
+OVER = '''
+import idofig as idf
+
+p = idf.panels("over")
+f = p["over"]
+ax = f.add_axes([0.15, 0.2, 0.75, 0.6])
+idf.name(ax, "main")
+ax.fill_between([0, 1, 2], [0, 1, 0], [1, 2, 1], color="#0072B2", alpha=0.4, label="band")
+ax.scatter([0.5, 1, 1.5], [1, 1.5, 1], color="#D55E00", alpha=0.5, s=40, label="dots")
+ax.annotate("peak", (1, 1.6), gid="peak")
+f.text(0.5, 0.805, "view", ha="center", va="bottom")
+f.legend(loc="center")
+idf.save(p)
+'''
+SVG_NS = "{http://www.w3.org/2000/svg}"
+_PAINTED = {"path", "text", "image", "rect", "circle", "ellipse", "line", "polyline", "polygon"}
+
+
+@pytest.fixture
+def over(tmp_path, monkeypatch):
+    root = tmp_path / "proj"
+    write(root / "idofig.toml", 'journal = "nature"\n')
+    fig = {"schema": 2, "id": "fig-1", "width": {"preset": "double"},
+           "producers": [{"id": "make", "run": ["python", "figures/fig-1/make.py"], "panels": ["over"]}],
+           "panels": [{"id": "over", "letter": "a", "place": {"x": 10, "y": 5, "w": 80, "h": 50}}],
+           "annotations": []}
+    write(root / "figures" / "fig-1" / "figure.json", json.dumps(fig, indent=2) + "\n")
+    write(root / "figures" / "fig-1" / "make.py", OVER)
+    monkeypatch.chdir(root)
+    project = find_project(root)
+    assert build(project).ok
+    return project
+
+
+def _paint(svg_text, prefix, skip=()):
+    """What figure.svg paints from panel ``prefix``'s drawing, in paint order: one entry per primitive
+    (path, text, image …) as (tag, its geometry or text, its matrix to the figure, the clip rects it is
+    drawn under). Read by the walker here,
+    following <use> as SVG does; the parts under ids in ``skip`` (the panel's own background) are
+    left out. Two figures that paint the same list draw the same ink in the same stacking order."""
+    root = ET.fromstring(svg_text.encode("utf-8"))
+    by_id = {el.get("id"): el for el in root.iter() if el.get("id")}
+    out = []
+
+    def clip_rect(el, m):
+        ref = el.get("clip-path")
+        if not ref:
+            return []
+        rect = by_id[ref[5:-1]].find(f"{SVG_NS}rect")
+        if rect is None:
+            return [ref]  # a path clip: compared by its id
+        x, y, w, h = (float(rect.get(k, 0)) for k in ("x", "y", "width", "height"))
+        (x0, y0), (x1, y1) = _apply(m, x, y), _apply(m, x + w, y + h)
+        return [(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))]
+
+    def walk(el, m, clips, inside):
+        tag = el.tag.split("}")[-1]
+        if tag in {"defs", "clipPath", "style"} or el.get("id") in skip:
+            return
+        m = _mul(m, _parse_transform(el.get("transform")))
+        if tag == "use":
+            m = _mul(m, [1, 0, 0, 1, float(el.get("x", 0)), float(el.get("y", 0))])
+        clips = clips + clip_rect(el, m)
+        inside = inside or (el.get("id") or "").startswith(prefix + "::")
+        if inside and tag in _PAINTED:
+            what = el.get("d") or "".join(el.itertext()) or el.get(XLINK, "")[:64]
+            out.append((tag, what, tuple(m), tuple(clips)))
+        if tag == "use":
+            walk(by_id[el.get(XLINK)[1:]], m, clips, inside)
+        for child in el:
+            walk(child, m, clips, inside)
+
+    walk(root, [1, 0, 0, 1, 0, 0], [], False)
+    return out
+
+
+def _same_paint(a, b, tol=0.01):
+    """Two `_paint` lists agree: the same primitives in the same order, every matrix entry and clip
+    edge within ``tol`` pt — the µm rounding of a piece's place moves it by at most 0.003 pt."""
+    assert len(a) == len(b), (len(a), len(b))
+    for i, ((ta, wa, ma, ca), (tb, wb, mb, cb)) in enumerate(zip(a, b)):
+        ca, cb = [c for c in ca if not isinstance(c, str)], [c for c in cb if not isinstance(c, str)]
+        assert (ta, wa) == (tb, wb) and len(ca) == len(cb), (i, a[i], b[i])
+        assert max(abs(u - v) for u, v in zip(ma, mb)) < tol, (i, a[i], b[i])
+        assert all(max(abs(u - v) for u, v in zip(x, y)) < tol for x, y in zip(ca, cb)), (i, a[i], b[i])
+    return len(a)
+
+
+def _ids_by_piece(svg_text, prefix):
+    """{piece id: [every id of panel ``prefix``'s drawing the piece renders]}, following <use>."""
+    root = ET.fromstring(svg_text.encode("utf-8"))
+    by_id = {el.get("id"): el for el in root.iter() if el.get("id")}
+    out: dict[str, list[str]] = {}
+
+    def walk(el, got):
+        if el.tag.split("}")[-1] in {"defs", "clipPath"}:
+            return
+        if (el.get("id") or "").startswith(prefix + "::"):
+            got.append(el.get("id")[len(prefix) + 2:])
+        if el.tag.endswith("use"):
+            walk(by_id[el.get(XLINK)[1:]], got)
+        for child in el:
+            walk(child, got)
+
+    for g in root.iter(f"{SVG_NS}g"):
+        if g.get("data-idofig-piece") == prefix:
+            walk(g, out.setdefault(g.get("id"), []))
+    return out
+
+
+def _check_pieces_show_only_their_parts(project, svg, prefix):
+    """Every piece renders its own parts and nothing else, and no part is rendered twice: what a
+    piece prints is exactly what the checks read for it (its part's members)."""
+    from idofig import pieces as PC
+
+    doc, parts = _doc(project), _manifest(project, prefix)["parts"]
+    inside = PC.nesting(read(project.panel_dir("fig-1", prefix) / "panel.svg"), "", parts)
+    seen: list[str] = []
+    for pid, ids in _ids_by_piece(svg, prefix).items():
+        names = PC.members(parts, S.panel_entry(doc, pid)["piece"]["part"], inside)
+        stray = [i for i in ids if i in parts and i not in names]
+        assert not stray, (pid, stray)
+        seen += [i for i in ids if i in parts]
+    twice = sorted({i for i in seen if seen.count(i) > 1})
+    assert not twice and seen, twice
+
+
+def test_overlapping_pieces_show_their_own_ink_once_and_explode_paints_the_same(over):
+    svg_path = over.figure_dir("fig-1") / "figure.svg"
+    before_svg, before_doc = read(svg_path), read(over.figure_json("fig-1"))
+    res = _edit(over, {"op": "explode", "panel": "over"})
+    assert all(p["cut"] == "parts" for p in res["compose"]["pieces"]), res["compose"]["pieces"]
+    order = [pn["piece"]["part"] for pn in res["doc"]["panels"] if "piece" in pn]
+    assert order.index("legend") > order.index("main")  # stacked as drawn: the legend over the axes
+    # the annotation has no parent, but the axes' group draws it: the axes' piece shows it, once
+    assert "peak" not in order and _manifest(over, "over")["parts"]["peak"].get("parent") is None
+    after_svg = read(svg_path)
+    # The same primitives, matrices, clips and stacking order as the whole panel painted: the exploded
+    # figure looks the same, read without a renderer. The panel's own white background is the figure's.
+    assert _same_paint(_paint(after_svg, "over"), _paint(before_svg, "over", skip={"over::figure.background"})) > 30
+    _check_pieces_show_only_their_parts(over, after_svg, "over")
+    # Rectangles overlapped here (0.17/0.18): the legend's and the label's showed the band, the dots and
+    # the spine under them a second time, and moved, left copies behind.
+    boxes = {p["part"]: p["box_mm"] for p in res["compose"]["pieces"]}
+    lx, ly, lw, lh = boxes["legend"]
+    mx, my, mw, mh = boxes["main"]
+    assert mx < lx and lx + lw < mx + mw and my < ly and ly + lh < my + mh  # the legend lies on the axes
+    legend = S.panel_entry(_doc(over), "over.legend")["place"]
+    _edit(over, {"op": "place", "panel": "over.legend", "x": legend["x"] + 60})
+    moved = read(svg_path)
+    _check_pieces_show_only_their_parts(over, moved, "over")
+    shown = _ids_by_piece(moved, "over")
+    assert not any(i.startswith("legend") for i in shown["over.main"])  # nothing of it stays behind
+    assert any(i.startswith("legend") for i in shown["over.legend"])
+    # implode refuses to drop the move unasked; put back, it gives back both files byte for byte
+    with pytest.raises(AssertionError, match=r"over\.legend \(moved\)"):
+        _edit(over, {"op": "implode", "panel": "over"})
+    _edit(over, {"op": "place", "panel": "over.legend", "x": legend["x"]})
+    _edit(over, {"op": "implode", "panel": "over"})
+    assert read(over.figure_json("fig-1")) == before_doc and read(svg_path) == before_svg
+
+
+def test_a_trimmed_panel_explodes_painting_the_same(grid):
+    S.update_panel_style(grid.panel_dir("fig-1", "grid") / "style.json", {"trim": True})
+    assert build(grid).ok
+    before = read(grid.figure_dir("fig-1") / "figure.svg")
+    _edit(grid, {"op": "explode", "panel": "grid"})
+    after = read(grid.figure_dir("fig-1") / "figure.svg")
+    assert _same_paint(_paint(after, "grid"), _paint(before, "grid", skip={"grid::figure.background"})) > 50
+    _check_pieces_show_only_their_parts(grid, after, "grid")
+
+
+def test_implode_refuses_to_drop_letters_and_detached_pieces_unless_asked(grid):
+    _edit(grid, {"op": "explode", "panel": "grid"},
+          {"op": "letter", "panel": "grid.right", "letter": "b"},
+          {"op": "panel.add", "id": "extra", "piece": {"of": "grid", "part": "right.title"}, "place": {"x": 0, "y": 90}})
+    write(grid.root / "data" / "names.json", json.dumps({"left": "first"}))  # the script renames a part
+    assert build(grid).ok
+    path = grid.figure_json("fig-1")
+    before = read(path)
+    reply = _rpc(Server(grid, out=io.StringIO()), "update_figure", figure="fig-1", ops=[{"op": "implode", "panel": "grid"}])
+    message = json.dumps(reply["error"])
+    for said in ("grid.right (lettered)", "grid.left (detached: part 'left' is not drawn)", "extra (not one explode makes)"):
+        assert said in message, message
+    assert "grid.legend" not in message and read(path) == before  # nothing written
+    reply = _rpc(Server(grid, out=io.StringIO()), "update_figure", figure="fig-1",
+                 ops=[{"op": "implode", "panel": "grid", "discard": "yes"}])
+    assert "discard must be true or false" in json.dumps(reply["error"])
+    doc = _edit(grid, {"op": "implode", "panel": "grid", "discard": True})["doc"]
+    assert [p["id"] for p in doc["panels"]] == ["grid"] and "hidden" not in doc["panels"][0]
+
+
+def test_explode_keeps_the_letter_on_a_piece_that_can_print_it_where_it_was():
+    """Synthetic manifest: two parts, the nearer one too far from where the letter prints."""
+    mm = PT_PER_MM
+    man = {"render": 8, "size": {"w_pt": 60 * mm, "h_pt": 60 * mm}, "parts": {
+        "near": {"role": "axes", "bbox": [5 * mm, 1 * mm, 20 * mm, 20 * mm]},
+        "far": {"role": "axes", "bbox": [0.5 * mm, 40 * mm, 20 * mm, 55 * mm]}}}
+    svg = '<g id="figure_1"><g id="near"></g><g id="far"></g></g>'
+    doc = S.new_figure("f")
+    doc["producers"] = [{"id": "p", "run": ["python", "x.py"], "panels": ["src"]}]
+    doc["panels"] = [{"id": "src", "letter": "a", "letter_offset_mm": [-99, 0],
+                      "place": {"x": 0, "y": 0, "w": 60, "h": 60}}]
+    out = S.apply_ops(doc, [{"op": "explode", "panel": "src"}], built_of=lambda pid: (man, svg))
+    far = S.panel_entry(out, "src.far")
+    # 0.17 tried only the nearest piece: -104 mm is past ±100, and no piece printed the letter
+    assert "letter" not in S.panel_entry(out, "src.near") and far["letter"] == "a"
+    # where it prints: the piece's place plus its offset is the source's place plus the source's offset
+    assert [far["place"]["x"] + far["letter_offset_mm"][0], far["place"]["y"] + far["letter_offset_mm"][1]] == [-99, 0]
+    doc["panels"][0]["letter_offset_mm"] = [-99, -99]
+    with pytest.raises(SpecError, match="no piece can keep it where it is"):
+        S.apply_ops(doc, [{"op": "explode", "panel": "src"}], built_of=lambda pid: (man, svg))
+
+
+def test_every_drawn_part_is_in_exactly_one_piece_and_names_do_not_overreach():
+    from idofig import pieces as PC
+
+    box = [0, 0, 10, 10]
+    parts = {"left": {"role": "axes", "bbox": box}, "left2": {"role": "axes", "bbox": box},
+             "left.title": {"parent": "left", "bbox": box}, "left2.title": {"parent": "left2", "bbox": box},
+             "left.x": {"parent": "left2", "bbox": box},  # named under left, drawn in left2: its parent wins
+             "orphan": {"parent": "gone", "bbox": box},   # a parent the manifest lacks: a part of its own
+             "figure.background": {"role": "background", "bbox": box}}
+    man = {"size": {"w_pt": 100, "h_pt": 100}, "parts": parts}
+    assert PC.members(parts, "left") == {"left", "left.title"}
+    assert PC.members(parts, "left2") == {"left2", "left2.title", "left.x"}
+    tops = PC.explode_parts(man)
+    assert tops == ["left", "left2", "orphan"] and PC.unowned(man, tops) == []
+    # the drawing's order is the stacking order
+    assert PC.explode_parts(man, '<g id="orphan"/><g id="left2"/><g id="left"/>') == ["orphan", "left2", "left"]
+    # a parentless part the drawing nests in an axes' group is that axes': one piece draws it, not two
+    nested = '<g id="left2"/><g id="left"><g id="orphan"/></g>'
+    assert PC.explode_parts(man, nested) == ["left2", "left"]
+    assert "orphan" in PC.members(parts, "left", PC.nesting(nested, "", parts))
+
+
+def test_ids_figure_svg_gives_its_own_are_reserved(grid):
+    from idofig import pieces as PC
+
+    assert PC.piece_id("grid", "drawing", set()) == "grid.drawing-2"
+    assert PC.piece_id("grid", "Letter", set()) == "grid.letter-2"
+    reply = _rpc(Server(grid, out=io.StringIO()), "update_figure", figure="fig-1",
+                 ops=[{"op": "panel.add", "id": "grid.drawing", "piece": {"of": "grid", "part": "left"},
+                       "place": {"x": 0, "y": 0}}])
+    assert "is an id figure.svg gives something else" in json.dumps(reply["error"])
+
+
+def test_a_piece_over_a_manifest_another_render_wrote_is_stale_not_drawn(grid):
+    _edit(grid, {"op": "explode", "panel": "grid"})
+    path = grid.panel_dir("fig-1", "grid") / "manifest.json"
+    man = json.loads(read(path))
+    man["render"] = 7
+    path.write_text(json.dumps(man), encoding="utf-8")
+    res = compose(grid, "fig-1", write=False)
+    assert {p["state"] for p in res.pieces} == {"stale"} and 'data-idofig-piece' not in res.svg
+    assert "another render (7" in res.pieces[0]["reason"]
+    st = figure_status(grid, "fig-1")
+    assert next(p for p in st.panels if p.id == "grid.left").state == "stale" and st.stale
+
+
+def test_a_shown_source_with_a_piece_draws_both_and_is_checked_once(grid):
+    S.update_style(grid.panel_dir("fig-1", "grid") / "style.json", "left.xlabel", {"fontsize": 3})
+    assert build(grid).ok
+    # the whole panel and a second copy of its left axes beside it: stated, not refused (SPEC *Pieces*)
+    _edit(grid, {"op": "panel.add", "id": "lhs", "piece": {"of": "grid", "part": "left"}, "place": {"x": 0, "y": 80}})
+    svg = read(grid.figure_dir("fig-1") / "figure.svg")
+    assert 'id="grid" data-idofig-panel="grid"' in svg and 'id="lhs"' in svg
+    small = [e for e in check(grid, run=False).errors if "is 3 pt" in e]
+    assert small == [e for e in small if e.startswith("fig-1/grid: left.xlabel")] and len(small) == 1, small
+
+
+def test_a_hidden_source_no_piece_shows_is_reported_for_removal(grid):
+    _edit(grid, {"op": "explode", "panel": "grid"})
+    st = figure_status(grid, "fig-1")
+    assert not next(p for p in st.panels if p.id == "grid").to_json().get("unused")
+    ops = [{"op": "panel.remove", "id": pid} for pid in S.has_pieces(_doc(grid), "grid")]
+    _edit(grid, *ops)
+    entry = next(p for p in figure_status(grid, "fig-1").panels if p.id == "grid").to_json()
+    assert entry["unused"] is True and any("shown by no piece" in w for w in entry["warnings"])
+    assert S.panel_entry(_doc(grid), "grid")["hidden"] is True  # reported, never removed

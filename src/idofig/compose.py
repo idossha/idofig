@@ -10,8 +10,8 @@ Output structure (stable ids, so a canvas can address everything)::
       <g id="dose" data-idofig-panel="dose" transform="translate(x y)">  … ids "dose::<part>" …</g>
       <text id="dose.letter" data-idofig-role="letter">a</text>
       <defs><g id="grid.drawing"> … a hidden panel's drawing, once … </g></defs>
-      <g id="grid.map-1" data-idofig-panel="grid.map-1" data-idofig-piece="grid" transform="…" clip-path="…">
-        <clipPath id="grid.map-1.clip"><rect …/></clipPath><use xlink:href="#grid.drawing"/></g>
+      <g id="grid.map-1" data-idofig-panel="grid.map-1" data-idofig-piece="grid" transform="…">
+        <use xlink:href="#grid::map-1"/></g>          … one <use> per group of the piece's parts …
       <g id="annotations"> <g id="sig-1" data-idofig-annotation="bracket"> … </g> </g>
     </svg>
 """
@@ -600,8 +600,11 @@ def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeR
 
 def _piece(pn: dict, by_id: dict, drawn: dict, manifests: dict, pieces: dict, info: list, boxes: list,
            missing: list, warnings: list) -> list[str]:
-    """A piece's markup: its source's drawing, used and clipped to the region its part covers, that
-    region's corner at the piece's place (SPEC.md, *Pieces*). Records where it is drawn or why not."""
+    """A piece's markup (SPEC.md, *Pieces*): a ``<use>`` of each of its parts' groups in its source's
+    drawing (``PC.cut``), the part's ink corner at the piece's place; a rectangle of the drawing only
+    where a part has no group. Records where it is drawn or why not."""
+    from .build import RENDER, drawn_under  # build imports this module
+
     pid, place, pc = pn["id"], pn["place"], pn["piece"]
     of, part = pc["of"], pc["part"]
     entry = {"id": pid, "of": of, "part": part}
@@ -609,8 +612,15 @@ def _piece(pn: dict, by_id: dict, drawn: dict, manifests: dict, pieces: dict, in
         why, state = f"panel {of!r} no longer exists", "detached"
     elif drawn.get(of) is None or of not in manifests:
         why, state = f"panel {of!r} has not been built", "missing"
+    elif drawn_under(manifests[of]) != RENDER:
+        # Boxes another render measured are not where this one draws (0.2.x boxed parts it never
+        # drew; a set_dpi(300) panel at 300/72 its size): cut from them, a piece showed the wrong
+        # region and read `placed`. Compliance skips such boxes the same way.
+        why, state = (f"panel {of!r} was drawn by an idofig of another render ({drawn_under(manifests[of])}, "
+                      f"this one draws {RENDER}): rebuild it"), "stale"
     else:
-        r = PC.region(manifests[of], of, part, pc.get("pad_mm", PC.PAD_MM))
+        inside = PC.nesting(drawn[of][1], of, manifests[of].get("parts", {}))
+        r = PC.region(manifests[of], of, part, pc.get("pad_mm", PC.PAD_MM), inside)
         why, state = (r, "detached") if isinstance(r, str) else (None, "placed")
     if why is not None:
         # Kept in figure.json and reported, never drawn elsewhere: re-attached with the piece op.
@@ -619,21 +629,33 @@ def _piece(pn: dict, by_id: dict, drawn: dict, manifests: dict, pieces: dict, in
         if state == "missing":
             missing.append(pid)
         else:
-            warnings.append(f"piece {pid!r} is detached: {why}")
+            warnings.append(f"piece {pid!r} is {state}: {why}")
         return []
     (x0, y0, x1, y1), (ix, iy) = r
     w, h = x1 - x0, y1 - y0
-    # `place` puts the part's own ink corner, so pad_mm widens the clip and never moves what is drawn
+    # `place` puts the part's own ink corner, so pad_mm widens the box and never moves what is drawn
     ox, oy = place["x"] * PT_PER_MM - ix, place["y"] * PT_PER_MM - iy  # where the manifest's (0, 0) lands
-    tx, ty = (manifests[of].get("trim") or {}).get("x_pt", 0.0), (manifests[of].get("trim") or {}).get("y_pt", 0.0)
-    href = of if by_id[of].get("hidden") else f"{of}.drawing"
-    pieces[pid] = _Piece(of, part, (ox, oy), PC.members(manifests[of].get("parts", {}), part))
+    trim = manifests[of].get("trim")
+    tx, ty = (trim or {}).get("x_pt", 0.0), (trim or {}).get("y_pt", 0.0)
+    parts = manifests[of].get("parts", {})
+    names = PC.members(parts, part, inside)
+    pieces[pid] = _Piece(of, part, (ox, oy), names)
     box = [round((ox + x0) / PT_PER_MM, 3), round((oy + y0) / PT_PER_MM, 3), round(w / PT_PER_MM, 3), round(h / PT_PER_MM, 3)]
     boxes.append((f"piece {pid!r}", *box))
-    info.append({**entry, "state": "placed", "box_mm": box})
+    used = PC.cut(drawn[of][1], of, parts, names)
+    info.append({**entry, "state": "placed", "box_mm": box, "cut": "parts" if used is not None else "box"})
     # the drawing's own coordinates are the manifest's plus a trimmed source's crop corner
-    return [f'<g id="{pid}" data-idofig-panel="{pid}" data-idofig-piece="{of}" '
-            f'transform="translate({fmt(ox - tx)} {fmt(oy - ty)})" clip-path="url(#{pid}.clip)">'
+    head = (f'<g id="{pid}" data-idofig-panel="{pid}" data-idofig-piece="{of}" '
+            f'transform="translate({fmt(ox - tx)} {fmt(oy - ty)})"')
+    if used is not None:
+        # Its parts' own groups, so a neighbour's ink never comes along and shared translucent ink is
+        # drawn once; a trimmed source's crop still cuts what it cut.
+        if not trim:
+            return [f"{head}>{used}</g>"]
+        return [f'{head} clip-path="url(#{pid}.clip)"><clipPath id="{pid}.clip"><rect x="{fmt(tx)}" y="{fmt(ty)}" '
+                f'width="{fmt(trim["w_pt"])}" height="{fmt(trim["h_pt"])}"/></clipPath>{used}</g>']
+    href = of if by_id[of].get("hidden") else f"{of}.drawing"
+    return [f'{head} clip-path="url(#{pid}.clip)">'
             f'<clipPath id="{pid}.clip"><rect x="{fmt(x0 + tx)}" y="{fmt(y0 + ty)}" width="{fmt(w)}" '
             f'height="{fmt(h)}"/></clipPath><use xlink:href="#{href}"/></g>']
 

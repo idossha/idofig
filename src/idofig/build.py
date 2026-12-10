@@ -210,6 +210,7 @@ class PanelStatus:
     state: str  # fresh | stale | missing | image | orphan | failed | piece | detached (a piece's)
     producer: str | None = None
     piece: dict | None = None  # a piece's {of, part} (0.17.0)
+    unused: bool | None = None  # hidden and shown by no piece: it runs for nothing (0.19.0)
     cost: str | None = None  # the producer's: cheap (apps may rebuild it automatically) or expensive
     reasons: list[str] = field(default_factory=list)
     detached_styles: list[str] = field(default_factory=list)
@@ -405,6 +406,12 @@ def figure_status(project: Project, fid: str) -> FigureStatus:
             pass
         if render_note:
             ps.warnings.append(render_note)
+        if pn.get("hidden") and not S.has_pieces(doc, pid):
+            # Left behind when its last piece moved away or was removed: never removed silently, so
+            # said here, where an editor can offer to remove it.
+            ps.unused = True
+            ps.warnings.append("hidden and shown by no piece: its script still runs on every build — remove "
+                               "the panel, or show it (hide false)")
         st.panels.append(ps)
 
     try:
@@ -789,10 +796,15 @@ def compliance(project: Project, fid: str, doc: dict) -> tuple[list[str], list[s
         shown_in: dict[str, str] | None = None
         if pn.get("hidden"):
             shown_in = {}
+            try:  # what the drawing nests in a part's group is that part's, as compose cuts it
+                inside = PC.nesting((project.panel_dir(fid, pn["id"]) / "panel.svg").read_text(encoding="utf-8"),
+                                    "", parts)
+            except FileNotFoundError:
+                inside = {}
             for q in reversed(S.has_pieces(doc, pn["id"])):
                 q_part = S.panel_entry(doc, q)["piece"]["part"]
                 if q_part in parts:
-                    shown_in |= dict.fromkeys(PC.members(parts, q_part), q)
+                    shown_in |= dict.fromkeys(PC.members(parts, q_part, inside), q)
         # A trimmed panel's boxes are measured from its crop's corner (SPEC.md, manifest.json).
         frame = man.get("trim") or man.get("size") or {}
         w_pt, h_pt = frame.get("w_pt"), frame.get("h_pt")

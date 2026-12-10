@@ -7,6 +7,8 @@ import re
 import threading
 import time
 
+import pytest
+
 from conftest import read, write
 
 from idofig import spec as S
@@ -266,6 +268,27 @@ def test_compose_reuses_a_panels_namespaced_markup_until_its_bytes_change(projec
     assert sorted(calls) == ["a", "a", "b"]
     # the same bytes under another panel id are namespaced for that id, not served from a's entry
     assert C._namespaced(after, "z")[1] != C._namespaced(after, "a")[1]
+
+
+def test_a_refused_scaffold_edit_writes_nothing(project):
+    # add-panel wrote its producer's script, then figure.json without resolving the journal (8bfbf5c
+    # mended only the server's path): a refused panel left a script behind, or a figure no compose read.
+    from idofig.errors import IdofigError
+    from idofig.scaffold import add_image_panel, add_panel
+
+    path = project.figure_json("fig-1")
+    for doc_patch, kw in (({}, {"letter": "toolong"}), ({"journal": "no-such-journal"}, {})):
+        doc = json.loads(read(path))
+        doc.update(doc_patch)
+        path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        before = sorted(p.name for p in path.parent.iterdir()), read(path)
+        with pytest.raises(IdofigError):
+            add_panel(project, "fig-1", "c", place={"x": 0, "y": 70, "w": 40, "h": 30}, **kw)
+        assert (sorted(p.name for p in path.parent.iterdir()), read(path)) == before, doc_patch
+    write(project.root / "figures" / "fig-1" / "pic.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>')
+    with pytest.raises(IdofigError):
+        add_image_panel(project, "fig-1", "pic", "figures/fig-1/pic.svg", place={"x": 0, "y": 70, "w": 10, "h": 10})
+    assert read(path) == before[1]
 
 
 def test_a_refused_journal_or_width_writes_nothing(project):

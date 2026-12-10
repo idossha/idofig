@@ -4,6 +4,45 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.19.0] — unreleased
+
+### Changed
+
+- **A piece shows its own part and nothing else.** A piece of a subplot, legend or colorbar is now
+  drawn from that part's own drawing instead of a rectangle of the panel, so a label sitting just
+  above a brain surface no longer carries a sliver of the surface, a figure legend drawn over a plot
+  leaves no copy behind when it is moved, overlapping pieces no longer draw translucent fills twice,
+  and the journal checks read every bit of ink a piece prints. Exploding still looks exactly as the
+  whole panel did, and figure.json is unchanged. In the rare case a part has no drawing of its own,
+  that piece falls back to the rectangle, and the `figure`/`status` answers say so (`cut: "box"`).
+- **Exploding stacks the pieces as the panel drew them,** so a legend drawn over an axes stays on top.
+- **Implode no longer throws away work on the pieces.** If any piece was moved, lettered, re-cut,
+  detached after a script change, or added by hand, implode refuses and names each one; send
+  `implode {panel, discard: true}` to drop them on purpose. A panel exploded and imploded with
+  nothing changed in between comes back byte for byte, as before.
+
+### Fixed
+
+- **Exploding keeps the panel's letter where it was.** When the nearest piece is too far to carry the
+  letter there, the next nearest that can takes it; when none can, explode refuses and says to move
+  the letter first. Before, the letter silently disappeared.
+- **Every drawn part ends up in exactly one piece.** A part whose parent the drawing does not list is
+  its own piece; a part named under one subplot but drawn in another belongs to the one it is drawn in.
+- **A piece of a panel drawn by another idofig version is reported as stale** instead of being cut
+  from measurements that do not match the drawing. Rebuild the panel to place it.
+- **A piece can no longer get an id figure.svg already uses.** A part named `drawing` or `letter` now
+  becomes `grid.drawing-2`; panel ids ending in `.drawing`, `.clip`, `.trim` or `.letter` (or named
+  `annotations` or `figure.background`) are refused.
+- **`idofig add-panel` and `idofig new` write nothing when the figure refuses the edit.** `add-panel`
+  left the new script behind for a refused panel, and neither checked that the journal states the
+  figure's column.
+
+### Added
+
+- **A hidden panel that no piece shows any more is flagged** in `status` (`"unused": true` and a
+  warning), so an editor can offer to remove it; it still builds until someone does. Showing a panel
+  whole together with a piece of it is a supported layout, checked once.
+
 ## [0.18.0] — unreleased
 
 ### Added

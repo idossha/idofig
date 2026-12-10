@@ -11,6 +11,7 @@ from __future__ import annotations
 from functools import lru_cache
 from importlib import resources
 from pathlib import Path
+from typing import Callable
 
 from .errors import SpecError
 from .fsutil import loads, read_json
@@ -54,6 +55,13 @@ def load(ref: str, root: str | None = None) -> dict:
     raise SpecError(
         "journal", [f"unknown journal {ref!r}; bundled: {', '.join(bundled_ids())}, or give a path to a JSON preset"]
     )
+
+
+def width_of(project) -> "Callable[[dict], float]":
+    """A figure document's width in mm under its journal (or the project's): what every writer of
+    figure.json passes to ``spec.update_figure``, so a figure whose journal or column does not
+    resolve is refused before it is written, on every path (8bfbf5c covered only the server's)."""
+    return lambda d: width_mm(load(d.get("journal") or project.journal, str(project.root)), d["width"])
 
 
 def width_mm(journal: dict, width: dict) -> float:

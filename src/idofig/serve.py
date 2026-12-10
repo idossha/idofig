@@ -183,6 +183,15 @@ class Server:
         except (FileNotFoundError, ValueError):
             return None
 
+    def _built(self, fid: str, pid: str) -> tuple[dict, str] | None:
+        """A panel's manifest and panel.svg, what explode cuts from; None when either is missing."""
+        man = self._manifest(fid, pid)
+        try:
+            svg = (self.project.panel_dir(fid, pid) / "panel.svg").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        return (man, svg) if man is not None else None
+
     def _manifests(self, fid: str, doc: dict) -> dict:
         # a piece has none of its own (its source's is under the source's id)
         return {pn["id"]: m for pn in doc.get("panels", []) if "piece" not in pn
@@ -294,9 +303,7 @@ class Server:
     def m_update_figure(self, rid, figure, ops):
         path = self.project.figure_json(figure)
         before_text = path.read_text(encoding="utf-8")
-        root = str(self.project.root)
-        _, after = S.update_figure(path, ops, width_of=lambda d: J.width_mm(
-            J.load(d.get("journal") or self.project.journal, root), d["width"]), manifest_of=lambda pid: self._manifest(figure, pid))
+        _, after = S.update_figure(path, ops, width_of=J.width_of(self.project), built_of=lambda pid: self._built(figure, pid))
         result = compose(self.project, figure, write=True)
         return {"before": before_text, "after_sha": sha256_file(path), "doc": after, "compose": result.to_json()}
 
