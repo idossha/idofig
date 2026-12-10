@@ -4,6 +4,49 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.18.0] — unreleased
+
+### Changed
+
+- **Removing the last panel of a script keeps its producer,** with `panels: []` and every panel in
+  `unplaced`, so its inputs, cost, timeout and panel sizes are not lost and `panel.add` with
+  `producer` brings any panel back. Such a producer is never run by `build` or `check`; it has
+  nothing to save. Figures written before read as they did.
+- **A panel or piece moved or copied to a figure that already holds the same script joins that copy**
+  instead of copying the script again and drawing every sibling twice. Carrying several panels of one
+  slow script to another figure now costs one copy and one run.
+- **Panels of a producer that leaves some panels unplaced are stale once after upgrading** (their
+  record now includes the unplaced sizes); one build makes them fresh. Other panels are untouched.
+
+### Fixed
+
+- **Undo of a move or copy only touches what that move or copy wrote.** `restore {files}` accepted
+  any path under `figures/` with its checksum, so a request could delete a `figure.json` or create a
+  style file anywhere there (anywhere in the project when figures live at its root). It now takes
+  only an undo idofig itself issued, once, and never deletes a `figure.json`; the single-file
+  `restore` reaches only a figure's own `figure.json` and its panels' `style.json`. An undo also
+  removes the empty `panels/<id>/` folder it leaves.
+- **A script path with `..`, an absolute path or a symlink is copied into the destination figure.**
+  `figures/a/../a/make.py` wrote the "copy" into the source figure, an absolute path failed with a
+  bare error, and an image path climbing out of its figure was copied from outside it. A copy that
+  would land outside the destination is refused.
+- **A script that reads files beside itself is refused before it is copied, built or not.** Reads
+  through `Path(__file__).parent`, `os.path.dirname(__file__)`, `sys.argv[0]`, a module imported
+  from the script's own folder, `figure = FID`, `**kwargs` into idofig and the figure's id written in
+  the script were missed (a never-built script was not checked at all). The message says what to
+  move out of the figure. Scripts that reach the project root with
+  `Path(__file__).resolve().parents[2]` move as before.
+- **A panel added back under an old id drawing another of its script's panels is stale,** as is
+  every panel of a producer whose unplaced sizes changed; both read fresh with the old drawing.
+- **An id a removed panel left files or a lock entry under is not reused** by a move or copy, where
+  the new panel could read fresh with the old drawing.
+- **A move or copy whose figure then fails to compose still answers with its undo,** reporting the
+  compose error per figure; the files were written and the undo was lost. The CLI reports it on
+  stderr.
+- **Changing a figure's width scales the sizes of its unplaced panels** along with the placed ones.
+- **Running a script directly when two producers run it and one renames or leaves out panels stops at
+  once and says to set `IDOFIG_PRODUCER`,** instead of failing later on a panel name.
+
 ## [0.17.0] — unreleased
 
 ### Added

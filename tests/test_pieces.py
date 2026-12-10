@@ -491,3 +491,19 @@ def test_a_piece_transfer_is_undone_in_one_step_and_duplicates_within_its_figure
     assert entry["piece"]["of"] == "grid" and dup["id"] == "grid.legend-2"
     old = S.panel_entry(_doc(grid), "grid.legend")["place"]
     assert entry["place"] == {"x": old["x"] + 5, "y": old["y"] + 5}
+
+
+def test_a_second_piece_of_one_panel_is_cut_from_the_source_already_in_the_figure(grid):
+    _edit(grid, {"op": "explode", "panel": "grid"})
+    write(grid.figure_json("fig-2"), json.dumps({"schema": 2, "id": "fig-2", "width": {"preset": "double"},
+                                                 "panels": [], "annotations": []}))
+    first = T.transfer_panel(grid, "fig-1", "grid.right", mode="copy", to="fig-2")
+    second = T.transfer_panel(grid, "fig-1", "grid.left", mode="copy", to="fig-2")
+    assert second["created"] == [] and second["source"] == first["source"] == "grid"
+    two = _doc(grid, "fig-2")
+    assert [p["id"] for p in two["panels"]] == ["grid", "grid.right", "grid.left"]
+    assert S.panel_entry(two, "grid.left")["piece"]["of"] == "grid"
+    # A source in B styled otherwise draws otherwise: the next piece brings its own copy.
+    S.update_style(grid.panel_dir("fig-2", "grid") / "style.json", "right.title", {"color": "#00aa00"})
+    third = T.transfer_panel(grid, "fig-1", "grid.legend", mode="copy", to="fig-2")
+    assert third["source"] == "grid-2" and third["script"] == "figures/fig-2/make-2.py"

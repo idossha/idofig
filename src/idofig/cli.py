@@ -272,16 +272,22 @@ def cmd_transfer(args) -> int:
     with edit_lock(project):  # a running `serve` may be writing the same figure.json
         res = transfer_panel(project, args.figure, args.panel, mode="move" if args.move else "copy", to=args.to,
                              new_id=args.id, place=_place(args.place))
+        failed = []
         for fid in dict.fromkeys([res["to"], args.figure]):
-            compose(project, fid, write=True)
+            try:  # the files are written; a figure that does not compose is said, not a failed transfer
+                compose(project, fid, write=True)
+            except IdofigError as exc:
+                failed.append(f"  ! {fid} did not compose: {exc}")
     if args.json:
         _print_json(res)
-        return 0
+        return 1 if failed else 0
     print(f"{res['mode']} {args.figure}/{args.panel} → {res['to']}/{res['id']}"
           + (f" (drawn by {res['script']})" if res["script"] else "") + f" — `idofig build {res['to']}` draws it")
     for a in res["detached_annotations"]:
         print(f"  ! annotation {a} in {args.figure} is detached (kept)")
-    return 0
+    for line in failed:
+        print(line, file=sys.stderr)
+    return 1 if failed else 0
 
 
 def cmd_parts(args) -> int:

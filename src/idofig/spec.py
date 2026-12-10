@@ -313,7 +313,9 @@ def validate_figure(doc: Any, *, expected_id: str | None = None) -> list[str]:
                 if x.startswith("/") or ".." in Path(x).parts:
                     p.append(f"{where}.inputs {x!r} must be inside the project (relative, no '..')")
         outs = pr.get("panels")
-        if not (isinstance(outs, list) and outs and all(isinstance(x, str) for x in outs)):
+        # Empty (0.18.0): every panel of its script removed, kept for its unplaced, inputs, cost and
+        # timeout so a panel.add brings one back; a build runs it for nothing never (nothing to save).
+        if not (isinstance(outs, list) and all(isinstance(x, str) for x in outs)):
             p.append(f"{where}.panels must list the panel ids this producer draws")
             outs = []
         for x in outs:
@@ -552,6 +554,11 @@ def _scale_layout(doc: dict, r: float) -> None:
             if k in place:
                 place[k] = round(float(place[k]) * r, 3)
         pn["place"] = place
+    for pr in doc.get("producers", []):
+        # what the script draws and discards scales with what it places: it may lay one out from another
+        for size in (pr.get("unplaced") or {}).values():
+            if isinstance(size, dict) and _is_num(size.get("w")):
+                size["w"] = round(float(size["w"]) * r, 3)
     for a in doc.get("annotations", []):
         for anchor in [a.get(key) for key in ("at", "from", "to")] + list(a.get("via", [])):
             if isinstance(anchor, dict) and "x" in anchor and "part" not in anchor and "data" not in anchor:
@@ -671,11 +678,13 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
                 if isinstance(un, dict):
                     un.pop(op.get("draws", op["id"]), None)
         elif kind == "panel.remove":
-            # Never breaks a build (0.16.0): a panel of a producer that draws others becomes one
-            # of its `unplaced` (the script still asks for it, and gets a figure at its size, drawn
-            # and discarded); a producer with no placed panel left goes. 0.15 only dropped the id,
-            # and the script's idofig.panels("a", "b") then failed every build. No file is deleted:
-            # the script and panels/<id>/style.json stay, so re-adding the panel re-attaches it.
+            # Never breaks a build (0.16.0): a panel of a producer becomes one of its `unplaced`
+            # (the script still asks for it, and gets a figure at its size, drawn and discarded).
+            # 0.15 only dropped the id, and the script's idofig.panels("a", "b") then failed every
+            # build. No file is deleted: the script and panels/<id>/style.json stay, so re-adding
+            # the panel re-attaches it. Its last placed panel gone, the producer stays with
+            # `panels: []` (0.18.0): dropped, it took its unplaced, inputs, cost and timeout along,
+            # and none of its panels could be re-added.
             gone = _find(out["panels"], op["id"], "panel")
             if shown := has_pieces(out, op["id"]):
                 # Refused, not carried: a piece shows nothing without its source, and removing the
@@ -687,10 +696,9 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
                 if op["id"] in pr.get("panels", []):
                     pr["panels"] = [x for x in pr["panels"] if x != op["id"]]
                     place = gone.get("place") or {}
-                    if pr["panels"] and isinstance(pr.get("unplaced", {}), dict):
+                    if isinstance(pr.get("unplaced", {}), dict):
                         pr.setdefault("unplaced", {})[gone.get("draws", op["id"])] = {
                             "w": place.get("w"), "h": place.get("h")}
-            out["producers"] = [pr for pr in out["producers"] if pr.get("panels")]
         elif kind == "panel.order":
             # Stacking is the panels array's order, last on top (compose draws them in turn).
             pn = _find(out["panels"], op["panel"], "panel")

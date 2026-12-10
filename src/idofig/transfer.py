@@ -15,19 +15,27 @@ Every write is all-or-nothing across both directories (:func:`commit`), and the 
 
 from __future__ import annotations
 
+import ast
 import copy
 import re
 from pathlib import Path
 
 from . import spec as S
 from .errors import IdofigError, SpecError
-from .fsutil import dump_json, loads, rel, sha256_file, write_atomic
+from .fsutil import dump_json, loads, rel, sha256_file, sha256_json, write_atomic
 from .project import Project, check_id
 
 MODES = ("move", "copy")
 # A script that passes its figure to idofig (`idf.panels("a", figure="fig-1")`) draws into that
-# figure wherever it is run from: copied, it would overwrite the source figure's panels.
-_NAMES_FIGURE = re.compile(r"""\bfigure\s*=\s*["']""")
+# figure wherever it is run from: copied, it would overwrite the source figure's panels. Any
+# `figure =` (a literal, a variable: `figure=FID`), not only `figure="…"`, which `figure = FID` passed.
+_NAMES_FIGURE = re.compile(r"\bfigure\s*=(?!=)")
+# `idf.panels(**kw)`: what it passes cannot be read, so it may be figure=.
+_SPLATS = re.compile(r"\b(?:panels|panel|save|resolve_context)\s*\([^()]*\*\*")
+# `Path(__file__)` with its `.parent` / `.parents[n]` chain: how far up the script reads from. Every
+# other use of `__file__` (`os.path.dirname(__file__)`, `.with_name(…)`) cannot be followed.
+_FILE_CHAIN = re.compile(r"(?:pathlib\s*\.\s*)?Path\s*\(\s*__file__\s*\)\s*(?:\.\s*(?:resolve|absolute)\s*\(\s*\)\s*)?"
+                         r"(?P<chain>(?:\.\s*parent\b\s*|\.\s*parents\s*\[\s*\d+\s*\]\s*)*)")
 DUPLICATE_OFFSET_MM = 5.0  # a copy within its figure, placed where nothing said: beside, not on top
 
 
@@ -52,11 +60,13 @@ def _inside(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(prefix + "/")
 
 
-def _script(project: Project, fid: str, producer: dict) -> str:
-    """The one ``run`` argument that is a file in the figure's directory: the script that travels."""
+def _script(project: Project, fid: str, producer: dict) -> tuple[str, Path]:
+    """The one ``run`` argument that is a file in the figure's directory, the script that travels:
+    the argument as written and the file it resolves to (``..``, an absolute path and a symlink
+    are followed, so the copy is placed from where the file really is)."""
     fdir = project.figure_dir(fid).resolve()
-    hits = [arg for arg in producer.get("run", [])[1:]
-            if (project.root / arg).is_file() and fdir in (project.root / arg).resolve().parents]
+    hits = [(arg, path) for arg in producer.get("run", [])[1:]
+            if (path := (project.root / arg).resolve()).is_file() and fdir in path.parents]
     if len(hits) != 1:
         raise IdofigError(
             f"producer {producer['id']!r} runs {producer.get('run')}: only a producer whose run names one "
@@ -65,21 +75,82 @@ def _script(project: Project, fid: str, producer: dict) -> str:
     return hits[0]
 
 
-def _refuse_local(project: Project, fid: str, producer: dict, script: str) -> None:
-    """Refuse a script that would read the wrong file, or draw into its old figure, as a copy."""
+def _within(project: Project, path: Path, fid: str) -> Path:
+    """``path``, refused unless it resolves inside figure ``fid``'s directory: a write a transfer
+    makes never lands anywhere else (through ``..``, an absolute path or a symlinked directory)."""
+    if project.figure_dir(fid).resolve() not in path.resolve().parents:
+        raise IdofigError(f"{path} is not inside {rel(project.figure_dir(fid), project.root)}/: a transfer "
+                          "writes nothing outside the figure it copies into")
+    return path
+
+
+def _local_imports(text: str, script: Path) -> list[str]:
+    """Modules the script imports from its own directory (Python puts the script's directory first
+    on its path), which a copy elsewhere would not find, or would find in another figure."""
+    out = []
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.ImportFrom) and node.level:
+            out.append("." * node.level + (node.module or ""))
+            continue
+        names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                 else [node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+        for name in names:
+            top = name.split(".")[0]
+            if (script.parent / f"{top}.py").is_file() or (script.parent / top).is_dir():
+                out.append(top)
+    return sorted(set(out))
+
+
+def _file_reads(text: str, script: Path, fdir: Path) -> str | None:
+    """Why the script's use of ``__file__`` (or ``sys.argv[0]``) may read beside it, or None. A
+    ``Path(__file__)`` climbing out of the figure's directory (``.parents[2]``, the project root)
+    reaches the same place from the copy, at the same depth; one that stays in it, or any use
+    idofig cannot follow, is refused rather than guessed."""
+    if re.search(r"\bsys\s*\.\s*argv\s*\[\s*0\s*\]", text):
+        return "reads sys.argv[0] (its own path)"
+    followed = 0
+    for m in _FILE_CHAIN.finditer(text):
+        followed += 1
+        chain = m["chain"]
+        up = chain.count("parent") - chain.count("parents") + sum(
+            int(n) + 1 for n in re.findall(r"parents\s*\[\s*(\d+)\s*\]", chain))
+        if up == 0 or up > len(script.parents) or (d := script.parents[up - 1]) == fdir or fdir in d.parents:
+            return f"reads from its own directory ({m[0].strip()})"
+    if text.count("__file__") > followed:
+        return "uses __file__ in a way idofig cannot follow (only Path(__file__) with .parent/.parents[n] is)"
+    return None
+
+
+def _refuse_local(project: Project, fid: str, producer: dict, script: str, path: Path) -> None:
+    """Refuse a script that would read the wrong file, or draw into its old figure, as a copy. Read
+    from its text, so a producer never built (no lock to say what it imported) is checked too."""
+    fdir = project.figure_dir(fid).resolve()
     prefix = rel(project.figure_dir(fid), project.root)
     local = [x for x in producer.get("inputs", []) if _inside(x, prefix)]
     from .build import read_lock
 
-    discovered = read_lock(project, fid)["producers"].get(producer["id"], {}).get("discovered", [])
-    local += [x for x in discovered if _inside(x, prefix) and x != script]
+    built = read_lock(project, fid)["producers"].get(producer["id"], {})
+    # what its last build imported, when that build ran this command (another run, another script)
+    discovered = built.get("discovered", []) if built.get("run") == producer.get("run") else []
+    local += [x for x in discovered if _inside(x, prefix) and x != rel(path, project.root)]
+    text = path.read_text(encoding="utf-8")
+    try:
+        local += [f"module {m}" for m in _local_imports(text, path)]
+    except SyntaxError as exc:
+        raise IdofigError(f"{script} is not Python idofig can read ({exc.msg}, line {exc.lineno}): fix it, then "
+                          "move or copy its panel") from None
+    move_out = "Move what it reads out of the figure (results/, code/), and reach it from the project root"
     if local:
-        raise IdofigError(
-            f"{script} reads {', '.join(sorted(set(local)))} beside it in {prefix}/: a copy elsewhere would read "
-            "the old figure's file. Move what it reads out of the figure (results/, code/) first")
-    if _NAMES_FIGURE.search((project.root / script).read_text(encoding="utf-8")):
-        raise IdofigError(f"{script} names its figure (figure=...): a copy would still draw into {fid}. "
-                          "Remove figure= from the script (a script in figures/<id>/ needs none)")
+        raise IdofigError(f"{script} reads {', '.join(sorted(set(local)))} beside it in {prefix}/: a copy "
+                          f"elsewhere would read the old figure's file. {move_out} first")
+    if why := _file_reads(text, path, fdir):
+        raise IdofigError(f"{script} {why}: a copy elsewhere would read the old figure's files. {move_out} "
+                          "(ROOT = Path(__file__).resolve().parents[2]) first")
+    if _NAMES_FIGURE.search(text) or _SPLATS.search(text) or re.search(rf"""["']{re.escape(fid)}["']""", text):
+        raise IdofigError(f"{script} names its figure (figure=…, **kwargs into idofig, or the text {fid!r}): a "
+                          f"copy would still draw into {fid}. Remove it from the script (a script in "
+                          "figures/<id>/ needs none: build and a direct run both know its figure); a variable "
+                          "that merely is called figure, rename it")
 
 
 def commit(changes: list[tuple[Path, str | bytes | None]]) -> list[tuple[Path, bytes | None]]:
@@ -108,24 +179,68 @@ def commit(changes: list[tuple[Path, str | bytes | None]]) -> list[tuple[Path, b
     return done
 
 
+def _twin(project: Project, to: str, b2: dict, producer: dict, script: str, text: bytes) -> list[dict]:
+    """B's producers that are a byte-identical copy of ``producer``: their script in B holds
+    ``text``, and run (but for the script), inputs, cost and timeout are the same. A second panel or
+    piece of one script carried to B is placed from such a copy instead of copying the script again
+    (each copy redrew every sibling as unplaced: 33 s a run for one real script)."""
+    same = {k: v for k, v in producer.items() if k not in {"id", "panels", "unplaced", "run"}}
+    out = []
+    for pr in b2.get("producers", []):
+        try:
+            s2, p2 = _script(project, to, pr)
+        except IdofigError:
+            continue
+        if ({k: v for k, v in pr.items() if k not in {"id", "panels", "unplaced", "run"}} == same
+                and [None if x == s2 else x for x in pr["run"]] == [None if x == script else x for x in producer["run"]]
+                and p2.read_bytes() == text):
+            out.append(pr)
+    return out
+
+
+def _twin_source(project: Project, fid: str, to: str, a: dict, b2: dict, of: str, style_src: Path) -> str | None:
+    """A panel of B that draws what piece source ``of`` draws: a byte-identical copy of its script
+    drawing the same name, with the same style.json. A piece carried to B is cut from it."""
+    producer = S.producer_of(a, of)
+    script, path = _script(project, fid, producer)
+    name = S.panel_entry(a, of).get("draws", of)
+    style = style_src.read_bytes() if style_src.is_file() else None
+    for pr in _twin(project, to, b2, producer, script, path.read_bytes()):
+        for q in pr["panels"]:
+            kept = project.panel_dir(to, q) / "style.json"
+            if (S.panel_entry(b2, q).get("draws", q) == name
+                    and (kept.read_bytes() if kept.is_file() else None) == style):
+                return q
+    return None
+
+
 def _carry_drawn(project: Project, fid: str, to: str, a: dict, b2: dict, pid: str, entry: dict,
                  changes: list) -> tuple[str, str]:
     """Carry drawn panel ``pid`` of ``a`` into ``b2`` as ``entry``: a copy of its script, a producer
     that draws it (``draws`` when its new id is not the script's name) and places nothing else the
-    script draws. Returns (the new producer's id, the copied script's path)."""
+    script draws. Returns (the new producer's id, the copied script's path). When B already holds a
+    byte-identical copy of the script that leaves this panel unplaced, the panel joins it instead."""
     producer = S.producer_of(a, pid)
     nid = entry["id"]
-    script = _script(project, fid, producer)
+    script, path = _script(project, fid, producer)
     if to != fid:  # a duplicate stays beside what it reads, in the figure it names
-        _refuse_local(project, fid, producer, script)
-    text = (project.root / script).read_bytes()
-    rel_in = Path(script).relative_to(rel(project.figure_dir(fid), project.root))
-    target = _unique_path(project.figure_dir(to) / rel_in)  # never the same file: a copy is a second owner
-    new_script = rel(target, project.root)
-    changes.append((target, text))
+        _refuse_local(project, fid, producer, script, path)
+    text = path.read_bytes()
     name = (S.panel_entry(a, pid) or {}).get("draws", pid)
     if nid != name:
         entry["draws"] = name  # the script still asks for its own name
+    for pr in _twin(project, to, b2, producer, script, text) if to != fid else []:
+        if name in pr.get("unplaced", {}):
+            pr["panels"] = [*pr["panels"], nid]
+            del pr["unplaced"][name]
+            if not pr["unplaced"]:
+                del pr["unplaced"]
+            return pr["id"], _script(project, to, pr)[0]
+    rel_in = path.relative_to(project.figure_dir(fid).resolve())
+    # never the same file: a copy is a second owner
+    target = _unique_path(_within(project, project.figure_dir(to) / rel_in, to))
+    new_script = rel(target, project.root)
+    changes.append((target, text))
     # Every other panel the script draws, the new figure does not place.
     unplaced = copy.deepcopy(producer.get("unplaced", {}))
     for q in producer["panels"]:
@@ -175,12 +290,20 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
     style = style_src.read_text(encoding="utf-8") if style_src.is_file() else None
 
     taken = {p["id"] for p in b.get("panels", [])}
+    from .build import read_lock
+
+    locked = set(read_lock(project, to)["panels"])
 
     def free(i: str) -> bool:
-        # A panels/<id>/style.json kept from a removed panel is that panel's: the id is free only
-        # when it holds the very style travelling (the same panel coming back).
-        kept = project.panel_dir(to, i) / "style.json"
-        return i not in taken and (not kept.exists() or (style is not None and kept.read_text(encoding="utf-8") == style))
+        # What a removed panel left under its id is that panel's: its lock entry and panel.svg (a
+        # new panel there could read fresh with the old drawing), its style.json. The id is free
+        # only when nothing is left but the very style travelling (the same panel coming back).
+        d = project.panel_dir(to, i)
+        if i in taken or i in locked:
+            return False
+        kept = {p.name for p in d.iterdir()} if d.is_dir() else set()
+        return kept <= {"style.json"} and (not kept or (style is not None
+                                                        and (d / "style.json").read_text(encoding="utf-8") == style))
 
     sid = None
     if of is not None:  # the source's id in B: it holds the style travelling, so `free` applies to it
@@ -190,8 +313,8 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
     if new_id is not None:
         check_id("panel", new_id)
         if not free(new_id):
-            raise IdofigError(f"figure {to!r} already has a panel {new_id!r}, or keeps its style.json from a "
-                              "removed one: pick another id")
+            raise IdofigError(f"figure {to!r} already has a panel {new_id!r}, or keeps files of a removed one "
+                              f"(panels/{new_id}/, its lock entry): pick another id")
         nid = new_id
     else:
         nid = _unique(pid, free)
@@ -222,14 +345,21 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
                     "script": None, "source": None, "created": []}
     b2 = copy.deepcopy(b)
     if "image" in src:
-        img = src["image"]
-        prefix = rel(project.figure_dir(fid), project.root)
-        if to != fid and _inside(img, prefix):  # the file is the figure's: it travels with the panel
-            data = (project.root / img).read_bytes()
-            target = _unique_path(project.figure_dir(to) / Path(img).relative_to(prefix), same=data)
+        img = (project.root / src["image"]).resolve()
+        fdir = project.figure_dir(fid).resolve()
+        if to != fid and fdir in img.parents:  # the file is the figure's: it travels with the panel
+            data = img.read_bytes()
+            target = _unique_path(_within(project, project.figure_dir(to) / img.relative_to(fdir), to), same=data)
             entry["image"] = rel(target, project.root)
             if not target.exists():
                 changes.append((target, data))
+    elif of is not None and (twin := _twin_source(project, fid, to, a, b2, of, style_src)):
+        # B already shows a byte-identical drawing of the source (an earlier piece brought it):
+        # this piece is cut from it, and nothing is copied again.
+        entry["piece"]["of"] = twin
+        result.update(producer=S.producer_of(b2, twin)["id"], script=_script(project, to, S.producer_of(b2, twin))[0],
+                      source=twin)
+        style_src = None
     elif of is not None:
         # The source travels as a hidden panel of B, with no letter of its own (a hidden panel
         # draws none); A keeps its own for the pieces still cut from it.
@@ -257,8 +387,8 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
             raise SpecError(path, problems)
         doc["schema"] = S.figure_schema(doc)
 
-    if of is not None:  # the style travels with the drawing: the source's
-        style, style_id = (style_src.read_text(encoding="utf-8") if style_src.is_file() else None), sid
+    if of is not None:  # the style travels with the drawing: the source's (none when B has its twin)
+        style, style_id = (style_src.read_text(encoding="utf-8") if style_src and style_src.is_file() else None), sid
     else:
         style_id = nid
     if style is not None and not (project.panel_dir(to, style_id) / "style.json").exists():
@@ -269,6 +399,7 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
     # figure.json existed before, so every one is text), guarded by the sha this step left.
     result["undo"] = [{"path": rel(path, project.root), "text": None if before is None else before.decode("utf-8"),
                        "expect_sha": sha256_file(path)} for path, before in reversed(commit(changes))]
+    _issue(project, result["undo"])
     # Annotations anchored to a panel that left are kept, detached, and reported (never deleted).
     result["detached_annotations"] = [] if a2 is None else [
         an["id"] for an in a.get("annotations", [])
@@ -277,24 +408,53 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
     return result
 
 
+# The undo records a transfer issued (one file each, named by the hash of what it may write), so
+# `restore {files}` writes only what the engine itself decided an undo may write. A request is
+# untrusted: before, any {path, text: null, expect_sha} under figures/ deleted that file, a
+# figure.json included, and with text a figure.json or style.json could be made anywhere there.
+UNDO_KEPT = 64
+
+
+def _undo_key(files: list[dict]) -> str:
+    # Keyed by path and text, not expect_sha: the sha is the caller's guard against a third writer,
+    # and a caller may accept that loss and send the sha it reads now.
+    return sha256_json([[f.get("path"), f.get("text")] for f in files])
+
+
+def _issue(project: Project, undo: list[dict]) -> None:
+    d = project.state_dir / "undo"
+    d.mkdir(exist_ok=True)
+    write_atomic(d / f"{_undo_key(undo)}.json", dump_json(undo))
+    kept = sorted(d.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+    for old in kept[:-UNDO_KEPT]:  # the oldest go: an undo that old is not a step an editor still offers
+        old.unlink(missing_ok=True)
+
+
 def restore_files(project: Project, files: list[dict]) -> list[str]:
     """Put back several files as one step (the ``undo`` a transfer answered), all or nothing, only
-    if each is still what that step wrote. A figure.json or style.json is validated; any other file
-    is one a transfer created (a script, an image), which restore only deletes. Returns the figures touched. Redo is the transfer again."""
+    if each is still what that step wrote. Only an undo this project's engine issued, unused, is
+    taken: its record says which files it may write and what with. A figure.json is never deleted.
+    Returns the figures touched. Redo is the transfer again."""
     if not isinstance(files, list) or not files:
         raise IdofigError("files must be a non-empty list of {path, text, expect_sha}")
-    changes: list[tuple[Path, str | None]] = []
     for f in files:
         if not isinstance(f, dict) or set(f) != {"path", "text", "expect_sha"} or not isinstance(f["path"], str):
             raise IdofigError("each file is {path, text, expect_sha}")
+    record = project.state_dir / "undo" / f"{_undo_key(files)}.json"
+    if not record.is_file():
+        raise IdofigError("files is not an undo this project's idofig issued (a transfer's `undo`, sent whole and "
+                          "unchanged but for expect_sha), or it was used already: nothing restored")
+    figures_dir = project.figures_dir.resolve()
+    changes: list[tuple[Path, str | None]] = []
+    for f in files:
         target = (project.root / f["path"]).resolve()
-        if project.figures_dir.resolve() not in target.parents:
+        if figures_dir not in target.parents:
             raise IdofigError(f"{f['path']} is not inside this project's figures")
         if sha256_file(target) != f["expect_sha"]:
             raise IdofigError(f"{f['path']} changed since this edit (someone else wrote it); undo would overwrite that")
         text = f["text"]
-        if text is not None and not isinstance(text, str):
-            raise IdofigError(f"{f['path']}: text must be a string or null")
+        if target.name == "figure.json" and text is None:
+            raise IdofigError(f"{f['path']}: restore never deletes a figure.json")
         if target.name in {"figure.json", "style.json"} and text is not None:
             try:
                 doc = loads(text)
@@ -308,4 +468,14 @@ def restore_files(project: Project, files: list[dict]) -> list[str]:
             raise IdofigError(f"{f['path']}: restore only deletes a file a transfer created (text null)")
         changes.append((target, text))
     commit(changes)
-    return sorted({t.relative_to(project.figures_dir.resolve()).parts[0] for t, _ in changes})
+    record.unlink(missing_ok=True)
+    for target, text in changes:
+        # A file the transfer created leaves no directory it made (panels/<id>/, a script's folder).
+        d, top = target.parent, figures_dir / target.relative_to(figures_dir).parts[0]
+        while text is None and d != top and top in d.parents:
+            try:
+                d.rmdir()
+            except OSError:
+                break
+            d = d.parent
+    return sorted({t.relative_to(figures_dir).parts[0] for t, _ in changes})

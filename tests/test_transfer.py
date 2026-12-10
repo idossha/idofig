@@ -23,7 +23,7 @@ import pytest
 
 from idofig import spec as S
 from idofig import transfer as T
-from idofig.build import build, figure_status
+from idofig.build import build, check, figure_status
 from idofig.cli import main as cli
 from idofig.compose import compose
 from idofig.errors import IdofigError, SpecError
@@ -111,19 +111,24 @@ def test_figure_json_refuses_a_malformed_unplaced_or_draws():
 # ----------------------------------------------------------------------------- panel.remove
 
 
-def test_removing_the_last_panel_drops_the_producer_keeps_every_file_and_re_adding_re_attaches(project):
+def test_removing_the_last_panel_keeps_the_producer_never_runs_it_and_re_adding_re_attaches(project):
     S.update_style(project.panel_dir("fig-1", "a") / "style.json", "main.xlabel", {"fontsize": 9})
+    S.update_figure(project.figure_json("fig-1"), [{"op": "producer.set", "id": "make", "cost": "expensive",
+                                                    "timeout_s": 50}])
     S.update_figure(project.figure_json("fig-1"), [{"op": "panel.remove", "id": "b"},
                                                    {"op": "panel.remove", "id": "a"}])
     doc = _doc(project)
-    assert doc["producers"] == [] and doc["panels"] == []
+    # 0.17 dropped the producer here, and its unplaced, inputs, cost and timeout with it: nothing to re-add to.
+    assert doc["panels"] == [] and doc["producers"] == [
+        {"id": "make", "run": ["python", "figures/fig-1/make.py"], "inputs": ["data/values.json"], "panels": [],
+         "cost": "expensive", "timeout_s": 50, "unplaced": {"b": {"w": 88, "h": 60}, "a": {"w": 88, "h": 60}}}]
     assert (project.figure_dir("fig-1") / "make.py").is_file()
     assert (project.panel_dir("fig-1", "a") / "style.json").is_file()
-    assert build(project).ok
+    rep = build(project)
+    assert rep.ok and rep.runs == []  # nothing placed: it runs for nothing never
+    assert check(project).ok
     S.update_figure(project.figure_json("fig-1"), [
-        {"op": "producer.set", "id": "make", "run": ["python", "figures/fig-1/make.py"],
-         "inputs": ["data/values.json"], "panels": ["a"], "unplaced": {"b": {"w": 88, "h": 60}}},
-        {"op": "panel.add", "id": "a", "place": {"x": 0, "y": 0, "w": 88, "h": 60}},
+        {"op": "panel.add", "id": "a", "place": {"x": 0, "y": 0, "w": 88, "h": 60}, "producer": "make"},
         {"op": "panel.add", "id": "b", "place": {"x": 92, "y": 0, "w": 88, "h": 60}, "producer": "make"}])
     doc = _doc(project)
     assert doc["producers"][0]["panels"] == ["a", "b"] and "unplaced" not in doc["producers"][0]
@@ -314,8 +319,9 @@ def test_the_undo_puts_both_figures_back_in_one_step_and_refuses_after_another_w
     fresh = [dict(u, expect_sha=sha256_file(project.root / u["path"])) for u in stale]  # the caller accepts the loss
     assert T.restore_files(project, fresh) == ["fig-1", "fig-2"]
     assert {f: _files(project.figure_dir(f)) for f in ("fig-1", "fig-2")} == before
-    with pytest.raises(IdofigError, match="only deletes a file a transfer created"):
-        T.restore_files(project, [{"path": "figures/fig-1/evil.py", "text": "x", "expect_sha": None}])
+    assert not project.panel_dir("fig-2", "a").exists()  # no empty panels/a/ is left behind
+    with pytest.raises(IdofigError, match="was used already"):  # one undo, once
+        T.restore_files(project, fresh)
 
 
 def test_serve_and_the_cli_reach_the_same_transfer_and_restore(project):
@@ -331,3 +337,224 @@ def test_serve_and_the_cli_reach_the_same_transfer_and_restore(project):
     assert _doc(project, "fig-2")["panels"] == []
     assert cli(["transfer", "fig-1", "b", "--copy", "--to", "fig-2", "--id", "bee"]) == 0
     assert S.panel_entry(_doc(project, "fig-2"), "bee")["draws"] == "b"
+
+
+# ----------------------------------------------------------------------------- 0.18.0: review of E1
+# Inputs come from a GUI and from agents: each attack below is a request a client can send. Each
+# test failed before its fix (restore deleted figure.json; `..` wrote into the source figure; …).
+
+
+def _undo_of_a_transfer(project):
+    _new_figure(project)
+    return T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")["undo"]
+
+
+def test_restore_takes_only_an_undo_the_engine_issued(project):
+    _undo_of_a_transfer(project)
+    fig = project.figure_json("fig-1")
+    sha = sha256_file(fig)
+    attacks = [
+        [{"path": "figures/fig-1/figure.json", "text": None, "expect_sha": sha}],  # unlink a figure
+        [{"path": "figures/fig-1/panels/zz/style.json", "text": '{"schema": 1, "parts": {}}', "expect_sha": None}],
+        [{"path": "figures/fig-1/make.py", "text": None, "expect_sha": sha256_file(project.figure_dir("fig-1") / "make.py")}],
+    ]
+    for files in attacks:
+        with pytest.raises(IdofigError, match="not an undo this project's idofig issued"):
+            T.restore_files(project, files)
+    assert fig.is_file() and (project.figure_dir("fig-1") / "make.py").is_file()
+    assert not project.panel_dir("fig-1", "zz").exists()
+    # A record on disk is still checked: an undo never deletes a figure.json, whoever wrote the record.
+    forged = attacks[0]
+    T._issue(project, forged)
+    with pytest.raises(IdofigError, match="never deletes a figure.json"):
+        T.restore_files(project, forged)
+    assert fig.is_file()
+
+
+def test_with_figures_at_the_project_root_nothing_outside_a_figure_is_in_reach(tmp_path, monkeypatch):
+    from conftest import make_project
+    from idofig.project import find_project
+
+    root = make_project(tmp_path / "p")
+    (root / "idofig.toml").write_text('journal = "nature"\nfigures = "."\n', encoding="utf-8")
+    (root / "figures").rename(root / "tmp")
+    (root / "tmp" / "fig-1").rename(root / "fig-1")
+    doc = json.loads(read(root / "fig-1" / "figure.json"))
+    doc["producers"][0]["run"] = ["python", "fig-1/make.py"]
+    write(root / "fig-1" / "figure.json", json.dumps(doc))
+    monkeypatch.chdir(root)
+    project = find_project(root)
+    assert project.figures_dir == root.resolve()
+    srv = Server(project, out=io.StringIO())
+    for params in ({"files": [{"path": "idofig.toml", "text": None, "expect_sha": sha256_file(root / "idofig.toml")}]},
+                   {"path": "idofig.toml", "text": None, "expect_sha": sha256_file(root / "idofig.toml")},
+                   {"path": "data/figure.json", "text": "{}", "expect_sha": None},
+                   {"path": "fig-1/figure.json", "text": None, "expect_sha": sha256_file(root / "fig-1" / "figure.json")}):
+        srv.out = io.StringIO()
+        srv.dispatch({"jsonrpc": "2.0", "id": 1, "method": "restore", "params": params})
+        assert "error" in json.loads(srv.out.getvalue().splitlines()[-1]), params
+    assert (root / "idofig.toml").is_file() and (root / "fig-1" / "figure.json").is_file()
+    assert not (root / "data" / "figure.json").exists()
+
+
+def test_a_run_path_with_dotdot_or_absolute_copies_into_the_destination_and_a_symlink_out_is_refused(project, tmp_path):
+    build(project)
+    _new_figure(project)
+    S.update_figure(project.figure_json("fig-1"), [{"op": "producer.set", "id": "make",
+                                                    "run": ["python", "figures/fig-1/../fig-1/make.py"]}])
+    res = T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")
+    assert res["script"] == "figures/fig-2/make.py"  # was figures/fig-1/make-2.py: written into the source
+    assert not (project.figure_dir("fig-1") / "make-2.py").exists()
+    S.update_figure(project.figure_json("fig-1"), [{"op": "producer.set", "id": "make",
+                                                    "run": ["python", str(project.root / "figures/fig-1/make.py")]}])
+    res = T.transfer_panel(project, "fig-1", "b", mode="copy", to="fig-2")  # was a bare ValueError
+    assert res["script"].startswith("figures/fig-2/")
+    # A script in a sub-folder, into a figure whose sub-folder of that name links outside the project.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    write(project.figure_dir("fig-1") / "src" / "make.py", PRODUCER.format(panels=("a", "b")))
+    S.update_figure(project.figure_json("fig-1"), [{"op": "producer.set", "id": "make",
+                                                    "run": ["python", "figures/fig-1/src/make.py"]}])
+    _new_figure(project, "fig-3")
+    (project.figure_dir("fig-3") / "src").symlink_to(outside)
+    with pytest.raises(IdofigError, match="writes nothing outside the figure"):
+        T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-3")
+    assert list(outside.iterdir()) == []
+
+
+def test_an_image_path_that_climbs_out_of_its_figure_is_shared_never_copied_from_outside(project, tmp_path):
+    (project.root / "results").mkdir()
+    write(project.root / "results" / "s.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"/>')
+    S.update_figure(project.figure_json("fig-1"), [{"op": "panel.add", "id": "img", "image": "figures/fig-1/../../results/s.svg",
+                                                    "place": {"x": 0, "y": 70, "w": 20, "h": 10}}])
+    _new_figure(project)
+    res = T.transfer_panel(project, "fig-1", "img", mode="copy", to="fig-2")
+    assert res["created"] == []  # lexically "inside figures/fig-1/", really in results/: shared, as it was
+    assert S.panel_entry(_doc(project, "fig-2"), "img")["image"] == "figures/fig-1/../../results/s.svg"
+
+
+def test_staleness_sees_draws_and_unplaced(project):
+    write(project.figure_dir("fig-1") / "make.py", PRODUCER.format(panels=("a", "b", "c")))
+    S.update_figure(project.figure_json("fig-1"), [{"op": "producer.set", "id": "make", "unplaced": {"c": {"w": 88, "h": 60}}}])
+    assert build(project).ok
+    assert _states(project, "fig-1") == {"a": "fresh", "b": "fresh"}
+    S.update_figure(project.figure_json("fig-1"), [{"op": "panel.remove", "id": "a"}])
+    S.update_figure(project.figure_json("fig-1"), [{"op": "panel.add", "id": "a", "producer": "make", "draws": "c",
+                                                    "place": {"x": 0, "y": 0, "w": 88, "h": 60}}])
+    st = {p.id: p for p in figure_status(project, "fig-1").panels}
+    assert st["a"].state == "stale"  # was fresh, showing the old drawing of "a"
+    assert "now draws its script's 'c'" in st["a"].reasons
+    assert "the producer's unplaced panels changed" in st["a"].reasons
+    assert build(project).ok
+    man = json.loads(read(project.panel_dir("fig-1", "a") / "manifest.json"))
+    assert man["parts"]["main.title"]["props"]["text"] == "panel c"
+    S.update_figure(project.figure_json("fig-1"), [{"op": "producer.set", "id": "make", "unplaced": {"a": {"w": 50, "h": 60}}}])
+    assert _states(project, "fig-1") == {"a": "stale", "b": "stale"}
+
+
+def test_a_width_change_scales_unplaced_sizes_with_the_placed_panels(project):
+    from idofig import journals as J
+
+    S.update_figure(project.figure_json("fig-1"), [{"op": "panel.remove", "id": "b"}])
+    journal = J.load("nature")
+    r = J.width_mm(journal, {"preset": "single"}) / J.width_mm(journal, {"preset": "double"})
+    S.update_figure(project.figure_json("fig-1"), [{"op": "width", "preset": "single"}],
+                    width_of=lambda d: J.width_mm(journal, d["width"]))
+    doc = _doc(project)
+    assert doc["panels"][0]["place"]["w"] == round(88 * r, 3)
+    assert doc["producers"][0]["unplaced"] == {"b": {"w": round(88 * r, 3), "h": 60}}  # was 88: stale
+
+
+def test_a_direct_run_two_producers_share_says_which_to_name(project):
+    S.update_figure(project.figure_json("fig-1"), [
+        {"op": "panel.remove", "id": "b"},
+        {"op": "panel.add", "id": "b2", "draws": "b", "place": {"x": 92, "y": 0, "w": 88, "h": 60}},
+        {"op": "producer.set", "id": "other", "run": ["python", "figures/fig-1/make.py"], "panels": ["b2"],
+         "unplaced": {"a": {"w": 88, "h": 60}}}])
+    env = {k: v for k, v in os.environ.items() if k not in {"MPLBACKEND", "IDOFIG_PRODUCER"}}
+    run = subprocess.run([sys.executable, "figures/fig-1/make.py"], cwd=project.root, env=env, capture_output=True, text=True)
+    assert run.returncode != 0
+    assert "producers make, other of fig-1 all run figures/fig-1/make.py" in run.stderr
+    assert "IDOFIG_PRODUCER=<id>" in run.stderr
+    assert build(project).ok  # build names each producer
+
+
+GOOD_ROOT = "from pathlib import Path\nROOT = Path(__file__).resolve().parents[2]\n"
+
+
+@pytest.mark.parametrize("prefix, message", [
+    ('from pathlib import Path\nX = (Path(__file__).parent / "data.csv")\n', "reads from its own directory"),
+    ("import os\nHERE = os.path.dirname(__file__)\n", "uses __file__ in a way idofig cannot follow"),
+    ("import sys\nHERE = sys.argv[0]\n", r"reads sys\.argv\[0\]"),
+    ('FID = "x"\nfigure = FID\n', "names its figure"),
+    ('KW = {}\nimport idofig\nidofig.panels(**KW) if False else None\n', "names its figure"),
+    ('WHERE = "fig-1"\n', "names its figure"),
+    ("import helpers\n", "module helpers"),
+    ("from . import helpers\n", r"reads module \. beside it"),
+])
+def test_a_script_reading_beside_itself_is_refused_without_a_build(project, prefix, message):
+    write(project.figure_dir("fig-1") / "helpers.py", "X = 1\n")
+    write(project.figure_dir("fig-1") / "make.py", prefix + PRODUCER.format(panels=("a", "b")))
+    _new_figure(project)
+    assert not (project.figure_dir("fig-1") / "figure.lock.json").exists()  # never built: no lock to read
+    with pytest.raises(IdofigError, match=message):
+        T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")
+    assert sorted(_files(project.figure_dir("fig-2"))) == ["figure.json"]
+
+
+def test_a_script_that_reaches_the_project_root_from_its_file_travels(project):
+    write(project.figure_dir("fig-1") / "make.py", GOOD_ROOT + PRODUCER.format(panels=("a", "b")))
+    _new_figure(project)
+    assert T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")["script"] == "figures/fig-2/make.py"
+
+
+def test_what_a_removed_panel_left_blocks_its_id(project):
+    _new_figure(project, panels=("a",))
+    assert build(project).ok
+    S.update_figure(project.figure_json("fig-2"), [{"op": "panel.remove", "id": "a"}])
+    assert (project.panel_dir("fig-2", "a") / "panel.svg").is_file()  # kept, and its lock entry
+    res = T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")
+    assert res["id"] == "a-2"  # was "a": it could read fresh with the old drawing
+    with pytest.raises(IdofigError, match="keeps files of a removed one"):
+        T.transfer_panel(project, "fig-1", "b", mode="copy", to="fig-2", new_id="a")
+
+
+def test_a_compose_that_fails_after_the_files_are_written_still_answers_with_the_undo(project, monkeypatch):
+    import idofig.serve as serve_mod
+
+    _new_figure(project)
+    real = serve_mod.compose
+
+    def failing(proj, fid, write=True):
+        if fid == "fig-2":
+            raise IdofigError("cannot compose fig-2")
+        return real(proj, fid, write=write)
+
+    monkeypatch.setattr(serve_mod, "compose", failing)
+    srv = Server(project, out=io.StringIO())
+    srv.dispatch({"jsonrpc": "2.0", "id": 1, "method": "transfer_panel",
+                  "params": {"figure": "fig-1", "panel": "a", "mode": "copy", "to": "fig-2"}})
+    reply = json.loads(srv.out.getvalue().splitlines()[-1])["result"]
+    assert reply["compose"]["fig-2"] == {"error": "cannot compose fig-2"} and reply["undo"]
+    assert "svg" in reply["compose"]["fig-1"] or reply["compose"]["fig-1"]
+
+
+def test_a_second_panel_of_one_script_joins_the_copy_already_there(project):
+    build(project)
+    a_svg, b_svg = _svg(project, "fig-1", "a"), _svg(project, "fig-1", "b")
+    _new_figure(project)
+    first = T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")
+    second = T.transfer_panel(project, "fig-1", "b", mode="copy", to="fig-2", place={"x": 92})
+    assert second["created"] == [] and (second["producer"], second["script"]) == (first["producer"], first["script"])
+    two = _doc(project, "fig-2")
+    assert len(two["producers"]) == 1 and two["producers"][0]["panels"] == ["a", "b"]
+    assert "unplaced" not in two["producers"][0]
+    rep = build(project)
+    assert rep.ok and [r.panels for r in rep.runs] == [["a", "b"]]  # one run draws both
+    assert (_svg(project, "fig-2", "a"), _svg(project, "fig-2", "b")) == (a_svg, b_svg)
+    # A changed copy is no twin: the next carries its own script.
+    S.update_figure(project.figure_json("fig-2"), [{"op": "panel.remove", "id": "b"}])
+    with open(project.figure_dir("fig-2") / "make.py", "a", encoding="utf-8") as fh:
+        fh.write("# edited\n")
+    third = T.transfer_panel(project, "fig-1", "b", mode="copy", to="fig-2", new_id="b3")
+    assert third["script"] == "figures/fig-2/make-2.py"

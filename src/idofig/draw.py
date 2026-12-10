@@ -225,6 +225,14 @@ def _producer(ctx: Context) -> dict | None:
     except ValueError:
         return None
     hits = [p for p in producers if srel in p.get("run", [])]
+    if len(hits) > 1 and any(p.get("unplaced") or any("draws" in (S.panel_entry(ctx.figure, q) or {})
+                                                      for q in p.get("panels", [])) for p in hits):
+        # Which producer's names apply decides what is saved where: guessed, a run drew into the
+        # wrong panel, or failed later on a name only the other producer knows.
+        ids = ", ".join(p["id"] for p in hits)
+        raise ContextError(f"producers {ids} of {ctx.figure_id} all run {srel}, and their panels draw other names "
+                           f"(draws) or leave some unplaced: say which this run is — IDOFIG_PRODUCER=<id> python "
+                           f"{srel}, or `idofig build {ctx.figure_id}`")
     return hits[0] if len(hits) == 1 else None
 
 

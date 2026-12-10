@@ -183,7 +183,10 @@ def _journal_sha(project: Project, doc: dict) -> str:
 
 
 def _shared(producer: dict, files: dict, journal_sha: str) -> str:
-    return sha256_json({"run": producer.get("run"), "files": files, "journal": journal_sha})
+    # `unplaced` (0.18.0) only when there is one, so a lock written before reads as it did: the
+    # sizes a script draws its discarded panels at reach every panel it lays out from them.
+    un = {"unplaced": producer["unplaced"]} if producer.get("unplaced") else {}
+    return sha256_json({"run": producer.get("run"), "files": files, "journal": journal_sha, **un})
 
 
 def _panel_own(project: Project, fid: str, doc: dict, pid: str) -> dict:
@@ -192,6 +195,9 @@ def _panel_own(project: Project, fid: str, doc: dict, pid: str) -> dict:
     return {
         "size": [round(float(place.get("w", 0)), 3), round(float(place.get("h", 0)), 3)],
         "style": sha256_file(project.panel_dir(fid, pid) / "style.json"),
+        # which of its script's panels it is (0.18.0; only when not its own id): removed and added
+        # back under one id drawing another name, a panel read fresh with the old drawing
+        **({"draws": entry["draws"]} if "draws" in entry else {}),
     }
 
 
@@ -351,6 +357,8 @@ def figure_status(project: Project, fid: str) -> FigureStatus:
                         why.insert(0, "the producer's command changed")
                     if lock["producers"].get(pr["id"], {}).get("journal") != journal_sha:
                         why.insert(0, "the journal preset changed")
+                    if lock["producers"].get(pr["id"], {}).get("unplaced") != pr.get("unplaced"):
+                        why.insert(0, "the producer's unplaced panels changed")
                     ps.reasons.extend(why or ["built from older inputs than the rest of its producer"])
                 own = _panel_own(project, fid, doc, pid)
                 if own["size"] != entry.get("size"):
@@ -359,6 +367,9 @@ def figure_status(project: Project, fid: str) -> FigureStatus:
                 if own["style"] != entry.get("style"):
                     ps.state = "stale"
                     ps.reasons.append("style.json changed")
+                if own.get("draws") != entry.get("draws"):
+                    ps.state = "stale"
+                    ps.reasons.append(f"now draws its script's {own.get('draws', pid)!r}")
                 if svg_sha != entry.get("svg"):
                     ps.state = "stale"
                     ps.reasons.append("panel.svg was changed outside idofig")
@@ -556,6 +567,7 @@ def _record_build(project: Project, fid: str, doc: dict, producer: dict, panels:
         "journal": journal_sha,
         "discovered": discovered,
         "built_with": versions,
+        **({"unplaced": producer["unplaced"]} if producer.get("unplaced") else {}),
     }
     shared = _shared(producer, files, journal_sha)
     for pid in panels:
@@ -570,6 +582,7 @@ def _record_build(project: Project, fid: str, doc: dict, producer: dict, panels:
             "shared": shared,
             "size": own["size"],
             "style": own["style"],
+            **({"draws": own["draws"]} if "draws" in own else {}),
             "svg": sha256_file(pdir / "panel.svg"),
             "manifest": sha256_file(pdir / "manifest.json"),
             # What drew it and what built it (see RENDER): recorded as the builder's, the 0.2.2
@@ -884,6 +897,8 @@ def check(project: Project, figure_ids: list[str] | None = None, *, run: bool = 
         rep.warnings.extend(w)
         if run:
             for producer in doc.get("producers", []):
+                if not producer["panels"]:  # all its panels removed: nothing to draw, nothing to compare
+                    continue
                 staging = project.state_dir / "staging" / f"check-{fid}-{producer['id']}-{uuid.uuid4().hex[:8]}"
                 try:
                     res = run_producer(project, fid, doc, producer, list(producer["panels"]), staging=staging,

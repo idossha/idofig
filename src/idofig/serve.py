@@ -26,8 +26,9 @@ restore       {path, text, expect_sha}  → restores a file for undo, only if un
                                           {restored, sha, previous, compose}: previous is the
                                           text it replaced (for redo)
                                           With files ([{path, text, expect_sha}], a transfer's
-                                          undo): every file as one step, all or nothing →
-                                          {restored, compose: {figure: …}}
+                                          undo, sent whole: only an undo the engine issued and
+                                          has not used is taken): every file as one step, all or
+                                          nothing → {restored, compose: {figure: …}}
 new_figure    {figure, width?, extra?}  → {path}
 add_panel     {figure, panel, template?, script?, image?, place?, letter?, mesh?}
                                         → {figure, panel, script, created} (image: a project
@@ -37,7 +38,8 @@ transfer_panel {figure, panel, mode: move|copy, to?, id?, place?}
                                         → {figure, to, mode, panel, id, producer, script, source,
                                           created, undo, detached_annotations, compose}: to omitted
                                           copies within the figure (a duplicate); a piece takes its
-                                          source along, hidden (source: its id there)
+                                          source along, hidden (source: its id there); a figure
+                                          that fails to compose is {error} in compose
 check         {figures?, run?}          → CI's verdict: fresh, reproducible, within the journal's rules
 parts         {figure, panel}           → the panel's manifest parts
 locate        {figure, panel, part}     → candidate code lines that make the part
@@ -374,8 +376,15 @@ class Server:
         if path is None:
             raise IdofigError("restore needs path, text and expect_sha (or files)")
         target = (self.project.root / path).resolve()
-        if self.project.figures_dir not in target.parents or target.name not in {"figure.json", "style.json"}:
+        figs = self.project.figures_dir.resolve()
+        # Exactly figures/<id>/figure.json or figures/<id>/panels/<id>/style.json: with figures_dir the
+        # project root, any figure.json or style.json in the project was in reach. A figure.json is
+        # never deleted (no edit an undo reverses creates one).
+        where = target.relative_to(figs).parts if figs in target.parents else ()
+        if not (where[1:] == ("figure.json",) or (len(where) == 4 and where[1] == "panels" and where[3] == "style.json")):
             raise IdofigError(f"{path} is not a figure.json or style.json of this project")
+        if text is None and target.name == "figure.json":
+            raise IdofigError(f"{path}: restore never deletes a figure.json")
         current = sha256_file(target)
         if current != expect_sha:
             raise IdofigError(f"{path} changed since this edit (someone else wrote it); undo would overwrite that")
@@ -413,8 +422,14 @@ class Server:
     def m_transfer_panel(self, rid, figure, panel, mode, to=None, id=None, place=None):
         """Move or copy a panel to another figure, or copy it within its own (a duplicate)."""
         result = transfer_panel(self.project, figure, panel, mode=mode, to=to, new_id=id, place=place)
-        result["compose"] = {fid: compose(self.project, fid, write=True).to_json()
-                             for fid in dict.fromkeys([result["to"], figure])}
+        result["compose"] = {}
+        for fid in dict.fromkeys([result["to"], figure]):
+            # The files are written: a compose that fails is reported in the answer, which still
+            # carries `undo`. Raised, the client saw a failed transfer that had happened, with no undo.
+            try:
+                result["compose"][fid] = compose(self.project, fid, write=True).to_json()
+            except IdofigError as exc:
+                result["compose"][fid] = {"error": str(exc)}
         return result
 
     def m_check(self, rid, figures=None, run=True):
