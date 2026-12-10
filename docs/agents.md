@@ -87,7 +87,9 @@ box); set a surface's starting `view=` in the script and turn it later in style.
 ## Loop
 
 Discover the running engine's properties with `idofig rpc props '{}'`; its role and type
-validation determines which edits work. Authors choose the figure's content and presentation;
+validation determines which edits work. Pick a `cmap` from `idofig colormaps` (≥ 0.25: every
+palette and colormap the project's matplotlib has, with its colours and family); a name it does not
+list is reported invalid at the build and not applied. Authors choose the figure's content and presentation;
 use the same operations for canvas and AI edits so both rebuild from the same source files.
 
 `idofig parts <fig> <panel>` names what you can address → edit the right file (table) →

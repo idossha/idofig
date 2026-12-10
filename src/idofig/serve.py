@@ -52,6 +52,8 @@ journal                                 → the project's journal preset (resolv
 journals                                → bundled journal presets
 props                                   → the style property table, per part kind
 validate_style {kind, props, group?, role?}  → the problems with setting props on a part of kind ([]: valid)
+colormaps                               → {matplotlib, stops, reversed_suffix, palettes, colormaps}: the palettes and
+                                          colormaps the project's matplotlib has (computed once, in a child Python)
 warm_start    {figure, producers?, retry?} → {figure, producers: {id: starting|ready|"not warm: …"},
                                           refused: {id: {code, reason, retryable?}}}: keeps each producer's live
                                           figures in a worker (events warm.ready / warm.failed /
@@ -102,6 +104,7 @@ class Server:
         self.cancel_flag = threading.Event()
         self.running = True
         self.warm = Warm(project, self.notify, self.reply, self._confirm)
+        self.colormaps: dict | None = None  # the `colormaps` answer, kept for the server's life
 
     # -- transport
     def send(self, obj: dict) -> None:
@@ -609,6 +612,13 @@ class Server:
 
     def m_validate_style(self, rid, kind, props, group=False, role=None):
         return P.validate(kind, props, group=group, role=role)
+
+    def m_colormaps(self, rid):
+        from .colormaps import answer
+
+        if self.colormaps is None:  # a refusal is not kept: matplotlib may be installed later
+            self.colormaps = answer()
+        return self.colormaps
 
     def m_shutdown(self, rid):
         self.running = False

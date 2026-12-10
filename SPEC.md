@@ -666,7 +666,10 @@ geometry properties described below. Other properties by part kind:
 | spine | visible, linewidth, color |
 | legend | visible, loc, frameon, fontsize, title, ncols, order (0.18.0), dx_mm, dy_mm, scale, rotate |
 
-`text` and `title` apply only to single parts. Overrides are applied with matplotlib
+`text` and `title` apply only to single parts. A `cmap` is any name matplotlib's registry has
+(`idofig colormaps` lists them with their colours); the name is free text when written, since
+writing never imports matplotlib, and one the producer's matplotlib lacks is **invalid** at the draw
+(0.25.0: 0.24 and older failed the whole panel's build with matplotlib's traceback). Overrides are applied with matplotlib
 setters before layout, so they reflow the panel. Restyling a series restyles its legend key.
 An entry that matches nothing is **detached**; an invalid property is **ignored** — both
 are reported in the manifest and by `status`/`check`, and neither is ever removed. A number
@@ -1850,6 +1853,7 @@ once, through the same code, and prints `{result}` or `{error}`. Every method
 | `journals` | | the bundled journal presets |
 | `props` | | the style property table, per part kind, the properties refused by part role, and (0.18.0) `panel`: style.json's panel-wide keys |
 | `validate_style` | `kind, props, group?, role?` | problems with setting `props` on a part of `kind` (and the manifest's `role`; empty: valid) |
+| `colormaps` | | 0.25.0: the colour palettes and colormaps the project's matplotlib has; see *Colormaps and palettes* below. Also `idofig colormaps` (prints the same answer) |
 | `shutdown` | | stops the server |
 
 **Pieces in the answers (0.17.0).** The compose result (from `compose`, `update_figure`, `restore`,
@@ -1884,6 +1888,36 @@ what `implode` dropped, a kept reserved piece id renamed — one sentence each, 
 A failed method answers an error with `data.type`, and `data.problems` when a file
 would be invalid, and `data.changed` when an undo's files changed since (0.20.0), and `data.reason`
 (`used` | `expired` | `unknown`) when an undo cannot be taken (0.22.0).
+
+**Colormaps and palettes (0.25.0).** `colormaps` answers what the project's matplotlib registers, so an
+editor draws swatches and gradient previews without its own copy of matplotlib's tables:
+
+```json
+{"matplotlib": "3.11.2", "stops": 16, "reversed_suffix": "_r",
+ "palettes": [{"name": "default", "colors": ["#1f77b4", "#ff7f0e", "…"]}, {"name": "tab10", "colors": ["…"]}, "…"],
+ "colormaps": [{"name": "viridis", "family": "uniform", "stops": ["#440154", "#481a6c", "…"]}, "…"]}
+```
+
+* `palettes`: discrete colour sets, colours in order. First `default`, the colour cycle a producer starts
+  with (`axes.prop_cycle` after idofig's rc setup, which sets none of its own); then every entry of
+  matplotlib's `color_sequences` registry, in its order (tab10 … tab20c, Pastel1, …, Set3, and what else
+  the installed version has, e.g. okabe_ito, petroff10).
+* `colormaps`: every registered colormap but the `_r` ones, each sampled at `stops` (16) evenly spaced
+  positions, `colormap(i / 15)` for i = 0 … 15, as `#rrggbb` (alpha dropped). `family` is `uniform`,
+  `sequential`, `diverging`, `cyclic`, `qualitative` or `other`, from matplotlib's documented categories
+  (`colormaps.FAMILIES`, the one table; its "Miscellaneous" and anything registered but not listed is
+  `other` — never guessed from a name). Order: that family order, matplotlib's documented order within a
+  family, `other` alphabetically. Qualitative maps appear here too, sampled like the rest, since a `cmap`
+  may name one.
+* `reversed_suffix`: `"_r"` when every listed name also exists reversed as `<name>_r` (true of every
+  matplotlib idofig supports), else `null`.
+
+Every colour is `#rrggbb` in lower case. The same matplotlib gives the same bytes. The answer is computed
+by running `python -m idofig.colormaps` under the server's own Python (the one a `python` producer runs
+under) — the server never imports matplotlib — and kept for the server's life: the first call takes
+the child's start (about 0.4 s), later ones are instant. When that Python cannot import matplotlib the
+call is refused with `data.reason` `no-matplotlib` (any other failure: `error`), and nothing is kept,
+so a later call tries again.
 
 **Why `restore` refuses, as codes (0.23.0).** Every refusal of `restore` — one file or `files` — carries
 `data.reason`, one of these (`transfer.RESTORE_REASONS`); **the code is the contract**, the message may be

@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Callable
 
+import matplotlib
 import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.collections import PathCollection
@@ -381,6 +382,9 @@ def late_problem(artist: Any, kind: str, key: str, value: Any, entry: dict | Non
     """Why a value valid on its own does not fit the part as the script drew it (known only at
     the draw), or None: reported as invalid, kept in the file, applied to nothing. ``entry`` is
     the rest of the style entry being applied (a limit's other bound may be in it)."""
+    if key == "cmap" and isinstance(value, str) and value not in matplotlib.colormaps:
+        # Until 0.25 set_cmap raised here and the whole panel failed to build, traceback and all.
+        return f"{value!r} is not a colormap matplotlib {matplotlib.__version__} has (`idofig colormaps` lists them)"
     if kind == "legend" and key == "order":
         n = len(_legend_entries(artist))
         if sorted(_order(value)) != list(range(n)):

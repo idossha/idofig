@@ -4,6 +4,23 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.25.0] — unreleased
+
+### Added
+
+- **An editor can show colour swatches and colormap gradients without its own copy of matplotlib's
+  tables.** `idofig colormaps` (and the server's `colormaps` call) lists every palette and colormap the
+  project's matplotlib has: each palette's colours in order, starting with the default colour cycle, and
+  each colormap as 16 colours with its family (uniform, sequential, diverging, cyclic, qualitative,
+  other). The server works it out once, in about half a second, and answers instantly after that. Nothing
+  about drawing changed: built panels stay fresh.
+
+### Fixed
+
+- **A misspelt colormap no longer fails the whole panel.** A `cmap` in style.json that matplotlib does not
+  have is now reported as an invalid override, kept in the file and not applied, like any other invalid
+  value; until now the panel's build failed with matplotlib's traceback.
+
 ## [0.24.1] — unreleased
 
 ### Fixed

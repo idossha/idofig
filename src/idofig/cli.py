@@ -331,6 +331,13 @@ def cmd_journals(args) -> int:
     return 0
 
 
+def cmd_colormaps(args) -> int:
+    from .colormaps import answer
+
+    print(json.dumps(answer(), ensure_ascii=False))
+    return 0
+
+
 def cmd_serve(args) -> int:
     from .serve import main
 
@@ -463,6 +470,10 @@ def parser() -> argparse.ArgumentParser:
     p = sub.add_parser("journals", help="list the bundled journal presets")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_journals)
+
+    p = sub.add_parser("colormaps", help="the colour palettes and colormaps this matplotlib has, as JSON "
+                       "(swatches and 16-stop gradients)")
+    p.set_defaults(fn=cmd_colormaps)
 
     p = sub.add_parser("docs", help="where this idofig's docs for agents are (agents.md, producers.md, SPEC.md …)")
     p.add_argument("name", nargs="?", choices=["agents", "producers", "spec", "readme", "changelog"],

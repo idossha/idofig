@@ -74,6 +74,7 @@ All under `src/idofig/`.
 | `project.py` | where a project is, where its figures live, and which journal it is written for |
 | `journals.py`, `journals/` | journal figure presets (column widths, font floors, line weights, panel-label style); one JSON per bundled journal, copied from SUNA's sourced profiles |
 | `serve.py`, `cli.py` | JSON-RPC server for apps; the command line |
+| `colormaps.py` | the `colormaps` query (0.25.0): palettes and 16-stop colormaps from the project's matplotlib, computed in a child Python (`python -m idofig.colormaps`) so the server stays stdlib; `FAMILIES` is the one family table |
 | `locate.py`, `scaffold.py` | "where is this part made"; `init`, `new` and `add-panel` |
 | `templates/` | the producer scripts `add-panel --template` copies: bar, line, scatter, heatmap, blank, mesh (`--mesh`), topomap |
 | `fonts/` | the bundled Liberation Sans faces and their licence (`OFL.txt`) |
