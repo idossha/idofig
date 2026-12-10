@@ -11,6 +11,7 @@ Producers run from the project root with::
     IDOFIG_FIGURE      the figure id
     IDOFIG_OUTPUT_DIR  a private staging directory; nothing is published until the run succeeds
     IDOFIG_ONLY        the panels wanted, when only some are stale
+    IDOFIG_PRODUCER    the producer running (its `draws` names and `unplaced` panels apply)
 
 A failed run leaves every published file exactly as it was.
 """
@@ -434,6 +435,7 @@ def run_producer(project: Project, fid: str, doc: dict, producer: dict, panels: 
         "IDOFIG_ROOT": str(project.root),
         "IDOFIG_FIGURE": fid,
         "IDOFIG_OUTPUT_DIR": str(staging),
+        "IDOFIG_PRODUCER": producer["id"],  # which producer's names and unplaced panels apply (0.16.0)
         "MPLBACKEND": "Agg",
         "PYTHONHASHSEED": "0",
         "PYTHONUNBUFFERED": "1",

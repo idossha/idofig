@@ -1,4 +1,4 @@
-"""figure.json (schema 2, 3 or 4) and style.json (schema 1 or 2): validation, loading, and edits.
+"""figure.json (schema 2, 3, 4 or 5) and style.json (schema 1 or 2): validation, loading, and edits.
 
 Both files are sources of truth that people, agents and the canvas edit. Every write
 re-reads the file from disk, applies the change to that fresh copy, validates the
@@ -81,8 +81,12 @@ def validate_anchor(a: Any, where: str, panel_ids: set[str]) -> list[str]:
         if not _is_pair(a["offset"]):
             p.append(f"{where}.offset must be [dx_mm, dy_mm]")
     if "panel" in a:
-        if not _one_of(a["panel"], panel_ids):
-            p.append(f"{where}.panel {a['panel']!r} is not a panel of this figure")
+        # A panel the figure no longer has (removed, moved to another figure) detaches the
+        # annotation at compose, kept and reported (0.16.0): refused here, removing a panel that
+        # an arrow pointed at was refused whole. A new or edited anchor is still held to the
+        # figure's panels (`_check_new_anchors`), so a typo stays loud.
+        if not _id_ok(a["panel"]):
+            p.append(f"{where}.panel must be a panel id")
         if "part" in a:
             if not isinstance(a["part"], str) or not a["part"]:
                 p.append(f"{where}.part must be a part name")
@@ -177,8 +181,8 @@ def validate_figure(doc: Any, *, expected_id: str | None = None) -> list[str]:
     # Any schema is read whatever the keys (a 0.3 development build wrote the 0.3 keys under
     # 2, and so does a hand edit); a write gives the file the one it needs (figure_schema), and
     # compose warns about a number lower than it needs until then.
-    if doc.get("schema") not in (2, 3, 4):
-        p.append(f"schema must be 2, 3 or 4 (found {doc.get('schema')!r})")
+    if doc.get("schema") not in (2, 3, 4, 5):
+        p.append(f"schema must be 2, 3, 4 or 5 (found {doc.get('schema')!r})")
     fid = doc.get("id")
     if not _id_ok(fid):
         p.append("id must be a figure id (lowercase letters, digits, - _ .)")
@@ -225,6 +229,7 @@ def validate_figure(doc: Any, *, expected_id: str | None = None) -> list[str]:
     panels = doc.get("panels", [])
     panel_ids: set[str] = set()
     image_panels: set[str] = set()
+    draws: dict[str, str] = {}  # panel id → the name its producer's script asks idofig.panels() for
     if not isinstance(panels, list):
         p.append("panels must be a list")
         panels = []
@@ -256,6 +261,13 @@ def validate_figure(doc: Any, *, expected_id: str | None = None) -> list[str]:
                 p.append(f"{where}.image must be a project-relative path")
             elif _id_ok(pid):
                 image_panels.add(pid)
+        if "draws" in pn:
+            if not _id_ok(pn["draws"]):
+                p.append(f"{where}.draws must be the panel id its script asks for")
+            elif "image" in pn:
+                p.append(f"{where}.draws is for a drawn panel, not an image panel")
+        if _id_ok(pid):
+            draws[pid] = pn["draws"] if _id_ok(pn.get("draws")) else pid
 
     producers = doc.get("producers", [])
     owner: dict[str, str] = {}
@@ -298,6 +310,26 @@ def validate_figure(doc: Any, *, expected_id: str | None = None) -> list[str]:
                 p.append(f"panel {x!r} is drawn by two producers ({owner[x]!r} and {prid!r})")
             else:
                 owner[x] = str(prid)
+        names: dict[str, str] = {}  # what the script asks for → the panel it is
+        for x in outs:
+            n = draws.get(x)
+            if n is not None and n in names:
+                p.append(f"{where}: panels {names[n]!r} and {x!r} both draw {n!r}")
+            elif n is not None:
+                names[n] = x
+        if "unplaced" in pr:
+            un = pr["unplaced"]
+            if not isinstance(un, dict):
+                p.append(f"{where}.unplaced must map a panel id the script draws to its size {{w, h}} in mm")
+                un = {}
+            for n, size in un.items():
+                if not _id_ok(n):
+                    p.append(f"{where}.unplaced {n!r} must be a panel id")
+                elif n in names:
+                    p.append(f"{where}.unplaced {n!r} is also drawn as panel {names[n]!r}")
+                if not (isinstance(size, dict) and set(size) == {"w", "h"}
+                        and all(_is_num(size[k]) and size[k] > 0 for k in ("w", "h"))):
+                    p.append(f"{where}.unplaced[{n!r}] must be {{w, h}} in mm, both positive")
         if not _one_of(pr.get("cost", "cheap"), {"cheap", "expensive"}):
             p.append(f"{where}.cost must be cheap or expensive")
         if "timeout_s" in pr and not (_is_num(pr["timeout_s"]) and pr["timeout_s"] > 0):
@@ -317,6 +349,14 @@ def validate_figure(doc: Any, *, expected_id: str | None = None) -> list[str]:
     return p
 
 
+def uses_schema_5(doc: dict) -> bool:
+    """A panel drawn under another name (`draws`) or a producer's `unplaced` panels (0.16.0): an
+    idofig older than 0.16 checks neither key, so its producer asked figure.json for a panel it
+    has not got and every build of the figure failed."""
+    return (any(isinstance(pn, dict) and "draws" in pn for pn in doc.get("panels", []))
+            or any(isinstance(pr, dict) and pr.get("unplaced") for pr in doc.get("producers", [])))
+
+
 def figure_schema(doc: dict) -> int:
     """The schema a figure.json is written with: 3 when it uses a key an idofig older than 0.3
     would ignore without a word (a panel's `letter_offset_mm`, `letters.color`; 0.4's
@@ -324,7 +364,10 @@ def figure_schema(doc: dict) -> int:
     2, two 0.2.2 servers left running redrew five figures' letters at the figure-wide place, in
     black, and called them fresh; 0.2.x refuses a 3. A key like those goes on this list.
     4 (0.15.0) when an annotation has bend points (`via`): 0.3–0.14 check no annotation key they
-    do not know and would draw the arrow straight, calling figure.svg fresh; they refuse a 4."""
+    do not know and would draw the arrow straight, calling figure.svg fresh; they refuse a 4.
+    5 (0.16.0) when a panel has `draws` or a producer `unplaced` (`uses_schema_5`)."""
+    if uses_schema_5(doc):
+        return 5
     if any(isinstance(a, dict) and a.get("via") for a in doc.get("annotations", [])):
         return 4
     uses_3 = ("color" in doc.get("letters", {}) or "fit_margin_mm" in doc
@@ -402,9 +445,10 @@ def apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | No
 OP_FIELDS: dict[str, set[str]] = {
     "place": {"panel", "x", "y", "w", "h"},
     "letter": {"panel", "letter", "offset_mm"},
-    "panel.add": {"id", "letter", "place", "image"},
+    "panel.add": {"id", "letter", "place", "image", "draws", "producer"},
     "panel.remove": {"id"},
-    "producer.set": {"id", "run", "inputs", "panels", "cost", "timeout_s"},
+    "panel.order": {"panel", "to"},
+    "producer.set": {"id", "run", "inputs", "panels", "cost", "timeout_s", "unplaced"},
     "producer.remove": {"id"},
     "annotation.add": {"annotation"},
     "annotation.update": {"id", "patch"},
@@ -446,6 +490,19 @@ def _scale_layout(doc: dict, r: float) -> None:
                 anchor["x"] = round(float(anchor["x"]) * r, 3)
 
 
+def _check_new_anchors(doc: dict, annotation: Any) -> None:
+    """An anchor an edit writes names a panel the figure has: a kept anchor to a removed panel is
+    detached (validate_anchor), but a new one to no panel is a typo, refused."""
+    if not isinstance(annotation, dict):
+        return
+    ids = {p.get("id") for p in doc.get("panels", []) if isinstance(p, dict)}
+    via = annotation.get("via")
+    for a in [annotation.get(k) for k in ("at", "from", "to")] + (via if isinstance(via, list) else []):
+        if isinstance(a, dict) and isinstance(a.get("panel"), str) and a["panel"] not in ids:
+            raise SpecError("figure.json", [f"an anchor names panel {a['panel']!r}, which is not a panel "
+                                            "of this figure"])
+
+
 def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | None = None) -> dict:
     for op in ops:
         _check_op_fields(op)
@@ -479,16 +536,50 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
                 else:  # rounded to µm like `place`; anything that is not [dx, dy] fails validation
                     pn["letter_offset_mm"] = [round(v, 3) for v in off] if _is_pair(off) else copy.deepcopy(off)
         elif kind == "panel.add":
-            entry = {k: op[k] for k in ("id", "letter", "place", "image") if k in op}
+            entry = {k: op[k] for k in ("id", "letter", "place", "image", "draws") if k in op}
             out["panels"].append(entry)
+            if "producer" in op:
+                # Joins a producer's panels; the name its script asks for leaves `unplaced`, so
+                # re-adding a removed panel is this op (and its kept style.json re-attaches).
+                pr = _find(out["producers"], op["producer"], "producer")
+                pr["panels"] = [*pr.get("panels", []), op["id"]]
+                un = pr.get("unplaced")
+                if isinstance(un, dict):
+                    un.pop(op.get("draws", op["id"]), None)
         elif kind == "panel.remove":
-            _find(out["panels"], op["id"], "panel")
+            # Never breaks a build (0.16.0): a panel of a producer that draws others becomes one
+            # of its `unplaced` (the script still asks for it, and gets a figure at its size, drawn
+            # and discarded); a producer with no placed panel left goes. 0.15 only dropped the id,
+            # and the script's idofig.panels("a", "b") then failed every build. No file is deleted:
+            # the script and panels/<id>/style.json stay, so re-adding the panel re-attaches it.
+            gone = _find(out["panels"], op["id"], "panel")
             out["panels"] = [p for p in out["panels"] if p.get("id") != op["id"]]
             for pr in out["producers"]:
-                pr["panels"] = [x for x in pr.get("panels", []) if x != op["id"]]
+                if op["id"] in pr.get("panels", []):
+                    pr["panels"] = [x for x in pr["panels"] if x != op["id"]]
+                    place = gone.get("place") or {}
+                    if pr["panels"] and isinstance(pr.get("unplaced", {}), dict):
+                        pr.setdefault("unplaced", {})[gone.get("draws", op["id"])] = {
+                            "w": place.get("w"), "h": place.get("h")}
             out["producers"] = [pr for pr in out["producers"] if pr.get("panels")]
+        elif kind == "panel.order":
+            # Stacking is the panels array's order, last on top (compose draws them in turn).
+            pn = _find(out["panels"], op["panel"], "panel")
+            rest = [p for p in out["panels"] if p is not pn]
+            i, to = out["panels"].index(pn), op["to"]
+            if to in ("front", "back", "forward", "backward"):
+                i = {"front": len(rest), "back": 0, "forward": min(i + 1, len(rest)),
+                     "backward": max(i - 1, 0)}[to]
+            elif isinstance(to, bool) or not isinstance(to, int) or not 0 <= to <= len(rest):
+                raise SpecError("figure.json", [f"panel.order to must be front, back, forward, backward or "
+                                                f"an index from 0 to {len(rest)} (got {to!r})"])
+            else:
+                i = to
+            rest.insert(i, pn)
+            out["panels"] = rest
         elif kind == "producer.set":
-            entry = {k: op[k] for k in ("id", "run", "inputs", "panels", "cost", "timeout_s") if k in op}
+            entry = {k: op[k] for k in ("id", "run", "inputs", "panels", "cost", "timeout_s", "unplaced")
+                     if k in op}
             existing = [pr for pr in out["producers"] if pr.get("id") == entry.get("id")]
             if existing:
                 existing[0].update(entry)
@@ -499,6 +590,7 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
             out["producers"] = [pr for pr in out["producers"] if pr.get("id") != op["id"]]
         elif kind == "annotation.add":
             out["annotations"].append(copy.deepcopy(op["annotation"]))
+            _check_new_anchors(out, op["annotation"])
         elif kind == "annotation.update":
             a = _find(out["annotations"], op["id"], "annotation")
             for k, v in op.get("patch", {}).items():
@@ -508,6 +600,7 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
                     a.pop(k, None)
                 else:
                     a[k] = copy.deepcopy(v)
+            _check_new_anchors(out, {k: v for k, v in op.get("patch", {}).items() if v is not None})
         elif kind == "annotation.remove":
             _find(out["annotations"], op["id"], "annotation")
             out["annotations"] = [a for a in out["annotations"] if a.get("id") != op["id"]]
@@ -521,6 +614,8 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
             if isinstance(i, bool) or not isinstance(i, int) or not 0 <= i <= len(via) - (0 if insert else 1):
                 raise SpecError("figure.json", [f"annotation {op['id']!r} has no bend point {i!r} "
                                                 f"(it has {len(via)})"])
+            if op.get("anchor") is not None:
+                _check_new_anchors(out, {"via": [op["anchor"]]})
             if insert:
                 via.insert(i, copy.deepcopy(op.get("anchor")))
             elif op.get("anchor") is None:
@@ -569,6 +664,10 @@ def _apply_ops(doc: dict, ops: list[dict], width_of: Callable[[dict], float] | N
                 out[key] = copy.deepcopy(op["value"])
         else:
             raise SpecError("figure.json", [f"unknown operation {kind!r}"])
+    for pr in out["producers"]:
+        # no unplaced panel is no `unplaced`: kept empty, it wrote schema 5 for nothing
+        if isinstance(pr, dict) and pr.get("unplaced") == {}:
+            del pr["unplaced"]
     for a in out["annotations"]:
         # no bend points is no `via`: kept empty, it wrote schema 4 for an arrow that does not bend
         if isinstance(a, dict) and a.get("via") == []:

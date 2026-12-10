@@ -31,7 +31,7 @@ idf.save(p)
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for k in ("IDOFIG_ROOT", "IDOFIG_FIGURE", "IDOFIG_OUTPUT_DIR", "IDOFIG_ONLY", "IDOFIG_JOURNAL"):
+    for k in ("IDOFIG_ROOT", "IDOFIG_FIGURE", "IDOFIG_OUTPUT_DIR", "IDOFIG_ONLY", "IDOFIG_JOURNAL", "IDOFIG_PRODUCER"):
         monkeypatch.delenv(k, raising=False)
 
 

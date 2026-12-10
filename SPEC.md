@@ -1,6 +1,6 @@
 # idofig file formats and rules
 
-Schemas: `figure.json` 2 and 3, `style.json` 1, `figure.lock.json` 1, `manifest.json` 1. Each
+Schemas: `figure.json` 2, 3, 4 and 5, `style.json` 1, `figure.lock.json` 1, `manifest.json` 1. Each
 file carries its number in `"schema"`; this document describes those versions.
 
 One user unit in every SVG idofig writes is one typographic point. All placement in
@@ -55,20 +55,22 @@ root with the environment they were started with, plus:
 | `IDOFIG_FIGURE` | the figure id |
 | `IDOFIG_OUTPUT_DIR` | a private directory under `.idofig/staging/`; `idofig.save()` writes there. `build` publishes the panels only after the run succeeds; `check` compares them with the committed ones |
 | `IDOFIG_ONLY` | comma-separated panel ids, set only when some of the producer's panels are wanted; `idofig.save()` skips the others |
+| `IDOFIG_PRODUCER` | the producer's id (0.16.0): whose `draws` names and `unplaced` panels `idofig.panels()` applies |
 | `IDOFIG_JOURNAL` | the figure's own `journal`, when figure.json sets one |
 | `MPLBACKEND`, `PYTHONHASHSEED`, `PYTHONUNBUFFERED` | `Agg`, `0`, `1` |
 
 Run directly (`python figures/fig-1/make.py`), idofig sets none of these (each save draws on
 Agg, as `build` does; see Determinism): the script's
 figure is the `figure=` it passes, else the `figures/<id>/` it sits in, else the one figure
-whose producer `run` names it; `idofig.save()` then publishes in place, records the panels
+whose producer `run` names it, and the producer is the one whose `run` names the script (when exactly
+one does; otherwise the ids it asks for are figure.json's panel ids); `idofig.save()` then publishes in place, records the panels
 in the lock (those a declared producer draws) and recomposes `figure.svg`.
 
-## figure.json — schema 2, 3 and 4
+## figure.json — schema 2, 3, 4 and 5
 
 | key | owner | required | value |
 |---|---|---|---|
-| `schema` | idofig | yes | `2`, or `3` when the figure uses a key idofig 0.3 added (below), or `4` when an annotation has `via` (0.15.0) |
+| `schema` | idofig | yes | `2`, or `3` when the figure uses a key idofig 0.3 added (below), or `4` when an annotation has `via` (0.15.0), or `5` when a panel has `draws` or a producer `unplaced` (0.16.0) |
 | `id` | idofig | yes | equals the directory name |
 | `width` | idofig | yes | `{"preset": "single"\|"onehalf"\|"double"}` or `{"mm": n}`: the column, the figure's **maximum** width (below) |
 | `height` | idofig | no | `{"mm": n}`: a **maximum** height; absent → only the journal's `maxHeightMm`, if it states one |
@@ -123,17 +125,37 @@ lower number than its keys need, `compose`, `status` and `check` warn: `figure.j
 annotation bend points (via) under "schema": 3, which an idofig older than 0.15 reads and draws
 straight: set "schema": 4`.
 
-**Producer** — `{id, run, inputs?, panels, cost?, timeout_s?}`
+**Schema 5** (0.16.0) is schema 4 plus a panel's `draws` and a producer's `unplaced` (below):
+idofig 0.15 and older check neither key, so their `idofig.panels("a", "b")` asked figure.json for a
+panel it has not got and every build of the figure failed with a bare "panel 'b' is not in
+figure.json". An edit writes `5` when either is used (else 4, 3 or 2, as above), and those releases
+refuse it ("schema must be 2, 3 or 4"). Under a lower number `compose`, `status` and `check` warn:
+`figure.json draws a panel under another name (draws) or declares unplaced panels under "schema": 4,
+which an idofig older than 0.16 reads, and its producers then fail: set "schema": 5`. A panel's
+order in `panels` (`panel.order`) needs no new schema: every idofig composes the panels in that
+order.
+
+**Producer** — `{id, run, inputs?, panels, unplaced?, cost?, timeout_s?}`
 
 * `run`: argv list. `"python"`/`"python3"` as the first element means "the interpreter
   running idofig" (the project environment). Paths are project-relative.
 * `inputs`: project-relative paths or globs the producer reads. Imported project modules
   are discovered and tracked automatically; data files must be declared.
 * `panels`: panel ids this producer draws. A panel has at most one producer.
+* `unplaced` (0.16.0, schema 5): `{"<name>": {"w": mm, "h": mm}}` — panels the script draws that
+  this figure does not place. `<name>` is what the script asks `idofig.panels()` for; the script
+  gets a real figure of that size for it, which it draws on and which is never saved, composed,
+  checked or recorded in the lock. So one panel of a multi-panel script can be removed, or moved
+  to another figure, without editing the script; the size keeps every figure the script makes as
+  it was (a script that lays one panel out from another's size draws the same). A name may be in
+  `unplaced` or drawn as one of the producer's panels, never both; an empty `unplaced` is no
+  `unplaced` (an edit drops it). A name the script asks for that neither the producer nor the
+  figure knows is still an error, `panel 'x' is not in …/figure.json; add it there …, or declare it
+  in its producer's unplaced`: a typo stays loud.
 * `cost`: `cheap` (default; applications may rebuild automatically) or `expensive`.
 * `timeout_s`: seconds after which a run is killed and fails (a build's own timeout wins).
 
-**Panel** — `{id, letter?, letter_offset_mm?, place: {x, y, w, h}, image?}`
+**Panel** — `{id, letter?, letter_offset_mm?, place: {x, y, w, h}, image?, draws?}`
 
 * `place` is the panel's printed box in mm. A produced panel is drawn at exactly `w × h`
   and placed without scaling; changing `w`/`h` makes it stale.
@@ -144,6 +166,12 @@ straight: set "schema": 4`.
   from where the figure-wide rule puts it. A letter's top-left is at the panel's top-left
   corner + `letters.offset_mm` + `letter_offset_mm`, so it moves with its panel. Kept on a
   panel without a letter (it applies when one is set).
+* `draws` (0.16.0, schema 5): the name the panel's producer script asks `idofig.panels()` for, when
+  it is not the panel's id. A script hard-codes its names (`idf.panels("a", "b")`), so a panel
+  copied into a figure that already has an `a`, or duplicated beside itself, is placed as `a-2`
+  with `draws: "a"`, and no script is edited. Within one producer no two panels draw the same name.
+  `idofig.panels()` returns its figures keyed by the names asked for, and each is saved under its
+  panel id (`panels/a-2/`, the manifest's `panel`). An image panel takes none.
 
 **Annotation** — `{id, type, …, style?}` drawn over the panels:
 
@@ -179,7 +207,11 @@ cycle. So is `letters.color`.
 | `{panel, axes, data: [x, y]}` | a data coordinate of a named axes (linear or log scales) |
 
 An anchor that no longer resolves makes its annotation **detached**: not drawn, reported
-by `compose`, `status` and `check`, and kept in the file.
+by `compose`, `status` and `check`, and kept in the file. So does a `panel` the figure no longer
+has (0.16.0: removed, or moved to another figure): `panel 'b' no longer exists`. Before, figure.json
+refused an anchor to a panel it has not got, so removing a panel an arrow pointed at was refused
+whole. An anchor an edit writes (`annotation.add`, `annotation.update`, `annotation.via`) must still
+name one of the figure's panels: a new anchor to no panel is a typo, refused.
 
 ## Edit operations
 
@@ -191,9 +223,10 @@ before the atomic write. A field an operation does not take is an error, never i
 |---|---|---|
 | `place` | `panel`, `x?`, `y?`, `w?`, `h?` | move or resize a panel (mm); a new `w`/`h` makes it stale |
 | `letter` | `panel`, `letter?`, `offset_mm?` | `letter` sets the panel's letter (`null` removes it); `offset_mm: [dx, dy]` sets its `letter_offset_mm` (`null` returns the letter to the figure-wide position). Only the fields sent change; an op with neither is an error |
-| `panel.add` | `id`, `letter?`, `place`, `image?` | add a panel |
-| `panel.remove` | `id` | remove a panel, and it from its producer (a producer left with no panels goes) |
-| `producer.set` | `id`, `run?`, `inputs?`, `panels?`, `cost?`, `timeout_s?` | add a producer, or update the fields given |
+| `panel.add` | `id`, `letter?`, `place`, `image?`, `draws?`, `producer?` | add a panel; with `producer` it joins that producer's `panels`, and the name it draws (`draws`, else `id`) leaves its `unplaced` — how a removed panel comes back (its kept `style.json` re-attaches by id) |
+| `panel.remove` | `id` | remove a panel without breaking a build (0.16.0): a panel of a producer that draws others becomes one of its `unplaced`, at its place's `w`/`h`; a producer left with no placed panel goes. No file is deleted — the script and `panels/<id>/style.json` stay. 0.15 dropped the id from its producer, and the script's `idofig.panels("a", "b")` then failed every build. Annotations anchored to it are kept, detached |
+| `panel.order` | `panel`, `to` | restack (0.16.0): `to` is `front` (last in `panels`, drawn on top), `back`, `forward`, `backward` (one step; at an end, none) or an index from 0 to the number of panels − 1, its position after the move |
+| `producer.set` | `id`, `run?`, `inputs?`, `panels?`, `unplaced?`, `cost?`, `timeout_s?` | add a producer, or update the fields given |
 | `producer.remove` | `id` | remove a producer |
 | `annotation.add` | `annotation` | add an annotation |
 | `annotation.update` | `id`, `patch` | merge `patch` into an annotation; a `null` value removes that field |
@@ -204,6 +237,96 @@ before the atomic write. A field an operation does not take is an error, never i
 | `letters` | `patch` | merge into `letters`; a `null` value removes that field |
 | `journal` | `journal` | per-figure journal; `null` removes it |
 | `app.set` | `key`, `value` | set an application key (`caption`, …); idofig's own keys are refused |
+
+## Moving and copying panels (0.16.0)
+
+`transfer_panel` (server; `idofig transfer FIG PANEL --move|--copy [--to FIG] [--id ID] [--place
+x,y,w,h]`) moves or copies a panel to another figure, or copies it within its own figure (a
+duplicate: `to` omitted). One owner per panel holds: a move moves the owner, a copy makes a second,
+independent one — its own script file, producer and `style.json`; nothing is linked, and no script
+is edited.
+
+What travels, into figure B (`to`):
+
+* the panel's entry, at `place` merged over where it was (a duplicate, placed where nothing said, 5 mm
+  right and down); under `id` when given, else its own id, `-2`, `-3` … when B has it. An id whose
+  `panels/<id>/style.json` B keeps from a removed panel is taken, unless that file holds the very
+  style travelling (the same panel coming back). Its letter, unless B uses it: then B's next free
+  one, or none;
+* for a drawn panel, its producer's entry (`id` suffixed when B has it; `run` naming the copy;
+  `inputs`, `cost`, `timeout_s` as they were), with `panels: [<new id>]`, the panel's `draws` when its
+  new id is not the name the script asks for, and every other panel the script draws in `unplaced`
+  at its size (and the producer's own `unplaced`);
+* the producer's script, copied to the same path under `figures/B/` (`<stem>-2.py` … when taken):
+  always a new file, never shared, so the two figures can diverge;
+* `panels/<id>/style.json`, copied;
+* an image panel's file, copied to the same path under `figures/B/`, when it lives in A's directory
+  (one in `results/` is shared, as it was). A duplicate places the same file.
+
+What stays and is shared, as it was: everything the script reads from the project — its `inputs`,
+the modules it imports from `code/`. Scripts reach them from the project root (`ROOT =
+Path(__file__).resolve().parents[2]`, `sys.path.insert(0, ROOT / "code")`, a path relative to the
+working directory, which `build` sets to the root); the copy sits at the same depth, so those
+resolve unchanged. Refused, with nothing written:
+
+| refused | why |
+|---|---|
+| a producer whose `run` names no script, or more than one, inside A's directory | a script elsewhere is shared by every figure that names it, and moving it changes its depth below the root |
+| a script with an `input`, or an imported module (the lock's `discovered`: known once the producer has been built), inside A's directory | the copy would read A's file — `Path(__file__).parent / "x.csv"` — and A's edits would change B's panel |
+| a script that passes `figure=` to idofig (`figure\s*=\s*["']` in its text) | it draws into A wherever it runs: the copy would overwrite A's panels |
+| a panel no producer draws, a `move` within one figure (that is `place`), a `mode` other than `move`/`copy`, a figure or panel that does not exist, an `id` B has, a `place` key other than `x`, `y`, `w`, `h` | nothing to carry, or nothing to do |
+
+A duplicate is refused for neither the figure-local reads nor `figure=`: its copy stays beside what it
+reads, in the figure it names.
+
+On a move, A then removes the panel as `panel.remove` does: its producer marks it `unplaced`, or goes
+if nothing of it stays placed. A's script and `panels/<id>/` are never deleted, and A's annotations
+anchored to the panel are kept, detached, and listed in `detached_annotations`.
+
+Every file is written all or nothing: the created files first, then B's figure.json, then A's; if a
+write fails, each file already written is put back (a created one removed). Both figure.json files
+are validated before anything is written. The answer:
+
+```json
+{"figure": "fig-1", "to": "fig-2", "mode": "move", "panel": "a", "id": "a-2",
+ "producer": "make-2", "script": "figures/fig-2/make-2.py",
+ "created": ["figures/fig-2/make-2.py", "figures/fig-2/panels/a-2/style.json"],
+ "undo": [{"path": "figures/fig-1/figure.json", "text": "…", "expect_sha": "…"}, …],
+ "detached_annotations": ["to-a"], "compose": {"fig-2": {…}, "fig-1": {…}}}
+```
+
+`producer` and `script` are `null` for an image panel. `undo` is every file the step wrote, in the
+order to put them back — `text` what it held before (`null`: it did not exist, so undo deletes it),
+`expect_sha` what the step left — and `restore` takes it whole (`{"files": undo}`): one undo step
+across both figures, refused whole if any file changed since. Redo is the transfer again. B's new
+panel is `missing` until its next build; nothing built is copied (a manifest names its figure and
+panel).
+
+## Exploding a panel (planned, E2 — not implemented)
+
+E2 will let a panel entry show one named part of another panel's drawing — an axes with its tick
+and axis labels, a legend, a colorbar — so a multi-axes panel can be exploded into pieces placed and
+lettered independently while its script runs once. The keys are fixed here so it is built exactly so:
+
+* **`piece: {"of": "<panel id>", "part": "<part or axes name>", "pad_mm"?: n}`** on a panel entry,
+  whose `place` is then `{x, y}` only. `of` is a figure-side panel id (never a script-side name: that
+  is `draws`'s namespace), of a drawn panel of the same figure. The piece shows the region of `of`'s
+  panel.svg covered by the union of the `bbox` of `part` and of every part whose `parent` chain
+  reaches it (an axes' tick labels, axis labels and title; a legend's entries), plus `pad_mm`
+  (default 0.5) each side, clipped at compose and placed with that region's top-left at `place`.
+  Its size is that region's, derived from the manifest at every compose and stored nowhere. A part
+  the manifest no longer has, or does not draw, makes the piece **detached** (not drawn, reported,
+  kept), as an annotation is. A piece is in no producer's `panels`, has no `panels/<id>/`, and is
+  never built: restyling it is restyling `of` (its style.json). It takes `letter` and
+  `letter_offset_mm` like any panel, and an annotation anchors to it as to a panel (`{panel: <piece
+  id>, part}`, the part's box offset by the region's corner).
+* **`hidden: true`** on the source panel: it is drawn, saved, recorded in the lock and checked as any
+  panel, and composed only through its pieces — no body, no letter, not in the fit. A panel whose
+  every part is placed as a piece is hidden; a panel with one piece cut out is not.
+* `unplaced` stays what it is: a drawing never saved, so it has no boxes to cut a piece from. To
+  explode a panel, keep it placed and make it `hidden`.
+* Schema **6**: 0.16 checks no panel key it does not know, so it would compose a hidden panel whole
+  and refuse a piece's two-key `place` only by accident.
 
 ## style.json — schema 1 and 2
 
@@ -1079,6 +1202,8 @@ once, through the same code, and prints `{result}` or `{error}`. Every method
 | `update_panel_style` | `figure, panel, props` | sets style.json's panel-wide keys — `layout` {hspace_mm, wspace_mm, pad_mm} (merged; `null` removes), `trim`, `trim_mm`; answers like `update_style` |
 | `move_style` | `figure, panel, from, to` | re-attaches a detached override to a part's new name |
 | `restore` | `path, text, expect_sha` | undo: puts a figure.json or style.json back, only if unchanged since; answers the text it replaced (for redo) |
+| `restore` | `files: [{path, text, expect_sha}]` | undo of a step that wrote several files (a transfer's `undo`), all or nothing, refused whole if any changed since; a file other than a figure.json or style.json is only deleted (`text: null`); answers `{restored, compose: {figure: …}}` |
+| `transfer_panel` | `figure, panel, mode: move\|copy, to?, id?, place?` | moves or copies a panel to another figure, or duplicates it (`to` omitted); see Moving and copying panels |
 | `new_figure` | `figure, width?, extra?` | creates a figure (`extra`: application keys) |
 | `add_panel` | `figure, panel, template?, script?, image?, place?, letter?, mesh?` | adds a drawn panel (and a producer), or an image panel; `mesh` (a project mesh file) writes the `mesh` template's producer with the file in its `inputs` |
 | `check` | `figures?, run?` | CI's verdict: fresh, reproducible, within the journal's rules |

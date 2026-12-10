@@ -360,7 +360,11 @@ def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeR
     out_path = project.figure_dir(figure_id) / "figure.svg"
     warnings: list[str] = []
     needed = S.figure_schema(doc)
-    if needed == 4 and doc["schema"] < 4:
+    if needed == 5 and doc["schema"] < 5:
+        warnings.append('figure.json draws a panel under another name (draws) or declares unplaced panels '
+                        f'under "schema": {doc["schema"]}, which an idofig older than 0.16 reads, and its '
+                        'producers then fail: set "schema": 5')
+    elif needed == 4 and doc["schema"] < 4:
         warnings.append('figure.json gives an annotation bend points (via) under "schema": '
                         f'{doc["schema"]}, which an idofig older than 0.15 reads and draws straight: '
                         'set "schema": 4')

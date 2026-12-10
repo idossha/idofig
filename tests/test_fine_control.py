@@ -196,9 +196,9 @@ def test_a_figure_that_uses_a_0_3_key_says_schema_3_so_an_older_idofig_refuses_i
     assert f"fig-1: {hint}" in check(project, run=False).warnings
     S.update_figure(path, [{"op": "place", "panel": "b", "x": 93}])
     assert schema() == 3 and hint not in compose(project, "fig-1", write=False).warnings
-    for bad in (1, 5, True, "3", None):
+    for bad in (1, 6, True, "3", None):  # 5 is 0.16.0's (draws, unplaced)
         assert S.validate_figure({**doc, "schema": bad}, expected_id="fig-1") == [
-            f"schema must be 2, 3 or 4 (found {bad!r})"], bad
+            f"schema must be 2, 3, 4 or 5 (found {bad!r})"], bad
 
 
 def test_letters_are_validated_key_by_key():
@@ -231,7 +231,8 @@ def test_a_value_of_the_wrong_type_is_a_problem_and_breaks_no_other_figure(proje
     problems = S.validate_figure(bad, expected_id="fig-2")
     for expect in ("letters.weight must be normal or bold", "width must be", "producers[0].cost must be cheap",
                    "annotations[0].type must be one of", "annotations[1].head must be", "annotations[1].style.weight",
-                   "annotations[1].from.panel ['a'] is not a panel", "annotations[1].to.at must be one of"):
+                   "annotations[1].from.panel must be a panel id"  # 0.16: a removed panel detaches; a non-id is refused
+                  , "annotations[1].to.at must be one of"):
         assert any(expect in p for p in problems), (expect, problems)
     states = {st.id: st for st in figure_status_all(project)}
     assert states["fig-1"].error is None and "letters.weight must be normal or bold" in states["fig-2"].error

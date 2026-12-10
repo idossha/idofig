@@ -177,21 +177,55 @@ def panels(*ids: str, figure: str | None = None, layout: str | None = "constrain
     from .mplsetup import apply_rc
 
     apply_rc(ctx.journal)
+    # The ids are the names the script asks for. Its producer may place one under another id
+    # (`draws`, 0.16.0: a copied panel whose id was taken) or not place it at all (`unplaced`):
+    # the script gets a figure of the declared size, drawn and never saved, so one panel of a
+    # multi-panel script can be removed or moved away without editing it. An id neither the
+    # producer nor the figure knows is still an error (a typo stays loud).
+    pr = _producer(ctx)
+    names = {(S.panel_entry(ctx.figure, q) or {}).get("draws", q): q for q in (pr or {}).get("panels", [])}
+    unplaced = (pr or {}).get("unplaced", {})
     out = []
-    for pid in ids:
+    for name in ids:
+        if name in unplaced:
+            size = (mm_to_in(unplaced[name]["w"]), mm_to_in(unplaced[name]["h"]))
+            f = plt.figure(figsize=size, dpi=72, layout=layout)
+            f._idofig = {"panel": None, "name": name, "figure": ctx.figure_id, "size_in": size}
+            out.append((name, f))
+            continue
+        pid = names.get(name, name)
         entry = S.panel_entry(ctx.figure, pid)
         if entry is None:
             raise ContextError(
                 f"panel {pid!r} is not in {rel(ctx.project.figure_json(ctx.figure_id), ctx.project.root)}; "
-                f"add it there (or with `idofig add-panel {ctx.figure_id} {pid}`)"
+                f"add it there (or with `idofig add-panel {ctx.figure_id} {pid}`), or declare it in its "
+                "producer's unplaced"
             )
         if "image" in entry:
             raise ContextError(f"panel {pid!r} is an image panel; it is placed, not drawn")
         size = (mm_to_in(entry["place"]["w"]), mm_to_in(entry["place"]["h"]))
         f = plt.figure(figsize=size, dpi=72, layout=layout)
         f._idofig = {"panel": pid, "figure": ctx.figure_id, "size_in": size}  # what each save draws it at
-        out.append((pid, f))
+        out.append((name, f))
     return Panels(ctx, out)
+
+
+def _producer(ctx: Context) -> dict | None:
+    """The producer this run is: ``IDOFIG_PRODUCER`` under ``build``, else the one producer whose
+    ``run`` names the script (a direct run finds it as ``build`` names it, so both draw the same
+    panels under the same ids). None when no single producer is it: ids are then figure.json's."""
+    producers = ctx.figure.get("producers", [])
+    want = os.environ.get("IDOFIG_PRODUCER")
+    if want and os.environ.get("IDOFIG_FIGURE") == ctx.figure_id:  # not a figure= the script chose itself
+        return next((p for p in producers if p.get("id") == want), None)
+    if ctx.script is None:
+        return None
+    try:
+        srel = rel(ctx.script, ctx.project.root)
+    except ValueError:
+        return None
+    hits = [p for p in producers if srel in p.get("run", [])]
+    return hits[0] if len(hits) == 1 else None
 
 
 def panel(pid: str, *, figure: str | None = None, layout: str | None = "constrained"):
@@ -228,6 +262,7 @@ def colorbar(mappable, *, name: str | None = None, **kwargs):
 class SaveReport:
     panels: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    unplaced: list[str] = field(default_factory=list)
     detached: dict[str, list[str]] = field(default_factory=dict)
     invalid: dict[str, list[dict]] = field(default_factory=dict)
     warnings: dict[str, list[str]] = field(default_factory=dict)
@@ -803,12 +838,16 @@ def save(*objs, figure: str | None = None) -> SaveReport:
     """
     figs: list = []
     ctx: Context | None = None
+    def pid_of(key, f):  # a dict's key is the name the script asked for; the figure knows its panel id
+        info = getattr(f, "_idofig", None)
+        return info["panel"] if info else key
+
     for obj in objs:
         if isinstance(obj, Panels):
             ctx = ctx or obj.ctx
-            figs.extend(obj.items())
+            figs.extend((pid_of(k, f), f) for k, f in obj.items())
         elif isinstance(obj, dict):
-            figs.extend(obj.items())
+            figs.extend((pid_of(k, f), f) for k, f in obj.items())
         elif isinstance(obj, (list, tuple)):
             for f in obj:
                 figs.append((f._idofig["panel"], f))
@@ -823,6 +862,9 @@ def save(*objs, figure: str | None = None) -> SaveReport:
     report = SaveReport()
     outputs: list[tuple[str, str, str]] = []
     for pid, fig in figs:
+        if pid is None:  # an unplaced panel: drawn by the script, never saved, composed or checked
+            report.unplaced.append(fig._idofig["name"])
+            continue
         if ctx.only is not None and pid not in ctx.only:
             report.skipped.append(pid)
             continue

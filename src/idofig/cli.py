@@ -263,6 +263,25 @@ def _style(project, args) -> int:
     return 0
 
 
+def cmd_transfer(args) -> int:
+    from .transfer import transfer_panel
+
+    project = find_project()
+    with edit_lock(project):  # a running `serve` may be writing the same figure.json
+        res = transfer_panel(project, args.figure, args.panel, mode="move" if args.move else "copy", to=args.to,
+                             new_id=args.id, place=_place(args.place))
+        for fid in dict.fromkeys([res["to"], args.figure]):
+            compose(project, fid, write=True)
+    if args.json:
+        _print_json(res)
+        return 0
+    print(f"{res['mode']} {args.figure}/{args.panel} → {res['to']}/{res['id']}"
+          + (f" (drawn by {res['script']})" if res["script"] else "") + f" — `idofig build {res['to']}` draws it")
+    for a in res["detached_annotations"]:
+        print(f"  ! annotation {a} in {args.figure} is detached (kept)")
+    return 0
+
+
 def cmd_parts(args) -> int:
     project = find_project()
     man = read_json(project.panel_dir(args.figure, args.panel) / "manifest.json")
@@ -406,6 +425,19 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--move-to", metavar="PART", help="re-attach this part's overrides to another part "
                    "(a detached override whose part the script renamed)")
     p.set_defaults(fn=cmd_style)
+
+    p = sub.add_parser("transfer", help="move or copy a panel, with its script and style, to another figure "
+                       "(or copy it within its own)")
+    p.add_argument("figure")
+    p.add_argument("panel")
+    how = p.add_mutually_exclusive_group(required=True)
+    how.add_argument("--move", action="store_true")
+    how.add_argument("--copy", action="store_true")
+    p.add_argument("--to", help="the figure it goes to (default: its own, a duplicate)")
+    p.add_argument("--id", help="its id there (default: its id, -2 … when taken)")
+    p.add_argument("--place", help="x,y,w,h in mm (default: where it was)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_transfer)
 
     p = sub.add_parser("parts", help="list a panel's named parts")
     p.add_argument("figure")

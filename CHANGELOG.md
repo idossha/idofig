@@ -4,6 +4,34 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.16.0] — unreleased
+
+### Added
+
+- **A panel can move to another figure, be copied there, or be duplicated, without editing its
+  script.** `idofig transfer fig-1 a --move --to fig-2` (or `--copy`; without `--to`, a duplicate
+  beside it) carries the panel, its placement, its style and a copy of its script. A panel of a
+  multi-panel script travels alone: the new figure's copy of the script still draws its other panels,
+  which are simply not placed there. When the id is already taken, the copy becomes `a-2` and still
+  draws as `a`. The whole move is one step: if anything fails, neither figure changes, and the answer
+  carries an undo that puts both back at once. A script that reads files beside it in its figure's
+  folder, or names its figure, is refused rather than copied to draw the wrong thing.
+- **Panels can be restacked.** The `panel.order` edit brings a panel to the front, sends it to the
+  back, moves it one step, or to a position.
+
+### Fixed
+
+- **Removing a panel no longer breaks the figure's build.** Removing one panel of a script that draws
+  several left the script asking for a panel the figure no longer had, and every build failed. The
+  figure now records the panel as drawn but not placed; nothing is deleted, so adding it back
+  restores its style. Removing a panel an arrow points at is no longer refused: the arrow is kept,
+  reported as detached.
+
+### Changed
+
+- **Figures that use this are written as schema 5,** which idofig 0.15 and older refuse rather than
+  failing every build. Other figures are written as before, and no panel is drawn differently.
+
 ## [0.15.0] — unreleased
 
 ### Added

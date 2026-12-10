@@ -25,11 +25,18 @@ move_style    {figure, panel, from, to}     → {before, after_sha, path}   (re-
 restore       {path, text, expect_sha}  → restores a file for undo, only if unchanged since;
                                           {restored, sha, previous, compose}: previous is the
                                           text it replaced (for redo)
+                                          With files ([{path, text, expect_sha}], a transfer's
+                                          undo): every file as one step, all or nothing →
+                                          {restored, compose: {figure: …}}
 new_figure    {figure, width?, extra?}  → {path}
 add_panel     {figure, panel, template?, script?, image?, place?, letter?, mesh?}
                                         → {figure, panel, script, created} (image: a project
                                           file, placed as it is; mesh: a project mesh file the
                                           "mesh" template draws, listed in its inputs)
+transfer_panel {figure, panel, mode: move|copy, to?, id?, place?}
+                                        → {figure, to, mode, panel, id, producer, script, created,
+                                          undo, detached_annotations, compose}: to omitted copies
+                                          within the figure (a duplicate)
 check         {figures?, run?}          → CI's verdict: fresh, reproducible, within the journal's rules
 parts         {figure, panel}           → the panel's manifest parts
 locate        {figure, panel, part}     → candidate code lines that make the part
@@ -59,6 +66,7 @@ from .compose import compose
 from .errors import IdofigError, SpecError
 from .fsutil import loads, read_json, rel, sha256_file, write_atomic
 from .project import Project
+from .transfer import restore_files, transfer_panel
 
 
 class Server:
@@ -337,8 +345,18 @@ class Server:
                 raise SpecError(f"{figure}/{panel}/{new}", problems)
         return {"before": before_text, "after_sha": sha256_file(path), "path": rel(path, self.project.root)}
 
-    def m_restore(self, rid, path, text, expect_sha):
-        """Undo: put back ``text`` only if the file is still what our last write made it."""
+    def m_restore(self, rid, path=None, text=None, expect_sha=None, files=None):
+        """Undo: put back ``text`` only if the file is still what our last write made it; or, with
+        ``files`` (a transfer's ``undo``), several files as one step, all or nothing."""
+        if files is not None:
+            if path is not None:
+                raise IdofigError("restore takes path, text and expect_sha, or files, not both")
+            figures = restore_files(self.project, files)
+            return {"restored": [f["path"] for f in files], "compose": {
+                fid: compose(self.project, fid, write=True).to_json() for fid in figures
+                if self.project.figure_json(fid).is_file()}}
+        if path is None:
+            raise IdofigError("restore needs path, text and expect_sha (or files)")
         target = (self.project.root / path).resolve()
         if self.project.figures_dir not in target.parents or target.name not in {"figure.json", "style.json"}:
             raise IdofigError(f"{path} is not a figure.json or style.json of this project")
@@ -376,6 +394,13 @@ class Server:
         return scaffold.add_panel(self.project, figure, panel, template=template, script=script, place=place,
                                   letter=letter, mesh=mesh)
 
+    def m_transfer_panel(self, rid, figure, panel, mode, to=None, id=None, place=None):
+        """Move or copy a panel to another figure, or copy it within its own (a duplicate)."""
+        result = transfer_panel(self.project, figure, panel, mode=mode, to=to, new_id=id, place=place)
+        result["compose"] = {fid: compose(self.project, fid, write=True).to_json()
+                             for fid in dict.fromkeys([result["to"], figure])}
+        return result
+
     def m_check(self, rid, figures=None, run=True):
         return check(self.project, figures, run=bool(run)).to_json()
 
@@ -412,7 +437,7 @@ _DEFERRED = _Deferred()
 
 # Methods that write figure.json or style.json: run under `edit_lock` (see there).
 _EDITS = frozenset({"update_figure", "update_style", "update_panel_style", "move_style", "restore",
-                    "new_figure", "add_panel"})
+                    "new_figure", "add_panel", "transfer_panel"})
 
 
 def main(project: Project) -> int:

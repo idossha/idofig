@@ -33,6 +33,10 @@ graphics, so it is what makes a figure reproducible.
    `wspace_mm`, `pad_mm`) spaces them in mm on paper, and `trim`/`trim_mm` crops a panel to its
    ink — an editor or an agent sets those, and never edits the script to do it. Spacing needs
    the constrained layout; a `layout=None` panel reports that it had no effect.
+   A panel may be moved to another figure or copied (`idofig transfer`) without touching the
+   script, so keep the script portable: read data from the project root (`results/`, declared in
+   `inputs`) and helpers from `code/`, never from files beside it in `figures/<fig>/`, and do not
+   pass `figure=` — such a script is refused as a copy (SPEC, *Moving and copying panels*).
    `idf.panel("dose")` returns one Figure. A script that sits outside `figures/<fig>/` and
    is run directly finds its figure through the producer whose `run` names it, or through
    `idf.panels(..., figure="fig-2")`.
@@ -203,6 +207,7 @@ survives new data:
 | 4. move, scale or turn an axes or a group of axes | `style.json` `dx_mm`/`dy_mm`, `scale`, `rotate` on its name or a pattern (`*.regions`) | rearranging within a panel, closing a gap in a `layout=None` panel, a montage drawn a little too large or at a tilt |
 | 5. place the panels | `figure.json` `panels[].place`, `letter_offset_mm`, `annotations` | the composition |
 | 6. split a panel | two panels in figure.json, each drawn by the producer | parts that should move independently of everything |
+| 6b. drop, move or copy a panel | `panel.remove` (its producer keeps drawing it, `unplaced`), `idofig transfer` (0.16; SPEC *Moving and copying panels*) | a panel that belongs in another figure, or a second variant of one |
 | 7. bake it into the script | change the script's constants, delete the style.json entries, rebuild, compare panel.svg | a refinement that is settled for good (optional; a person or an agent does it, never an application) |
 
 ### Never
