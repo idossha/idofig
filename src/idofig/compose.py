@@ -393,7 +393,10 @@ def _annotation(a: dict, anchors: _Anchors, journal: dict
     return None, f"unknown annotation type {t!r}", None
 
 
-def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeResult:
+def compose(project: Project, figure_id: str, *, write: bool = True,
+            panel_dirs: dict[str, Path] | None = None) -> ComposeResult:
+    """Compose figure.svg (written when ``write``). ``panel_dirs`` reads some panels' panel.svg and
+    manifest.json from elsewhere: a warm preview (0.22.0), composed but never written as figure.svg."""
     t0 = time.perf_counter()
     doc = S.load_figure(project.figure_json(figure_id))
     journal = J.load(doc.get("journal") or project.journal, str(project.root))
@@ -440,7 +443,7 @@ def compose(project: Project, figure_id: str, *, write: bool = True) -> ComposeR
         if "image" in pn or "piece" in pn:
             continue
         pid = pn["id"]
-        pdir = project.panel_dir(figure_id, pid)
+        pdir = (panel_dirs or {}).get(pid) or project.panel_dir(figure_id, pid)
         try:
             raw = (pdir / "panel.svg").read_bytes()
         except FileNotFoundError:

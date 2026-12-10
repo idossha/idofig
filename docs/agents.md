@@ -95,3 +95,9 @@ use the same operations for canvas and AI edits so both rebuild from the same so
 `idofig check`. In SUNA, the canvas does the same edits: select the semantic target, move/scale/rotate it,
 and use the inspector for its supported appearance properties. Select the parent explicitly
 when all its children should move; selected marks and legend children target themselves.
+
+**Warm previews (idofig ≥ 0.22) are for the canvas, not for you.** An app may show a style or size edit
+before the script runs again (`warm_start`, `warm_save`); that preview lives under `.idofig/warm/` and is
+never the build. Do not read, render, copy or commit anything there: `idofig build` (or `check`, which
+confirms pending previews first) is still how a figure becomes what you look at. A status warning
+`edits are not previewed warm (…)` means the script reads its own size or state — not a fault to fix.

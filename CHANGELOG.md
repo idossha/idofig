@@ -6,6 +6,15 @@ Releases before 0.7.0 are described in their commit messages (`git log`) and in 
 
 ## [0.22.0] — unreleased
 
+### Added
+
+- **Edits land warm.** An app can show a style or size change in about the time one panel takes to save,
+  instead of waiting for the whole script: `warm_start` keeps a producer's live figures in a worker process,
+  `warm_save` re-saves panels from them, and a build of the figure, run once edits pause, confirms each
+  preview byte for byte — or replaces it, says so (`warm.diverged`) and stops previewing that kind of change
+  for that script until it or its inputs change. A preview is never written where a build's panels are, so a
+  crash leaves the panel stale, never wrong. A script that is slow to save (meshes) gains little.
+
 ### Fixed
 
 - **A script that adds the project's code folder through a name can be moved or copied to another

@@ -49,6 +49,17 @@ journal                                 → the project's journal preset (resolv
 journals                                → bundled journal presets
 props                                   → the style property table, per part kind
 validate_style {kind, props, group?, role?}  → the problems with setting props on a part of kind ([]: valid)
+warm_start    {figure, producers?}      → {figure, producers: {id: starting|ready|"not warm: …"}}: keeps
+                                          each producer's live figures in a worker (events warm.ready /
+                                          warm.failed)
+warm_save     {figure, panels?}         → {figure, panels: {id: {state: warm|starting|refused|fresh, svg?,
+                                          manifest?, seconds?, kind?, reason?}}, preview, confirm_after_s}:
+                                          re-saves the panels (default: the stale ones) from the live
+                                          figures, unconfirmed; a build of the figure confirms them once
+                                          its edits pause (events warm.confirmed / warm.diverged)
+warm_flush    {figures?}                → the build report, once every unconfirmed result is confirmed
+                                          or replaced (check, and anything that reads the build, first)
+warm_stop     {figure?}                 → {stopped}: ends the workers
 shutdown                                → {bye}
 """
 
@@ -71,6 +82,7 @@ from .compose import compose
 from .errors import IdofigError, SpecError
 from .fsutil import loads, read_json, rel, sha256_file, write_atomic
 from .project import Project, check_id
+from .warm import Warm
 from .transfer import UndoConflict, UndoUnavailable, restore_files, transfer_panel
 
 
@@ -84,6 +96,7 @@ class Server:
         self.building = False
         self.cancel_flag = threading.Event()
         self.running = True
+        self.warm = Warm(project, self.notify, self.reply, self._confirm)
 
     # -- transport
     def send(self, obj: dict) -> None:
@@ -136,6 +149,7 @@ class Server:
         if self.build_thread:
             self.build_queue.put(None)
             self.build_thread.join(timeout=5)
+        self.warm.close()  # its workers end with it, and its previews go
 
     def wait_idle(self, timeout: float = 300) -> None:
         """Block until every queued build has answered (tests; shutdown)."""
@@ -231,7 +245,7 @@ class Server:
             entry["rules"] = {"errors": errors, "warnings": warnings}
         except IdofigError as exc:
             entry["error"] = str(exc)
-        entry["status"] = figure_status(self.project, fid).to_json()
+        entry["status"] = self._warm_status(figure_status(self.project, fid).to_json())
         entry["svg"] = rel(self.project.figure_dir(fid) / "figure.svg", self.project.root)
         return entry
 
@@ -250,7 +264,16 @@ class Server:
         return self._figure_entry(figure)
 
     def m_status(self, rid, figures=None):
-        return [s.to_json() for s in status(self.project, figures)]
+        return [self._warm_status(s.to_json()) for s in status(self.project, figures)]
+
+    def _warm_status(self, st: dict) -> dict:
+        """A status as the build says it, with each panel's unconfirmed warm result (0.22.0) beside its
+        state, which stays what the files say (stale until a run of the script confirms it)."""
+        warm = self.warm.unconfirmed(st["id"])
+        for p in st.get("panels", []):
+            if p["id"] in warm:
+                p["warm"] = warm[p["id"]]
+        return st
 
     def m_compose(self, rid, figure):
         return compose(self.project, figure, write=True).to_json()
@@ -278,6 +301,8 @@ class Server:
                 report = build(self.project, job["figures"], only=job["only"], force=job["force"],
                                on_event=self.notify, cancelled=self.cancel_flag.is_set, timeout=job["timeout"],
                                include_expensive=job["include_expensive"], retry_failed=job["retry_failed"])
+                for fid in report.figures:  # what a run of the scripts drew confirms or replaces the warm results
+                    self.warm.after_build(fid)
                 result = report.to_json()
                 self.notify({"event": "build.done", "ok": result["ok"], "figures": result["figures"]})
                 self.reply(rid, result)
@@ -478,7 +503,39 @@ class Server:
         return result
 
     def m_check(self, rid, figures=None, run=True):
+        # Nothing reads a build before its warm results are confirmed or replaced (0.22.0).
+        pending = [f for f in self.warm.pending() if figures is None or f in figures]
+        if pending:
+            build(self.project, pending, on_event=self.notify)
+            for fid in pending:
+                self.warm.after_build(fid)
         return check(self.project, figures, run=bool(run)).to_json()
+
+    # -- edits land warm (0.22.0)
+    def _confirm(self, fid: str) -> None:
+        """A figure's warm edits paused: queue the build that confirms them (no client waits on it)."""
+        self.m_build(None, figures=[fid], include_expensive=True)
+
+    def m_warm_start(self, rid, figure, producers=None):
+        doc = S.load_figure(self.project.figure_json(figure))
+        return {"figure": figure, "producers": {p["id"]: self.warm.start(figure, p["id"])
+                                                for p in doc.get("producers", []) if p.get("panels")
+                                                and (producers is None or p["id"] in producers)}}
+
+    def m_warm_save(self, rid, figure, panels=None):
+        if panels is not None and (not isinstance(panels, list) or not all(isinstance(p, str) for p in panels)):
+            raise IdofigError("panels must be a list of panel ids")
+        self.warm.save(rid, figure, panels)
+        return _DEFERRED
+
+    def m_warm_flush(self, rid, figures=None):
+        pending = [f for f in self.warm.pending() if figures is None or f in figures]
+        if not pending:
+            return {"ok": True, "figures": [], "runs": [], "composed": []}
+        return self.m_build(rid, figures=pending)
+
+    def m_warm_stop(self, rid, figure=None):
+        return {"stopped": self.warm.stop(figure)}
 
     def m_parts(self, rid, figure, panel):
         return read_json(self.project.panel_dir(figure, self._drawing(figure, panel)) / "manifest.json").get("parts", {})

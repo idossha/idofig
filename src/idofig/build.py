@@ -412,6 +412,12 @@ def figure_status(project: Project, fid: str) -> FigureStatus:
             pass
         if render_note:
             ps.warnings.append(render_note)
+        if pr is not None:
+            from .warm import diverged  # stdlib only
+
+            for kind, d in sorted(diverged(project, fid, pr["id"], _shared(pr, current_files[pr["id"]], journal_sha)).items()):
+                # Remembered until its script or inputs change (0.22.0): an editor offers no warm preview of such an edit.
+                ps.warnings.append(f"edits are not previewed warm ({kind}): {d['reason']}")
         if pn.get("hidden") and not S.has_pieces(doc, pid):
             # Left behind when its last piece moved away or was removed: never removed silently, so
             # said here, where an editor can offer to remove it.
@@ -455,20 +461,9 @@ def _argv(producer: dict) -> list[str]:
     return argv
 
 
-@dataclass
-class RunResult:
-    producer: str
-    panels: list[str]
-    ok: bool
-    seconds: float
-    output: str = ""
-    error: str | None = None
-
-
-def run_producer(project: Project, fid: str, doc: dict, producer: dict, panels: list[str], *,
-                 staging: Path, on_event: Event | None = None, timeout: float | None = None,
-                 cancelled: Callable[[], bool] | None = None) -> RunResult:
-    staging.mkdir(parents=True, exist_ok=True)
+def producer_env(project: Project, fid: str, doc: dict, producer: dict, panels: list[str], staging: Path) -> dict:
+    """The environment a producer runs in (SPEC.md, Running a producer); a warm worker (0.22.0) runs in
+    the same one, so what it draws is what a build draws."""
     env = dict(os.environ)
     env.update({
         "IDOFIG_ROOT": str(project.root),
@@ -485,6 +480,24 @@ def run_producer(project: Project, fid: str, doc: dict, producer: dict, panels: 
         env.pop("IDOFIG_ONLY", None)
     if doc.get("journal"):
         env["IDOFIG_JOURNAL"] = doc["journal"]
+    return env
+
+
+@dataclass
+class RunResult:
+    producer: str
+    panels: list[str]
+    ok: bool
+    seconds: float
+    output: str = ""
+    error: str | None = None
+
+
+def run_producer(project: Project, fid: str, doc: dict, producer: dict, panels: list[str], *,
+                 staging: Path, on_event: Event | None = None, timeout: float | None = None,
+                 cancelled: Callable[[], bool] | None = None) -> RunResult:
+    staging.mkdir(parents=True, exist_ok=True)
+    env = producer_env(project, fid, doc, producer, panels, staging)
     argv = _argv(producer)
     t0 = time.perf_counter()
     lines: list[str] = []

@@ -847,6 +847,12 @@ def _discovered(root: Path) -> list[str]:
     return sorted(out)
 
 
+# Set by a warm worker (`python -m idofig.warm`) only: called with the context and the (panel id, figure)
+# pairs each save is about to write, so the worker can save them again after the script ends. None in
+# every other run.
+_WARM_HOOK = None
+
+
 def save(*objs, figure: str | None = None) -> SaveReport:
     """Write each panel's SVG and manifest.
 
@@ -877,6 +883,8 @@ def save(*objs, figure: str | None = None) -> SaveReport:
     if ctx is None:
         ctx = resolve_context(figure or (figs[0][1]._idofig["figure"] if figs else None))
 
+    if _WARM_HOOK is not None:  # a warm worker keeps the figures, as they are before this save (idofig.warm, 0.22.0)
+        _WARM_HOOK(ctx, figs)
     report = SaveReport()
     outputs: list[tuple[str, str, str]] = []
     for pid, fig in figs:
