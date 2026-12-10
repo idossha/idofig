@@ -1573,12 +1573,13 @@ with idofig; …`.
 producer's script, run once by the producer's interpreter as `python -m idofig.warm` in the environment a
 build gives it — keeps the matplotlib figures each `idofig.save` was handed, and re-saves a panel from them
 on request, reading figure.json and style.json fresh. That result is **unconfirmed**: it is written only
-under `.idofig/warm/<server pid>/` (never `panels/`, never the lock, never figure.svg), and a build of the
+under `.idofig/warm/<server pid>-<nonce>/` (0.23.0: a pid alone is reused; the directory is held by a lock while its server runs, and the next server removes one whose lock is free) (never `panels/`, never the lock, never figure.svg), and a build of the
 figure — the script run cold — then confirms it. Equal bytes: `warm.confirmed`, and what the build
 published is what was shown. Different: the build's result is the panel, `warm.diverged` says so in words,
-and the divergence is remembered per producer and kind of change (`style` | `size`) in
-`.idofig/warm.json` with the producer's input fingerprint, until its script or inputs change: such a change
-of that producer is then not previewed (`refused`, with the reason), and its panels' status carries the
+and the divergence is remembered per panel and kind of change (`style` | `size`; 0.22 remembered it for
+the whole producer) in `.idofig/warm.json` with the producer's input fingerprint and the idofig and
+matplotlib its last build ran under (the lock's `built_with`), until any of them changes: such a change of
+that panel is then not previewed (`refused`, with the reason), and its panels' status carries the
 warning `edits are not previewed warm (size): …`. It is also appended to `.idofig/journal.jsonl`. A producer
 remembered to diverge on size draws from its size, so once its panels are resized its worker's figures —
 made at the old size — are not used for any change: the worker is started again (`starting`) and the
@@ -1603,38 +1604,81 @@ divergence recorded as `run`.
 
 **When confirmation runs.** `CONFIRM_AFTER_S` (1.5 s) after a figure's last warm save — a drag sends many
 values, one build confirms them — as an ordinary queued build of that figure; `check` and `warm_flush`
-build first whatever is unconfirmed, so nothing that reads the build reads around a preview. A warm result
-drawn from files that changed while it was saved, or that the build drew otherwise (edited since), is
-neither confirmed nor counted as diverged.
+build first whatever is unconfirmed, so nothing that reads the build reads around a preview.
 
-**Bounds.** At most `MAX_WORKERS` (3) live producers per server, the least recently used stopped beyond; a
-worker whose figures exceed `MAX_RSS_MB` (1500) is not kept; one unused for `IDLE_S` (600 s) exits; a
+**Every warm result ends in exactly one event naming it (0.23.0).** A `warm` answer carries `seq`, a number
+unique within the server; the result then ends in one of `warm.confirmed {figure, panels, seq}`,
+`warm.diverged {figure, producer, panels, seq, kind, reason}` or `warm.dropped {figure, panels, seq, code,
+reason}`, where `seq` is `{panel: n}`. A build decides only the results it drew **from the same files** —
+the panel's style.json, size and the producer's fingerprint as the warm save read them; a result the build
+did not draw (another panel's build, a cancelled one) keeps waiting and its timer is armed again (0.22
+dropped every result of the figure on any build, unsaid). `warm.dropped` codes: `superseded` (a newer warm
+save of the panel replaced it, or the build drew the panel from files changed since), `raced` (its files
+changed while it was saved: the next save is coming), `failed` (the confirming build failed), `undecided`
+(three builds of the figure did not draw it).
+
+**Why not warm, as codes (0.23.0).** `warm_start` answers `refused: {producer: {code, reason}}` beside the
+words, and a `refused` panel of `warm_save` carries `code`; `warm.failed` carries `code` and `log` (the
+worker's log under the server's warm directory). The codes (`warm.CODES`): `no-producer`, `not-a-script`
+(its run is not an interpreter and a script), `version` (its interpreter runs another idofig), `failed` (its
+script failed or the worker ended), `timeout`, `memory`, `diverged` (remembered), `removed-override` (the
+worker runs its script again at once, so the next edit is warm — 0.22 refused every later edit of the panel),
+`stopped` (warm_stop or an eviction while it was asked: not a failure, the next `warm_start` starts it),
+`unreadable` (style.json or figure.json is invalid), `not-saved` (its script saved no such panel), `error`.
+`warm.stopped` (an eviction) carries `code: "evicted"`. Every `warm_save` is answered, a result or a refusal,
+within the timeouts below — a worker that dies, hangs or is stopped mid-save, and a preview that cannot be
+composed, answer as refusals.
+
+**What a script can observe of the worker** (known bounds, 0.23.0). The worker's environment is a build's
+(`producer_env`), its working directory the project root, `sys.argv` and `sys.path[0]` the script's, and
+it runs the script as `__main__` with `runpy` — so `__file__` and `__name__` are as in a cold run. Before the
+script runs it has imported only idofig's standard-library modules (`idofig.draw` imports neither
+matplotlib nor numpy): a script that lists `sys.modules` sees `idofig.warm` and `runpy`, and `sys.modules
+["__main__"]` is runpy's temporary module, not a file's. The birth gate compares the worker's own run with
+the build only for panels that are **fresh**: a stale panel's first warm save is checked by its confirming
+build instead, which replaces it if it differs.
+
+**Bounds.** At most `MAX_WORKERS` (3) live producers per server, the least recently used stopped beyond.
+**Memory (0.23.0)** is one budget for all of a server's workers together: `IDOFIG_WARM_MB`, else a quarter of
+the machine's physical memory (8192 MB on a 32 GB machine; 2048 when it cannot be read). A worker's
+resident memory (`ps`, once its script has drawn and after each save; its peak `ru_maxrss` when `ps`
+cannot say) above the whole budget is not kept (`memory`); otherwise the least recently used workers are
+stopped until all fit. What each producer cost — seconds to run, resident MB — is remembered in
+`.idofig/warm.json` (`costs`, keyed like a divergence: fingerprint, idofig and matplotlib), so a later server
+refuses one known to exceed the budget **without running it** (0.22 kept a fixed 1500 MB per worker and ran
+a 35 s, 2 GB producer in full after every server start to learn it again). **Timeouts (0.23.0):** a
+script that has not saved its panels within its producer's `timeout_s` (as a cold run), else
+`BOOT_TIMEOUT_S` (300 s), and a warm save that takes longer than `SAVE_TIMEOUT_S` (120 s) end the worker
+(`timeout`). `.idofig/warm.json` (schema 2) is read and written under a file lock (`.idofig/warm.lock`) and
+replaced atomically, so two servers keep each other's entries; each kind keeps its 256 newest, of figures
+that exist, and a corrupt or older file reads as empty. One unused for `IDLE_S` (600 s) exits; a
 worker exits when its pipe closes or its parent changes (the engine ended, however), and the server stops
 its workers on shutdown. A changed script, input or journal (the producer's shared fingerprint) stops the
 worker: the next `warm_start` runs it again. A producer whose run is not an interpreter and a script is
 not warm, nor one whose interpreter runs another idofig. Requests to a busy worker are batched: one save
 of the union of their panels answers them all, from the files as they are then (latest wins).
 
-**Measured** (scratch copies of five real figures, this machine, one panel per producer; *cold* is
-`idofig build` after the change, *warm* is `warm_save` to its answer, *confirmed* is to `warm.confirmed`):
+**Measured** (0.23.0; scratch copies of five real figures, this machine — 32 GB, so an 8192 MB budget —
+one panel per producer; *cold* is `idofig build` after the change, *warm* is `warm_save` to its answer,
+*confirmed* is to the event that ends its `seq`):
 
-| producer (panels) | worker start | style: cold | style: warm | confirmed | resize: cold | resize: warm |
+| producer (panels) | worker start, kept | style: cold | style: warm | confirmed | resize: cold | resize: warm, verdict |
 |---|---|---|---|---|---|---|
-| fig-1 make (3) | 0.71 s, 128 MB | 0.70 s | **0.21 s** | 2.35 s, equal | 0.73 s | 0.21 s, diverged |
-| story-fig-6 make (4) | 1.77 s, 303 MB | 1.28 s | **0.12 s** | 3.03 s, equal | 1.29 s | 0.12 s, diverged |
-| story-fig-5 make (11) | 2.52 s, 286 MB | 1.21 s | **0.27 s** | 3.00 s, equal | 1.20 s | 0.31 s, diverged |
-| fig-5 maps (1) | 3.08 s, 317 MB | 2.90 s | **1.53 s** | 5.95 s, equal | 2.91 s | 1.38 s, diverged |
-| fig-letter concept (5) | 1.39 s, 178 MB | 0.99 s | **0.13 s** | 2.65 s, equal | 0.98 s | 0.12 s, diverged |
-| fig-letter landscape (1) | refused: 1531 MB | 3.74 s | — | — | 3.36 s | — |
-| fig-letter cortex (2) | refused after 35 s: 1981 MB | 24.3 s | — | — | 22.6 s | — |
+| fig-1 make (3) | 0.78 s, 133 MB | 0.66 s | **0.21 s** | 2.46 s, equal | 0.62 s | 0.24 s, diverged |
+| story-fig-6 make (4) | 1.78 s, 295 MB | 1.30 s | **0.12 s** | 3.14 s, equal | 1.25 s | 0.11 s, diverged |
+| story-fig-5 make (11) | 2.75 s, 319 MB | 1.16 s | **0.30 s** | 3.08 s, equal | 1.20 s | 0.32 s, diverged |
+| fig-5 maps (1) | 3.01 s, 349 MB | 2.98 s | **1.51 s** | 5.83 s, equal | 2.99 s | 1.43 s, diverged |
+| fig-letter concept (5) | 1.22 s, 190 MB | 1.01 s | **0.12 s** | 2.64 s, equal | 0.98 s | 0.12 s, diverged |
+| fig-letter landscape (1) | 3.73 s, 1535 MB | 3.78 s | **0.37 s** | 5.85 s, equal | 3.33 s | 0.37 s, dropped (`failed`: its script refuses the narrower panel) |
+| fig-letter cortex (2) | 32.2 s, 2697 MB | 22.9 s | **13.9 s** | 37.9 s, equal | 22.9 s | 14.6 s, diverged |
 
-So: a style change is shown 3–11× sooner (2× for fig-5, whose one panel takes 1.2 s to save), and every
-one was confirmed equal. A resize is not: all five scripts place their axes in millimetres from their
-figure's width (`layout=None`), so the live figure, made at the old width, draws the new one otherwise —
-each diverged once, was replaced by the build, and after that their resizes wait for the script, as
-before. The two producers that hold large arrays (a landscape grid, cortical meshes) are not kept; for
-cortex most of its 22–25 s is its save (measuring and writing meshes), which no warm path removes.
-Confirmed is later than cold because it waits `CONFIRM_AFTER_S` for edits to pause, then builds.
+So: a style change is shown 2–11× sooner and every one was confirmed equal; the two producers 0.22 refused
+under its 1500 MB-per-worker cap are now kept (together 4.2 GB) and previewed — landscape 10× sooner,
+cortex 1.6× (most of its time is its save: measuring and writing meshes, which no warm path removes). With
+`IDOFIG_WARM_MB=2000` a new server refuses cortex in 0.04 s from its remembered 2697 MB, without running it
+(0.22: 35 s). A resize is not previewed usefully: all these scripts place their axes in millimetres from
+their figure's width, so each diverged once and its resizes then wait for the script. Confirmed is later
+than cold because it waits `CONFIRM_AFTER_S` for edits to pause, then builds.
 
 ## Checks
 
@@ -1726,8 +1770,8 @@ once, through the same code, and prints `{result}` or `{error}`. Every method
 | `new_figure` | `figure, width?, extra?` | creates a figure (`extra`: application keys) |
 | `add_panel` | `figure, panel, template?, script?, image?, place?, letter?, mesh?` | adds a drawn panel (and a producer), or an image panel; `mesh` (a project mesh file) writes the `mesh` template's producer with the file in its `inputs` |
 | `check` | `figures?, run?` | CI's verdict: fresh, reproducible, within the journal's rules; builds any figure with unconfirmed warm results first (0.22.0) |
-| `warm_start` | `figure, producers?` | 0.22.0 (Edits land warm): starts a warm worker per producer (default: every one; a worker that failed is not started again until its script or inputs change); answers `{figure, producers: {id: "starting" \| "ready" \| "not warm: …"}}`; events `warm.ready {figure, producer, seconds, rss_mb}` or `warm.failed {figure, producer, reason}` |
-| `warm_save` | `figure, panels?` | re-saves the panels (default: the stale ones) from the live figures, starting workers as needed; answers once saved `{figure, panels: {id: {state: "warm", svg, manifest, seconds, kind} \| {state: "starting" \| "fresh"} \| {state: "refused", reason}}, preview, confirm_after_s}` — `svg`, `manifest` and `preview` (the figure composed with them) are project-relative paths under `.idofig/warm/`, never a build's. Then, from the confirming build: `warm.confirmed {figure, panels}` or `warm.diverged {figure, producer, panels, kind, reason}` |
+| `warm_start` | `figure, producers?` | 0.22.0 (Edits land warm): starts a warm worker per producer (default: every one; a worker that failed is not started again until its script or inputs change); answers `{figure, producers: {id: "starting" \| "ready" \| "not warm: …"}, refused: {id: {code, reason}}}` (`refused`, 0.23.0); events `warm.ready {figure, producer, seconds, rss_mb}`, `warm.failed {figure, producer, reason, code, log}` or `warm.stopped {figure, producer, reason, code: "evicted"}` |
+| `warm_save` | `figure, panels?` | re-saves the panels (default: the stale ones) from the live figures, starting workers as needed; answers once saved `{figure, panels: {id: {state: "warm", svg, manifest, seconds, kind, seq} \| {state: "starting" \| "fresh"} \| {state: "refused", code, reason}}, preview, confirm_after_s}` — `svg`, `manifest` and `preview` (the figure composed with them) are project-relative paths under `.idofig/warm/`, never a build's. Then each `seq` ends in exactly one of `warm.confirmed {figure, panels, seq}`, `warm.diverged {figure, producer, panels, seq, kind, reason}` or `warm.dropped {figure, panels, seq, code, reason}` (`seq`: `{panel: n}`; 0.23.0). A status panel's `warm` carries its `seq` |
 | `warm_flush` | `figures?` | builds every figure with unconfirmed warm results (answers the build report, or `{ok: true, figures: []}`) |
 | `warm_stop` | `figure?` | `{stopped: [producer ids]}` |
 | `parts` | `figure, panel` | the panel's manifest parts |

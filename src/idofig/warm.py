@@ -7,19 +7,26 @@ Two halves in one module:
 * the **worker** (``python -m idofig.warm RFD WFD IDLE_S SCRIPT [ARGS…]``), run with the producer's
   interpreter in the environment a build gives it: it runs the script once (its saves go to a private
   directory), keeps the figures each ``idofig.save`` wrote, and re-saves panels on request, reading
-  figure.json and style.json fresh. It imports matplotlib; it is never imported by the engine.
+  figure.json and style.json fresh. It imports matplotlib only when the script does; it is never
+  imported by the engine.
 * the **pool** (:class:`Warm`), the server's side: standard library only (rule 7). It starts, feeds,
-  bounds and stops workers, writes their results under ``.idofig/warm/<server pid>/`` — never where a
-  build's panels are — and, after a build of the figure, compares each warm result with what the run
-  of the script drew: equal, it is confirmed; different, the run's result is the build and the engine
-  remembers that this producer's warm path diverged for that kind of change (``.idofig/warm.json``).
+  bounds and stops workers, writes their results under ``.idofig/warm/<server pid>-<nonce>/`` — never
+  where a build's panels are — and, after a build of the figure, compares each warm result with what the
+  run of the script drew: equal, it is confirmed; different, the run's result is the build and the engine
+  remembers that this producer's warm path diverged for that panel and kind of change
+  (``.idofig/warm.json``).
 
 Nothing warm is ever recorded as fresh: panel.svg, manifest.json, the lock and figure.svg are written
 only by a build, so a crash leaves the panel stale, never fresh with an unconfirmed drawing.
+
+Every warm result carries a ``seq`` (0.23.0), and ends in exactly one event naming it: ``warm.confirmed``,
+``warm.diverged`` or ``warm.dropped`` (a newer save of the panel replaced it, it was edited while saved,
+the confirming build failed or never drew it from its files).
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -29,18 +36,31 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
-# Measured on five real figures (SPEC.md, *Edits land warm*); constants, not settings.
+# Measured on five real figures (SPEC.md, *Edits land warm*).
 CONFIRM_AFTER_S = 1.5  # a run of the script confirms the warm results once a figure's edits pause this long
 IDLE_S = 600  # a worker no edit has used for ten minutes exits
 MAX_WORKERS = 3  # live producers per server; the least recently used one is stopped beyond
-MAX_RSS_MB = 1500  # a worker larger than this after its script ran is not kept
+# A script that has not saved its panels by then is given up on (a producer's `timeout_s` wins, as for a
+# cold run): the slowest real producer measured booted in 35 s.
+BOOT_TIMEOUT_S = 300
+SAVE_TIMEOUT_S = 120  # one warm save (of every panel asked): the slowest measured, 12 mesh panels, ~22 s
+# The resident memory all of a server's warm workers may hold together, as a share of the machine's
+# physical memory, unless IDOFIG_WARM_MB sets it (SPEC.md, *Bounds*).
+MEMORY_SHARE = 0.25
 # Re-applied from scratch by every save (a save's Undo, `forget_offsets`): may be removed from style.json
 # between two warm saves. Every other override is set with matplotlib's setter and stays set on the live
 # figure (SPEC.md, *All of this lasts one save*), so removing one cannot be previewed warm.
 PER_SAVE = {"dx_mm", "dy_mm", "scale", "rotate", "w_mm", "h_mm", "ncols", "order", "vertices"}
-PROTOCOL = 1
+PROTOCOL = 2
+# Why a producer is not warm or a panel not previewed (SPEC.md lists them with their words).
+CODES = ("no-producer", "not-a-script", "version", "failed", "timeout", "memory", "diverged", "removed-override",
+         "stopped", "unreadable", "not-saved", "error")
+DROPPED = ("superseded", "raced", "failed", "undecided")  # why a warm result ends without a decision
+KEPT_RECORDS = 256  # entries of each kind in .idofig/warm.json, the newest
+_TIMEOUT = object()
 
 
 def _sha(data: bytes) -> str:
@@ -55,6 +75,28 @@ def _rss_of(pid: int) -> float:
         return round(int(out.strip()) / 1024, 1)
     except (OSError, ValueError, subprocess.SubprocessError):
         return 0.0
+
+
+def budget_mb() -> float:
+    """What a server's warm workers may hold together, in MB: ``IDOFIG_WARM_MB``, else MEMORY_SHARE of the
+    machine's physical memory (2048 when it cannot be read)."""
+    env = os.environ.get("IDOFIG_WARM_MB")
+    if env:
+        try:
+            if (v := float(env)) > 0:
+                return v
+        except ValueError:
+            pass
+    try:
+        return round(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**20 * MEMORY_SHARE)
+    except (ValueError, OSError, AttributeError):
+        return 2048.0
+
+
+def _line(text: str, n: int = 300) -> str:
+    """A reason made one bounded line: it reaches a GUI and an agent's context."""
+    s = " ".join(str(text).split())
+    return s if len(s) <= n else s[: n - 1] + "…"
 
 
 # ----------------------------------------------------------------------------- the worker
@@ -81,10 +123,19 @@ def _restore(where: list) -> None:
         ax._set_position(active, which="active")
 
 
+def _peak_mb() -> float:
+    import resource
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(peak / 2**20 if sys.platform == "darwin" else peak / 1024, 1)  # bytes on macOS, KB elsewhere
+
+
 def worker(argv: list[str]) -> int:
     rfd, wfd, idle, script, args = int(argv[0]), int(argv[1]), float(argv[2]), argv[3], argv[4:]
     out = os.fdopen(wfd, "w", encoding="utf-8", buffering=1)
     send = lambda obj: out.write(json.dumps(obj) + "\n")  # noqa: E731
+    # What the script can see of this process before it runs (SPEC.md, *What a script can observe*):
+    # idofig's standard-library modules, never matplotlib or numpy — `idofig.draw` imports neither.
     from . import draw
     from . import spec as S
     from ._version import __version__
@@ -109,8 +160,9 @@ def worker(argv: list[str]) -> int:
         if exc.code not in (None, 0):
             send({"error": f"the script exited with {exc.code}"})
             return 1
-    except BaseException:  # noqa: BLE001 — told to the engine, which runs the script cold
-        send({"error": "the script failed:\n" + traceback.format_exc()[-2000:]})
+    except BaseException as exc:  # noqa: BLE001 — told to the engine, which runs the script cold
+        traceback.print_exc()  # into the worker's log, whole
+        send({"error": f"the script failed: {type(exc).__name__}: {exc}"})
         return 1
     seconds = time.perf_counter() - t0
     if not kept:
@@ -118,8 +170,9 @@ def worker(argv: list[str]) -> int:
         return 1
     applied = {pid: _keys(S.load_style(ctx.project.panel_dir(ctx.figure_id, pid) / "style.json"))
                for pid, (ctx, *_) in kept.items()}
+    mpl = sys.modules.get("matplotlib")
     send({"ready": True, "protocol": PROTOCOL, "version": __version__, "panels": sorted(kept),
-          "seconds": round(seconds, 3)})
+          "seconds": round(seconds, 3), "matplotlib": getattr(mpl, "__version__", None), "peak_mb": _peak_mb()})
     parent = os.getppid()
     inp = os.fdopen(rfd, "r", encoding="utf-8")
     idle_since = time.monotonic()
@@ -139,7 +192,7 @@ def worker(argv: list[str]) -> int:
         saved, refused = {}, {}
         for pid in req["save"]:
             if pid not in kept:
-                refused[pid] = "its script did not save it in this worker"
+                refused[pid] = {"code": "not-saved", "reason": "its script did not save it in this worker"}
                 continue
             ctx, fig, where = kept[pid]
             path = ctx.project.panel_dir(ctx.figure_id, pid) / "style.json"
@@ -148,13 +201,14 @@ def worker(argv: list[str]) -> int:
                 style = S.load_style(path)
                 entry = S.panel_entry(S.load_figure(ctx.project.figure_json(ctx.figure_id)), pid)
             except Exception as exc:  # noqa: BLE001 — an invalid file: the run of the script says so
-                refused[pid] = f"cannot read its files ({exc})"
+                refused[pid] = {"code": "unreadable", "reason": f"cannot read its files ({exc})"}
                 continue
             gone = sorted(f"{a}.{b}" for a, b in applied[pid] - _keys(style))
             if gone:
                 # The live figure still draws what a removed override set: previewing it would be wrong.
-                refused[pid] = (f"style overrides were removed ({', '.join(gone[:4])}), which a live figure keeps "
-                                "drawing: it is shown once the script runs")
+                refused[pid] = {"code": "removed-override", "reason": (
+                    f"style overrides were removed ({', '.join(gone[:4])}), which a live figure keeps drawing: it is "
+                    "shown once the script runs")}
                 continue
             size = (mm_to_in(entry["place"]["w"]), mm_to_in(entry["place"]["h"]))
             t = time.perf_counter()
@@ -163,7 +217,7 @@ def worker(argv: list[str]) -> int:
                 _restore(where)
                 svg, manifest = draw._save_one(ctx, pid, fig, draw.SaveReport())
             except Exception as exc:  # noqa: BLE001
-                refused[pid] = f"the warm save failed ({type(exc).__name__}: {exc})"
+                refused[pid] = {"code": "error", "reason": f"the warm save failed ({type(exc).__name__}: {exc})"}
                 continue
             after = path.read_bytes() if path.is_file() else None
             d = Path(req["out"]) / pid
@@ -181,48 +235,108 @@ def worker(argv: list[str]) -> int:
         send({"saved": saved, "refused": refused})
 
 
-# ----------------------------------------------------------------------------- the pool (the server's side)
+# ----------------------------------------------------------------------------- what is remembered
 
 
 def _record_path(project) -> Path:
     return project.state_dir / "warm.json"
 
 
-def divergences(project) -> dict:
-    """``{figure: {producer: {kind: {fingerprint, panel, at, reason}}}}``: where a run of the script drew
-    otherwise than its warm preview, for those inputs (``fingerprint``: the producer's shared hash)."""
+def _read_record(project) -> dict:
+    """``.idofig/warm.json`` (schema 2, 0.23.0): ``{schema, diverged: {"<fig>/<producer>/<panel>/<kind>":
+    {fingerprint, versions, panel, at, reason}}, costs: {"<fig>/<producer>": {fingerprint, versions,
+    seconds, rss_mb, at}}}``. Anything else — a 0.22 file, a corrupt one — reads as empty."""
     from .fsutil import read_json
 
     try:
         doc = read_json(_record_path(project))
-        return doc if isinstance(doc, dict) else {}
-    except (FileNotFoundError, ValueError):
-        return {}
+    except (FileNotFoundError, ValueError, OSError):
+        return {"schema": 2, "diverged": {}, "costs": {}}
+    if not isinstance(doc, dict) or doc.get("schema") != 2:
+        return {"schema": 2, "diverged": {}, "costs": {}}
+    return {"schema": 2, **{k: v if isinstance(v := doc.get(k), dict) else {} for k in ("diverged", "costs")}}
 
 
-def diverged(project, fid: str, prid: str, shared: str) -> dict[str, dict]:
-    """This producer's divergences that still hold: recorded for the inputs it has now."""
-    return {k: v for k, v in divergences(project).get(fid, {}).get(prid, {}).items()
-            if isinstance(v, dict) and v.get("fingerprint") == shared}
+def _update_record(project, change) -> None:
+    """Read, change and write ``.idofig/warm.json`` under a file lock, so two servers never lose each
+    other's entries (0.22 read-modified-wrote under an in-process lock); each kind keeps its newest
+    KEPT_RECORDS entries, of figures that still exist."""
+    from .fsutil import dump_json, write_atomic
+
+    with open(project.state_dir / "warm.lock", "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            doc = _read_record(project)
+            change(doc)
+            for kind in ("diverged", "costs"):
+                items = [(k, v) for k, v in doc[kind].items() if isinstance(v, dict)
+                         and project.figure_json(k.split("/")[0]).is_file()]
+                items.sort(key=lambda kv: str(kv[1].get("at", "")))
+                doc[kind] = dict(items[-KEPT_RECORDS:])
+            write_atomic(_record_path(project), dump_json(doc))
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def built_versions(project, fid: str, prid: str) -> dict:
+    """The idofig and matplotlib a producer's last build ran under (the lock's ``built_with``): with its
+    input fingerprint, what a remembered divergence or cost holds for. An upgrade, once built, forgets it."""
+    from .build import _versions, read_lock
+
+    return _versions(read_lock(project, fid), prid)
+
+
+def diverged(project, fid: str, prid: str, shared: str, versions: dict | None = None) -> dict[tuple[str, str], dict]:
+    """``{(panel, kind): {fingerprint, versions, panel, at, reason}}``: where a run of this producer's script
+    drew otherwise than its warm preview, for the inputs and versions it has now (``panel`` ``*``: the
+    whole producer — its worker's own run drew a fresh panel otherwise)."""
+    versions = built_versions(project, fid, prid) if versions is None else versions
+    out = {}
+    for key, v in _read_record(project)["diverged"].items():
+        parts = key.split("/")
+        if (len(parts) == 4 and parts[:2] == [fid, prid] and isinstance(v, dict) and v.get("fingerprint") == shared
+                and v.get("versions") == versions):
+            out[(parts[2], parts[3])] = v
+    return out
+
+
+def remembered_cost(project, fid: str, prid: str, shared: str) -> dict | None:
+    v = _read_record(project)["costs"].get(f"{fid}/{prid}")
+    return v if isinstance(v, dict) and v.get("fingerprint") == shared \
+        and v.get("versions") == built_versions(project, fid, prid) else None
 
 
 KIND_WORDS = {"style": "a style change", "size": "a size change", "run": "any change"}
+
+
+# ----------------------------------------------------------------------------- the pool (the server's side)
 
 
 class _Worker:
     def __init__(self, fid: str, prid: str, shared: str):
         self.fid, self.prid, self.shared = fid, prid, shared
         self.proc: subprocess.Popen | None = None
-        self.send = self.recv = None
+        self.rfd: int | None = None  # worker → engine, read with a deadline (`_read`)
+        self.wfd: int | None = None  # engine → worker
+        self.buf = b""
+        self.reading = False  # a thread is reading rfd: it closes the pipes once the worker is stopped
         self.state = "starting"  # starting | ready | stopped
         self.reason: str | None = None
-        self.failed = False  # stopped because it cannot be warm (not idle or evicted): not started again
+        self.code: str | None = None
+        self.failed = False  # stopped because it cannot be warm (not idle, evicted or stopped): not started again
         self.panels: list[str] = []
         self.used = time.monotonic()
         self.rss_mb = 0.0
+        self.versions: dict = {}
+        self.restart = False  # its live figure keeps a removed override: run its script again
         self.lock = threading.Lock()  # one request at a time
-        self.waiting: list = []  # (rid, panels) asked while it was busy: answered by one save
+        self.waiting: list = []  # (rid, panels, box) asked while it was busy: answered by one save
         self.sizes: dict = {}  # its panels' sizes when its script ran: what its live figures were made at
+
+
+def _refused(code: str, reason: str) -> dict:
+    assert code in CODES, code
+    return {"state": "refused", "code": code, "reason": _line(reason)}
 
 
 class Warm:
@@ -231,16 +345,21 @@ class Warm:
     def __init__(self, project, notify, reply, schedule_confirm):
         self.project = project
         self.notify, self.reply, self.schedule_confirm = notify, reply, schedule_confirm
-        self.dir = project.state_dir / "warm" / str(os.getpid())
+        base = project.state_dir / "warm"
+        # <pid>-<nonce>, held by a lock for this server's life (0.23.0): keyed on the pid alone, a reused pid
+        # kept a dead server's directory, or let a new server read its stale files.
+        self.dir = base / f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self.dir.mkdir(parents=True)
+        self._owner = open(self.dir / ".owner", "w")
+        fcntl.flock(self._owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.workers: dict[tuple[str, str], _Worker] = {}
         self.results: dict[str, dict[str, dict]] = {}  # figure → panel → its latest warm result
         self.timers: dict[str, threading.Timer] = {}
-        self.lock = threading.Lock()
-        base = project.state_dir / "warm"
-        if base.is_dir():  # a dead server's previews: never read, removed
-            for d in base.iterdir():
-                if d.name.isdigit() and not _alive(int(d.name)):
-                    shutil.rmtree(d, ignore_errors=True)
+        self.seq = 0
+        self.lock = threading.RLock()
+        for d in base.iterdir():  # a dead server's previews: never read, removed
+            if d != self.dir and d.is_dir() and _dead(d):
+                shutil.rmtree(d, ignore_errors=True)
 
     # -- eligibility
     def _producer(self, fid: str, prid: str):
@@ -260,72 +379,97 @@ class Warm:
 
         argv = _argv(pr)
         if len(argv) < 2 or not argv[1].endswith(".py") or not (self.project.root / argv[1]).is_file():
-            return f"its run ({' '.join(pr['run'])}) is not an interpreter followed by a script"
+            return f"its run ({_line(' '.join(pr['run']), 120)}) is not an interpreter followed by a script"
         return [argv[0], "-m", "idofig.warm", "{rfd}", "{wfd}", str(IDLE_S), *argv[1:]]
 
     # -- workers
-    def start(self, fid: str, prid: str) -> str:
-        """Start the producer's worker unless it runs or cannot; answers its state, or why not."""
+    def start(self, fid: str, prid: str) -> tuple[str, str | None]:
+        """Start the producer's worker unless it runs or cannot: ``(its state, None)``, or
+        ``("not warm: why", code)``."""
         doc, pr, shared = self._producer(fid, prid)
         if pr is None:
-            return f"no producer {prid!r}"
+            return f"not warm: no producer {prid!r}", "no-producer"
         key = (fid, prid)
         with self.lock:
             w = self.workers.get(key)
             if w is not None and w.state != "stopped" and w.shared == shared:
-                return w.state
+                return w.state, None
             if w is not None and w.failed and w.shared == shared:
-                return f"not warm: {w.reason}"  # until its script or inputs change: it would fail again
+                return f"not warm: {w.reason}", w.code  # until its script or inputs change: it would fail again
             if w is not None:
                 self._stop(w, "its script or inputs changed")
-            if (d := diverged(self.project, fid, prid, shared).get("run")) is not None:
-                return f"not warm: {d['reason']}"
+            if (d := diverged(self.project, fid, prid, shared).get(("*", "run"))) is not None:
+                return f"not warm: {d['reason']}", "diverged"
             argv = self._argv(pr)
             if isinstance(argv, str):
-                return f"not warm: {argv}"
+                return f"not warm: {argv}", "not-a-script"
+            # Known to exceed the budget, for these inputs and versions: refused without running it (0.23.0:
+            # 0.22 ran a 35 s, 2 GB producer in full after every server start to learn it again).
+            cost = remembered_cost(self.project, fid, prid, shared)
+            if cost is not None and cost.get("rss_mb", 0) > (budget := budget_mb()):
+                return (f"not warm: its live figures took {cost['rss_mb']:.0f} MB when last measured ({cost['at']}), "
+                        f"more than the {budget:.0f} MB warm workers may hold (IDOFIG_WARM_MB sets it)"), "memory"
             w = _Worker(fid, prid, shared)
             w.sizes = _sizes(doc, pr)
             self.workers[key] = w
             self._evict()
         threading.Thread(target=self._boot, args=(w, doc, pr, argv), daemon=True, name=f"warm-{fid}-{prid}").start()
-        return "starting"
+        return "starting", None
 
     def _boot(self, w: _Worker, doc: dict, pr: dict, argv: list[str]) -> None:
         from ._version import __version__
         from .build import figure_status, producer_env
 
+        if w.state == "stopped":  # stopped (or its server closed) before this thread ran: nothing to make
+            return
         birth = self.dir / "birth" / f"{w.fid}-{w.prid}"
         shutil.rmtree(birth, ignore_errors=True)
         birth.mkdir(parents=True)
         r1, w1 = os.pipe()  # engine → worker
         r2, w2 = os.pipe()  # worker → engine
         argv = [a.format(rfd=r1, wfd=w2) for a in argv]
-        log = open(self.dir / f"{w.fid}-{w.prid}.log", "w", encoding="utf-8")
+        logpath = self.dir / f"{w.fid}-{w.prid}.log"
         t0 = time.perf_counter()
         try:
-            w.proc = subprocess.Popen(argv, cwd=self.project.root, pass_fds=(r1, w2), stdin=subprocess.DEVNULL,
-                                      stdout=log, stderr=subprocess.STDOUT,
-                                      env=producer_env(self.project, w.fid, doc, pr, list(pr["panels"]), birth))
+            with open(logpath, "w", encoding="utf-8") as log:
+                proc = subprocess.Popen(argv, cwd=self.project.root, pass_fds=(r1, w2), stdin=subprocess.DEVNULL,
+                                        stdout=log, stderr=subprocess.STDOUT,
+                                        env=producer_env(self.project, w.fid, doc, pr, list(pr["panels"]), birth))
         except OSError as exc:
-            os.close(r1), os.close(w1), os.close(r2), os.close(w2)
-            return self._failed(w, f"cannot start {argv[0]!r}: {exc}")
-        finally:
-            log.close()
+            for fd in (r1, w1, r2, w2):
+                os.close(fd)
+            return self._failed(w, f"cannot start {argv[0]!r}: {exc}", "failed")
         os.close(r1)
         os.close(w2)
-        w.send = os.fdopen(w1, "w", encoding="utf-8", buffering=1)
-        w.recv = os.fdopen(r2, "r", encoding="utf-8")
-        msg = self._read(w)
+        with self.lock:
+            w.proc, w.wfd, w.rfd, w.reading = proc, w1, r2, True
+            stopped = w.state == "stopped"  # stopped while it started (0.22 set it ready regardless)
+        if stopped:
+            self._kill(proc)
+            return self._done_reading(w)
+        msg = self._read(w, float(pr.get("timeout_s") or BOOT_TIMEOUT_S))
+        with self.lock:
+            stopped = w.state == "stopped"
+        if stopped:
+            return self._done_reading(w)
+        self._done_reading(w, keep_open=True)
+        if msg is _TIMEOUT:
+            return self._failed(w, f"its script did not finish within {pr.get('timeout_s') or BOOT_TIMEOUT_S:g} s",
+                                "timeout")
         if msg is None or "error" in msg:
-            tail = (self.dir / f"{w.fid}-{w.prid}.log").read_text(encoding="utf-8", errors="replace")[-1500:]
-            return self._failed(w, (msg or {}).get("error") or f"the worker ended before its script did:\n{tail}")
+            tail = logpath.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-1:] or ["no output"]
+            return self._failed(w, (msg or {}).get("error") or f"the worker ended before its script did ({tail[0]})",
+                                "failed")
         if msg.get("protocol") != PROTOCOL or msg.get("version") != __version__:
             return self._failed(w, f"its producer runs idofig {msg.get('version')}, this engine {__version__}: warm "
-                                   "edits need the same idofig on both sides")
-        rss = _rss_of(w.proc.pid)
-        if rss > MAX_RSS_MB:
-            return self._failed(w, f"its live figures take {rss:.0f} MB, more than the {MAX_RSS_MB} MB a warm "
-                                   "producer may hold")
+                                   "edits need the same idofig on both sides", "version")
+        # Resident memory once the script has drawn; its peak when `ps` cannot say (never skipped).
+        rss = _rss_of(proc.pid) or float(msg.get("peak_mb") or 0)
+        w.versions = {"idofig": msg.get("version"), "matplotlib": msg.get("matplotlib")}
+        self._remember_cost(w, float(msg.get("seconds") or 0), rss)
+        if rss > (budget := budget_mb()):
+            return self._failed(w, f"its live figures take {rss:.0f} MB, more than the {budget:.0f} MB warm workers "
+                                   "may hold (IDOFIG_WARM_MB sets it)", "memory")
         # The birth gate: what the worker's own run drew equals what a build published, for every panel
         # the lock says is fresh. A worker that cannot reproduce the build would only ever preview wrong.
         fresh = {p.id for p in figure_status(self.project, w.fid).panels if p.state == "fresh"}
@@ -333,52 +477,121 @@ class Warm:
             pub = self.project.panel_dir(w.fid, pid) / "panel.svg"
             mine = birth / pid / "panel.svg"
             if pid in fresh and mine.is_file() and mine.read_bytes() != pub.read_bytes():
-                self._record(w.fid, w.prid, "run", w.shared, pid,
-                             f"its script run under the warm worker draws {pid!r} otherwise than a build")
-                return self._failed(w, f"its script run under the warm worker draws {pid!r} otherwise than a build")
+                why = f"its script run under the warm worker draws {pid!r} otherwise than a build"
+                self._record_divergence(w.fid, w.prid, "*", "run", w.shared, pid, why)
+                return self._failed(w, why, "diverged")
         shutil.rmtree(birth, ignore_errors=True)
-        w.panels, w.rss_mb, w.state = msg["panels"], rss, "ready"
+        with self.lock:
+            if w.state == "stopped":
+                return
+            w.panels, w.rss_mb, w.state = msg["panels"], rss, "ready"
         self.notify({"event": "warm.ready", "figure": w.fid, "producer": w.prid,
                      "seconds": round(time.perf_counter() - t0, 3), "rss_mb": w.rss_mb})
+        self._fit_budget(keep=w)
         self._serve_waiting(w)
 
-    def _read(self, w: _Worker) -> dict | None:
+    def _read(self, w: _Worker, timeout: float):
+        """One message from the worker: a dict, None when it ended, ``_TIMEOUT`` past ``timeout`` (0.22
+        read with no deadline: a script that never finished left its worker `starting` for ever)."""
+        deadline = time.monotonic() + timeout
+        while b"\n" not in w.buf:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return _TIMEOUT
+            try:
+                ready, _, _ = select.select([w.rfd], [], [], left)
+                if not ready:
+                    return _TIMEOUT
+                chunk = os.read(w.rfd, 65536)
+            except (OSError, ValueError, TypeError):
+                return None
+            if not chunk:
+                return None
+            w.buf += chunk
+        line, w.buf = w.buf.split(b"\n", 1)
         try:
-            line = w.recv.readline()
-        except (OSError, ValueError):
+            return json.loads(line)
+        except ValueError:
             return None
-        return json.loads(line) if line else None
 
-    def _failed(self, w: _Worker, reason: str) -> None:
-        w.failed = True
-        self._stop(w, reason)
-        self.notify({"event": "warm.failed", "figure": w.fid, "producer": w.prid, "reason": reason})
-        batch, w.waiting = w.waiting, []
-        self._deliver(w.fid, batch, {p: {"state": "refused", "reason": f"not warm: {reason}"}
-                                     for _, ps, _ in batch for p in ps}, {})
+    def _done_reading(self, w: _Worker, keep_open: bool = False) -> None:
+        with self.lock:
+            w.reading = False
+            if w.state == "stopped" and not keep_open:
+                self._close(w)
 
-    def _stop(self, w: _Worker, reason: str) -> None:
-        if w.state == "stopped":
-            return
-        w.state, w.reason = "stopped", reason
-        for f in (w.send, w.recv):
+    def _close(self, w: _Worker) -> None:
+        """Close the pipes (under self.lock, by whoever reads last): closed while another thread read
+        them, the fd could be reused by another file under its select."""
+        for name in ("rfd", "wfd"):
+            fd = getattr(w, name)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(w, name, None)
+
+    @staticmethod
+    def _kill(proc) -> None:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
             try:
-                f and f.close()
-            except OSError:
-                pass
-        if w.proc is not None and w.proc.poll() is None:
-            w.proc.terminate()
-            try:
-                w.proc.wait(timeout=5)
+                proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                w.proc.kill()
-                w.proc.wait()
+                proc.kill()
+                proc.wait()
+
+    def _failed(self, w: _Worker, reason: str, code: str) -> None:
+        """``w`` cannot be warm (for these inputs): stopped, said, and not started again. A worker stopped
+        on purpose first (warm_stop, eviction) is no failure (0.22 read its closed pipe as one, and kept it
+        `not warm` until its script changed)."""
+        reason = _line(reason)
+        with self.lock:
+            if w.state == "stopped":
+                return
+            w.failed = True
+            self._stop(w, reason, code)
+            batch, w.waiting = w.waiting, []
+        self.notify({"event": "warm.failed", "figure": w.fid, "producer": w.prid, "reason": reason, "code": code,
+                     "log": str(Path(self.dir.name) / f"{w.fid}-{w.prid}.log")})
+        self._deliver(w.fid, batch, {p: _refused(code, f"not warm: {reason}") for _, ps, _ in batch for p in ps}, {})
+
+    def _stop(self, w: _Worker, reason: str, code: str = "stopped") -> None:
+        with self.lock:
+            if w.state == "stopped":
+                return
+            w.state, w.reason, w.code = "stopped", reason, code
+            proc = w.proc
+        self._kill(proc)  # a worker still booting has none yet: _boot kills it once it has
+        with self.lock:
+            if not w.reading:
+                self._close(w)
 
     def _evict(self) -> None:
-        live = sorted((w for w in self.workers.values() if w.state != "stopped"), key=lambda w: w.used)
-        for w in live[:max(0, len(live) - MAX_WORKERS)]:
-            self._stop(w, f"more than {MAX_WORKERS} producers were warm; it was used least recently")
-            self.notify({"event": "warm.stopped", "figure": w.fid, "producer": w.prid, "reason": w.reason})
+        with self.lock:
+            live = sorted((w for w in self.workers.values() if w.state != "stopped"), key=lambda w: w.used)
+            for w in live[:max(0, len(live) - MAX_WORKERS)]:
+                self._stop(w, f"more than {MAX_WORKERS} producers were warm; it was used least recently", "stopped")
+                self.notify({"event": "warm.stopped", "figure": w.fid, "producer": w.prid, "reason": w.reason,
+                             "code": "evicted"})
+
+    def _fit_budget(self, keep: _Worker | None = None) -> None:
+        """Stop the least recently used workers until all hold no more than the budget together."""
+        budget = budget_mb()
+        with self.lock:
+            live = sorted((w for w in self.workers.values() if w.state == "ready"), key=lambda w: w.used)
+            total = sum(w.rss_mb for w in live)
+            for w in live:
+                if total <= budget:
+                    break
+                if w is keep:
+                    continue
+                self._stop(w, f"warm workers held {total:.0f} MB together, more than the {budget:.0f} MB budget; it "
+                              "was used least recently", "stopped")
+                self.notify({"event": "warm.stopped", "figure": w.fid, "producer": w.prid, "reason": w.reason,
+                             "code": "evicted"})
+                total -= w.rss_mb
 
     def stop(self, fid: str | None = None) -> list[str]:
         with self.lock:
@@ -393,13 +606,22 @@ class Warm:
 
     def close(self) -> None:
         self.stop()
-        for t in self.timers.values():
-            t.cancel()
+        with self.lock:
+            for t in self.timers.values():
+                t.cancel()
+        self._owner.close()
         shutil.rmtree(self.dir, ignore_errors=True)
 
     # -- saving
     def save(self, rid, fid: str, panels: list[str] | None) -> None:
-        """Re-save ``panels`` of ``fid`` warm (default: its stale ones) and answer ``rid`` once saved."""
+        """Re-save ``panels`` of ``fid`` warm (default: its stale ones) and answer ``rid`` once saved: every
+        request is answered, a result or a refusal, in bounded time."""
+        try:
+            self._save(rid, fid, panels)
+        except Exception as exc:  # noqa: BLE001 — never an unanswered request
+            self.reply(rid, error=exc)
+
+    def _save(self, rid, fid: str, panels: list[str] | None) -> None:
         from . import spec as S
         from .build import figure_status
 
@@ -412,32 +634,36 @@ class Warm:
             s = st.get(pid)
             pr = S.producer_of(doc, pid)
             if s is None or pr is None:
-                answer[pid] = {"state": "refused", "reason": "no producer draws it"}
+                answer[pid] = _refused("no-producer", "no producer draws it")
             elif s.state == "fresh":
                 answer[pid] = {"state": "fresh"}
             else:
                 by_worker.setdefault(pr["id"], []).append(pid)
         pending = []
         for prid, pids in by_worker.items():
-            state = self.start(fid, prid)
-            if state.startswith("not warm") or state.startswith("no producer"):
-                answer.update({p: {"state": "refused", "reason": state} for p in pids})
+            state, code = self.start(fid, prid)
+            if code is not None:
+                answer.update({p: _refused(code, state) for p in pids})
                 continue
-            w = self.workers[(fid, prid)]
             _, pr, shared = self._producer(fid, prid)
             kinds = diverged(self.project, fid, prid, shared)
-            if "size" in kinds and w.state != "stopped" and w.sizes != _sizes(doc, pr):
+            with self.lock:
+                w = self.workers[(fid, prid)]
+            if any(k == "size" for _, k in kinds) and w.state != "stopped" and w.sizes != _sizes(doc, pr):
                 # This script reads its size: figures made at the old one draw a style change otherwise
                 # too (measured on four real figures, each placing its axes in mm from its width).
+                self._stop(w, "its panels were resized and its script draws from its size: it runs again")
+                state, code = self.start(fid, prid)
+                if code is not None:
+                    answer.update({p: _refused(code, state) for p in pids})
+                    continue
                 with self.lock:
-                    self._stop(w, "its panels were resized and its script draws from its size: it runs again")
-                state = self.start(fid, prid)
-                w = self.workers[(fid, prid)]
+                    w = self.workers[(fid, prid)]
             ok = []
             for p in pids:
                 kind = self._kind(fid, p, doc)
-                if kind in kinds:
-                    answer[p] = {"state": "refused", "reason": f"not previewed: {kinds[kind]['reason']}"}
+                if (p, kind) in kinds:
+                    answer[p] = _refused("diverged", f"not previewed: {kinds[(p, kind)]['reason']}")
                 else:
                     ok.append(p)
             if not ok:
@@ -450,8 +676,10 @@ class Warm:
             self.reply(rid, {"figure": fid, "panels": answer})
             return
         box = {"left": len(pending), "answer": answer}
-        for w, ok in pending:
-            w.waiting.append((rid, ok, box))
+        with self.lock:
+            for w, ok in pending:
+                w.waiting.append((rid, ok, box))
+        for w, _ in pending:
             threading.Thread(target=self._serve_waiting, args=(w,), daemon=True).start()
 
     def _kind(self, fid: str, pid: str, doc: dict) -> str:
@@ -463,79 +691,158 @@ class Warm:
 
     def _serve_waiting(self, w: _Worker) -> None:
         """Answer every request waiting on ``w`` with one save of the union of their panels: a drag sends
-        many values, the files hold the latest, and one save of them answers all."""
+        many values, the files hold the latest, and one save of them answers all. A request waiting on a
+        worker stopped meanwhile is answered with a refusal."""
         if not w.lock.acquire(blocking=False):
             return  # the thread holding it takes these too
         try:
-            while w.waiting and w.state == "ready":
-                batch, w.waiting = w.waiting, []
+            while True:
+                with self.lock:
+                    if not w.waiting:
+                        break
+                    batch, w.waiting = w.waiting, []
+                    live = w.state == "ready"
+                    w.reading = live
                 pids = sorted({p for _, ps, _ in batch for p in ps})
-                out = self.dir / w.fid
-                w.used = time.monotonic()
-                try:
-                    w.send.write(json.dumps({"save": pids, "out": str(out)}) + "\n")
-                    msg = self._read(w)
-                except (OSError, ValueError):
-                    msg = None
-                if msg is None:
-                    self._failed(w, "the worker ended (it may have run out of memory)")
-                    msg = {"saved": {}, "refused": {p: "the worker ended" for p in pids}}
-                w.rss_mb = _rss_of(w.proc.pid) if w.state == "ready" else w.rss_mb
-                done = self._results(w, msg)
-                self._deliver(w.fid, batch, done, {**self._preview(w.fid), "confirm_after_s": CONFIRM_AFTER_S})
-                if w.rss_mb > MAX_RSS_MB:
-                    self._failed(w, f"its live figures grew to {w.rss_mb:.0f} MB, past {MAX_RSS_MB} MB")
+                dropped: list = []
+                if not live:
+                    done, extra = {p: _refused(w.code or "stopped", f"not warm: {w.reason or 'the worker stopped'}")
+                                   for p in pids}, {}
+                else:
+                    try:
+                        done, extra, dropped = self._save_batch(w, pids)
+                    except Exception as exc:  # noqa: BLE001 — 0.22 left the whole batch unanswered
+                        done, extra = {p: _refused("error", f"the warm save failed ({type(exc).__name__}: {exc})")
+                                       for p in pids}, {}
+                    finally:
+                        self._done_reading(w)
+                self._deliver(w.fid, batch, done, extra)
+                self._drop(w.fid, dropped)
         finally:
             w.lock.release()
-        if w.waiting and w.state == "ready":
+        if w.restart:
+            w.restart = False
+            self._stop(w, "its live figure keeps a removed style override: its script runs again")
+            self.start(w.fid, w.prid)
+        with self.lock:
+            again = bool(w.waiting)
+        if again:
             self._serve_waiting(w)
+
+    def _save_batch(self, w: _Worker, pids: list[str]) -> tuple[dict, dict, list]:
+        out = self.dir / w.fid
+        w.used = time.monotonic()
+        try:
+            os.write(w.wfd, (json.dumps({"save": pids, "out": str(out)}) + "\n").encode("utf-8"))
+            msg = self._read(w, SAVE_TIMEOUT_S)
+        except (OSError, TypeError):
+            msg = None
+        if msg is _TIMEOUT:
+            self._failed(w, f"a warm save took longer than {SAVE_TIMEOUT_S:g} s", "timeout")
+            return {p: _refused("timeout", f"not warm: a warm save took longer than {SAVE_TIMEOUT_S:g} s")
+                    for p in pids}, {}, []
+        if msg is None:
+            with self.lock:
+                deliberate = w.state == "stopped" and not w.failed
+            if not deliberate:
+                self._failed(w, "the worker ended (it may have run out of memory)", "failed")
+            code = w.code if deliberate else "failed"
+            return {p: _refused(code or "stopped", f"not warm: {w.reason}") for p in pids}, {}, []
+        rss = _rss_of(w.proc.pid) if w.proc is not None else 0.0
+        w.rss_mb = rss or w.rss_mb
+        done, dropped = self._results(w, msg)
+        if any(r.get("code") == "removed-override" for r in done.values()):
+            w.restart = True
+            for r in done.values():
+                if r.get("code") == "removed-override":
+                    r["reason"] = _line(r["reason"] + "; its worker runs the script again, so the next edit is warm")
+        extra = {**self._preview(w.fid), "confirm_after_s": CONFIRM_AFTER_S}
+        if w.rss_mb > (budget := budget_mb()):
+            self._remember_cost(w, None, w.rss_mb)
+            self._failed(w, f"its live figures grew to {w.rss_mb:.0f} MB, past the {budget:.0f} MB warm workers may "
+                            "hold", "memory")
+        else:
+            self._fit_budget(keep=w)
+        return done, extra, dropped
 
     def _deliver(self, fid: str, batch: list, done: dict, extra: dict) -> None:
         """Answer each request of ``batch`` once every worker it waits on has answered its panels."""
         for rid, ps, box in batch:
-            box["answer"].update({p: done[p] for p in ps if p in done})
-            box["left"] -= 1
-            if not box["left"]:
-                self.reply(rid, {"figure": fid, "panels": box["answer"], **extra})
+            with self.lock:
+                box["answer"].update({p: done[p] for p in ps if p in done})
+                box["left"] -= 1
+                last = not box["left"]
+            if last:
+                try:
+                    self.reply(rid, {"figure": fid, "panels": box["answer"], **extra})
+                except Exception as exc:  # noqa: BLE001 — an answer that cannot be written is still an answer
+                    self.reply(rid, error=exc)
 
-    def _results(self, w: _Worker, msg: dict) -> dict[str, dict]:
+    def _results(self, w: _Worker, msg: dict) -> tuple[dict[str, dict], list]:
         from . import spec as S
         from .fsutil import rel
 
         doc = S.load_figure(self.project.figure_json(w.fid))
-        out = {}
+        kinds = {pid: self._kind(w.fid, pid, doc) for pid in msg.get("saved", {})}
+        out: dict = {}
         for pid, why in msg.get("refused", {}).items():
-            out[pid] = {"state": "refused", "reason": why}
+            code, text = (why.get("code"), why.get("reason")) if isinstance(why, dict) else ("error", str(why))
+            out[pid] = _refused(code if code in CODES else "error", text)
+        dropped = []
         with self.lock:
             figs = self.results.setdefault(w.fid, {})
+            kept = False
             for pid, r in msg.get("saved", {}).items():
+                self.seq += 1
                 d = self.dir / w.fid / pid
                 res = {"state": "warm", "svg": rel(d / "panel.svg", self.project.root),
                        "manifest": rel(d / "manifest.json", self.project.root), "seconds": r["seconds"],
-                       "kind": self._kind(w.fid, pid, doc)}
+                       "kind": kinds[pid], "seq": self.seq}
                 out[pid] = res
-                if not r["raced"]:  # edited while saving: a newer save is coming, this one confirms nothing
-                    figs[pid] = {**res, "producer": w.prid, "shared": w.shared, "svg_sha": r["svg_sha"],
-                                 "style": r["style"], "size": r["size"], "at": time.time()}
-            if msg.get("saved"):
-                if (t := self.timers.get(w.fid)) is not None:
-                    t.cancel()
-                t = threading.Timer(CONFIRM_AFTER_S, self.schedule_confirm, args=(w.fid,))
-                t.daemon = True
-                self.timers[w.fid] = t
-                t.start()
-        return out
+                if r["raced"]:  # edited while saving: a newer save is coming, this one confirms nothing
+                    dropped.append((pid, self.seq, "raced", "its files changed while it was saved"))
+                    continue
+                if (old := figs.get(pid)) is not None:
+                    dropped.append((pid, old["seq"], "superseded", "a newer warm save of the panel replaced it"))
+                figs[pid] = {**res, "producer": w.prid, "shared": w.shared, "svg_sha": r["svg_sha"],
+                             "style": r["style"], "size": r["size"], "at": time.time(), "builds": 0}
+                kept = True
+            if kept:
+                self._arm(w.fid, restart=True)
+        return out, dropped
+
+    def _arm(self, fid: str, restart: bool) -> None:
+        """The figure's confirmation timer (under self.lock): restarted by a save, armed if none is pending."""
+        t = self.timers.get(fid)
+        if t is not None and not t.finished.is_set():
+            if not restart:
+                return
+            t.cancel()
+        t = threading.Timer(CONFIRM_AFTER_S, self.schedule_confirm, args=(fid,))
+        t.daemon = True
+        self.timers[fid] = t
+        t.start()
+
+    def _drop(self, fid: str, dropped: list) -> None:
+        """``warm.dropped`` for results that end with no decision, one event per reason."""
+        by: dict = {}
+        for pid, seq, code, reason in dropped:
+            by.setdefault((code, reason), {})[pid] = seq
+        for (code, reason), seqs in by.items():
+            self.notify({"event": "warm.dropped", "figure": fid, "panels": sorted(seqs), "seq": seqs, "code": code,
+                         "reason": reason})
 
     def _preview(self, fid: str) -> dict:
         """figure.svg as it would be with the warm panels, under the server's warm directory."""
         from .compose import compose
         from .fsutil import rel, write_atomic
 
-        dirs = {pid: self.dir / fid / pid for pid in self.results.get(fid, {})}
+        with self.lock:
+            dirs = {pid: self.dir / fid / pid for pid in self.results.get(fid, {})}
         try:
             res = compose(self.project, fid, write=False, panel_dirs=dirs)
         except Exception as exc:  # noqa: BLE001 — a preview that cannot be composed is said, nothing else
-            return {"preview": None, "preview_error": str(exc)}
+            return {"preview": None, "preview_error": _line(exc)}
         path = self.dir / fid / "figure.svg"
         write_atomic(path, res.svg)
         return {"preview": rel(path, self.project.root)}
@@ -547,49 +854,89 @@ class Warm:
 
     def unconfirmed(self, fid: str) -> dict[str, dict]:
         with self.lock:
-            return {p: {"state": "unconfirmed", "svg": r["svg"], "manifest": r["manifest"], "kind": r["kind"]}
-                    for p, r in self.results.get(fid, {}).items()}
+            return {p: {"state": "unconfirmed", "svg": r["svg"], "manifest": r["manifest"], "kind": r["kind"],
+                        "seq": r["seq"]} for p, r in self.results.get(fid, {}).items()}
 
     def after_build(self, fid: str) -> None:
-        """A build of ``fid`` ran its scripts cold: each warm result drawn from the files the build drew
-        from is confirmed when the bytes are equal, and replaced — the divergence remembered — when not."""
-        from .build import read_lock
+        """A build of ``fid`` ran: each warm result it drew from the same files is decided — confirmed when
+        the bytes are equal, replaced and the divergence remembered when not — and one it can never decide
+        is dropped, said. Every other result keeps waiting, its timer armed (0.22 dropped every result of
+        the figure: a save landing during the confirm, or an unrelated build, left the panel stale, its
+        preview gone unsaid, no confirmation queued)."""
+        from .build import figure_status, read_lock
         from .fsutil import sha256_file
         from .transfer import journal
 
-        if (t := self.timers.pop(fid, None)) is not None:
-            t.cancel()
-        lock = read_lock(self.project, fid)
-        confirmed, replaced = [], {}
         with self.lock:
-            results = self.results.pop(fid, {})
+            results = dict(self.results.get(fid, {}))
+        if not results:
+            return
+        lock = read_lock(self.project, fid)
+        states = {p.id: p.state for p in figure_status(self.project, fid).panels}
+        confirmed, replaced, dropped, done = {}, {}, [], []
         for pid, r in results.items():
             entry = lock["panels"].get(pid) or {}
-            if entry.get("style") != r["style"] or entry.get("size") != r["size"] or entry.get("shared") != r["shared"]:
-                continue  # drawn from other files than the build drew from (edited since, or the build failed)
-            if sha256_file(self.project.panel_dir(fid, pid) / "panel.svg") == r["svg_sha"]:
-                confirmed.append(pid)
+            if entry.get("style") == r["style"] and entry.get("size") == r["size"] and entry.get("shared") == r["shared"]:
+                if sha256_file(self.project.panel_dir(fid, pid) / "panel.svg") == r["svg_sha"]:
+                    confirmed[pid] = r["seq"]
+                else:
+                    replaced.setdefault((r["producer"], r["kind"], r["shared"]), {})[pid] = r["seq"]
+            elif states.get(pid) == "fresh":
+                dropped.append((pid, r["seq"], "superseded", "the build drew the panel from files changed since"))
+            elif states.get(pid) == "failed":
+                dropped.append((pid, r["seq"], "failed", "the build that confirms it failed"))
+            elif r["builds"] >= 2:  # a third build that does not draw it (cancelled, or another's)
+                dropped.append((pid, r["seq"], "undecided", "three builds of the figure did not draw it from its files"))
             else:
-                replaced.setdefault((r["producer"], r["kind"], r["shared"]), []).append(pid)
+                r["builds"] += 1
+                continue
+            done.append((pid, r))
+        with self.lock:
+            figs = self.results.get(fid, {})
+            for pid, r in done:
+                if figs.get(pid) is r:  # not replaced by a newer save meanwhile
+                    del figs[pid]
+            if figs:
+                self._arm(fid, restart=False)
+            else:
+                self.results.pop(fid, None)
+                if (t := self.timers.pop(fid, None)) is not None:
+                    t.cancel()
         if confirmed:
-            self.notify({"event": "warm.confirmed", "figure": fid, "panels": sorted(confirmed)})
-        for (prid, kind, shared), pids in replaced.items():
-            reason = (f"a run of its script draws {', '.join(map(repr, sorted(pids)))} otherwise than the warm "
+            self.notify({"event": "warm.confirmed", "figure": fid, "panels": sorted(confirmed), "seq": confirmed})
+        for (prid, kind, shared), seqs in replaced.items():
+            pids = sorted(seqs)
+            reason = (f"a run of its script draws {', '.join(map(repr, pids))} otherwise than the warm "
                       f"preview after {KIND_WORDS[kind]} (the script reads its size or state the live figure "
                       "kept), so such changes are shown once the script runs")
-            self._record(fid, prid, kind, shared, sorted(pids)[0], reason)
-            journal(self.project, "warm.diverged", figure=fid, producer=prid, kind=kind, panels=sorted(pids))
-            self.notify({"event": "warm.diverged", "figure": fid, "producer": prid, "panels": sorted(pids),
+            for pid in pids:
+                self._record_divergence(fid, prid, pid, kind, shared, pid, reason)
+            journal(self.project, "warm.diverged", figure=fid, producer=prid, kind=kind, panels=pids)
+            self.notify({"event": "warm.diverged", "figure": fid, "producer": prid, "panels": pids, "seq": seqs,
                          "kind": kind, "reason": reason})
+        self._drop(fid, dropped)
 
-    def _record(self, fid: str, prid: str, kind: str, shared: str, pid: str, reason: str) -> None:
-        from .fsutil import write_json
+    def _record_divergence(self, fid: str, prid: str, pid: str, kind: str, shared: str, panel: str, reason: str) -> None:
+        versions = built_versions(self.project, fid, prid)
 
-        with self.lock:
-            doc = divergences(self.project)
-            doc.setdefault(fid, {}).setdefault(prid, {})[kind] = {
-                "fingerprint": shared, "panel": pid, "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "reason": reason}
-            write_json(_record_path(self.project), doc)
+        def change(doc):
+            doc["diverged"][f"{fid}/{prid}/{pid}/{kind}"] = {
+                "fingerprint": shared, "versions": versions, "panel": panel,
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "reason": reason}
+        _update_record(self.project, change)
+
+    def _remember_cost(self, w: _Worker, seconds: float | None, rss: float) -> None:
+        """What keeping this producer warm costs, for these inputs and versions: a later server refuses one
+        known to exceed the budget without running it."""
+        versions = built_versions(self.project, w.fid, w.prid)
+
+        def change(doc):
+            old = doc["costs"].get(f"{w.fid}/{w.prid}") or {}
+            doc["costs"][f"{w.fid}/{w.prid}"] = {
+                "fingerprint": w.shared, "versions": versions,
+                "seconds": seconds if seconds is not None else old.get("seconds"), "rss_mb": rss,
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        _update_record(self.project, change)
 
 
 def _sizes(doc: dict, pr: dict) -> dict:
@@ -598,14 +945,29 @@ def _sizes(doc: dict, pr: dict) -> dict:
     return {pid: [(S.panel_entry(doc, pid) or {}).get("place", {}).get(k) for k in ("w", "h")] for pid in pr["panels"]}
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
+def _dead(d: Path) -> bool:
+    """Whether a server's warm directory is a dead server's: its ``.owner`` lock is free (0.23.0), or, for a
+    0.22 directory (named by a pid alone), its pid is gone."""
+    owner = d / ".owner"
+    if owner.is_file():
+        try:
+            with open(owner, "a") as fh:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            return True
+        except OSError:
+            return False
+    if "-" in d.name:  # a 0.23 directory without its lock: what a closing server's boot thread left behind
         return True
-    return True
+    if d.name.isdigit():
+        try:
+            os.kill(int(d.name), 0)
+        except ProcessLookupError:
+            return True
+        except (PermissionError, OverflowError):
+            return False
+        return False
+    return False
 
 
 if __name__ == "__main__":

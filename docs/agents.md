@@ -101,3 +101,5 @@ before the script runs again (`warm_start`, `warm_save`); that preview lives und
 never the build. Do not read, render, copy or commit anything there: `idofig build` (or `check`, which
 confirms pending previews first) is still how a figure becomes what you look at. A status warning
 `edits are not previewed warm (…)` means the script reads its own size or state — not a fault to fix.
+A producer refused `memory` (≥ 0.23) holds more than `IDOFIG_WARM_MB` (default a quarter of the machine's
+memory) once drawn; that is the user's setting, not a script to shrink.

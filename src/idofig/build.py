@@ -320,6 +320,12 @@ def _describe(before: dict, now: dict, scripts: set[str] = frozenset()) -> list[
     return reasons
 
 
+def _versions(lock: dict, prid: str) -> dict:
+    """The idofig and matplotlib a producer was last built with: what a remembered warm divergence holds for."""
+    bw = lock["producers"].get(prid, {}).get("built_with") or {}
+    return {"idofig": bw.get("idofig"), "matplotlib": bw.get("matplotlib")}
+
+
 def figure_status(project: Project, fid: str) -> FigureStatus:
     st = FigureStatus(id=fid)
     try:
@@ -438,9 +444,12 @@ def figure_status(project: Project, fid: str) -> FigureStatus:
         if pr is not None:
             from .warm import diverged  # stdlib only
 
-            for kind, d in sorted(diverged(project, fid, pr["id"], _shared(pr, current_files[pr["id"]], journal_sha)).items()):
-                # Remembered until its script or inputs change (0.22.0): an editor offers no warm preview of such an edit.
-                ps.warnings.append(f"edits are not previewed warm ({kind}): {d['reason']}")
+            for (who, kind), d in sorted(diverged(project, fid, pr["id"], _shared(pr, current_files[pr["id"]], journal_sha),
+                                                  versions=_versions(lock, pr["id"])).items()):
+                # Remembered until its script, inputs, idofig or matplotlib change (0.22.0; per panel, 0.23.0): an
+                # editor offers no warm preview of such an edit.
+                if who in (pid, "*"):
+                    ps.warnings.append(f"edits are not previewed warm ({kind}): {d['reason']}")
         if pn.get("hidden") and not S.has_pieces(doc, pid):
             # Left behind when its last piece moved away or was removed: never removed silently, so
             # said here, where an editor can offer to remove it.

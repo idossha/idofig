@@ -14,8 +14,23 @@ Releases before 0.7.0 are described in their commit messages (`git log`) and in 
   (`script-changed`, `style-changed`, `resized`, …) beside the familiar words; and `undo_list` answers the undo
   steps still available, with who asked for each (`origin`, e.g. "canvas" or "agent"). An undo step is recorded
   before its first file changes. Older readers of `reasons` see the same words.
+- **Large figures can be previewed warm when the machine has the memory.** Warm workers share one memory
+  budget — a quarter of physical memory, or `IDOFIG_WARM_MB` — instead of a fixed 1.5 GB each, and a producer
+  known to be too large is refused at once instead of being run again after every start.
 
 ### Fixed
+
+- **A warm preview always gets its answer and its verdict.** A save to a worker that hangs, dies or is stopped
+  is answered as refused within two minutes; a script that never finishes is given up after its `timeout_s`
+  (or five minutes). Each preview carries a number and ends in exactly one event — confirmed, diverged, or
+  dropped with a reason — and a build of another panel no longer throws previews away unsaid.
+- **Stopping a warm producer while it starts, or mid-save, stops it** — it was set ready again, or counted as
+  failed and never offered again.
+- **Removing a style override no longer turns warm previews off for that panel.** The worker runs the script
+  again and the next edit is warm.
+- **What warm previews remember is safe with two apps open and survives an upgrade.** A divergence is kept per
+  panel and forgotten when idofig or matplotlib changes; the file is locked, bounded, and a corrupt one is
+  ignored.
 
 - **A legend or other part drawn inside its axes is no longer lost when its piece is cut as a rectangle.**
   The piece printed nothing; it now prints its part, without the axes' own ink.

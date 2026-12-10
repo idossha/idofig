@@ -52,14 +52,16 @@ journal                                 → the project's journal preset (resolv
 journals                                → bundled journal presets
 props                                   → the style property table, per part kind
 validate_style {kind, props, group?, role?}  → the problems with setting props on a part of kind ([]: valid)
-warm_start    {figure, producers?}      → {figure, producers: {id: starting|ready|"not warm: …"}}: keeps
-                                          each producer's live figures in a worker (events warm.ready /
-                                          warm.failed)
+warm_start    {figure, producers?}      → {figure, producers: {id: starting|ready|"not warm: …"},
+                                          refused: {id: {code, reason}}}: keeps each producer's live
+                                          figures in a worker (events warm.ready / warm.failed /
+                                          warm.stopped)
 warm_save     {figure, panels?}         → {figure, panels: {id: {state: warm|starting|refused|fresh, svg?,
-                                          manifest?, seconds?, kind?, reason?}}, preview, confirm_after_s}:
-                                          re-saves the panels (default: the stale ones) from the live
-                                          figures, unconfirmed; a build of the figure confirms them once
-                                          its edits pause (events warm.confirmed / warm.diverged)
+                                          manifest?, seconds?, kind?, seq?, code?, reason?}}, preview,
+                                          confirm_after_s}: re-saves the panels (default: the stale ones)
+                                          from the live figures, unconfirmed; a build of the figure
+                                          decides each `seq` once its edits pause (events
+                                          warm.confirmed / warm.diverged / warm.dropped)
 warm_flush    {figures?}                → the build report, once every unconfirmed result is confirmed
                                           or replaced (check, and anything that reads the build, first)
 warm_stop     {figure?}                 → {stopped}: ends the workers
@@ -312,6 +314,11 @@ class Server:
             except Exception as exc:  # noqa: BLE001
                 self.notify({"event": "build.done", "ok": False, "error": str(exc)})
                 self.reply(rid, error=exc)
+                for fid in job["figures"] or []:  # its warm results wait for the next build, timer armed (0.23.0)
+                    try:
+                        self.warm.after_build(fid)
+                    except Exception:  # noqa: BLE001, S110 — the build's own error is the one to report
+                        pass
             finally:
                 self.building = False
 
@@ -552,9 +559,14 @@ class Server:
 
     def m_warm_start(self, rid, figure, producers=None):
         doc = S.load_figure(self.project.figure_json(figure))
-        return {"figure": figure, "producers": {p["id"]: self.warm.start(figure, p["id"])
-                                                for p in doc.get("producers", []) if p.get("panels")
-                                                and (producers is None or p["id"] in producers)}}
+        states, refused = {}, {}
+        for p in doc.get("producers", []):
+            if p.get("panels") and (producers is None or p["id"] in producers):
+                state, code = self.warm.start(figure, p["id"])
+                states[p["id"]] = state
+                if code is not None:  # 0.23.0: why, as a code (warm.CODES) beside the words
+                    refused[p["id"]] = {"code": code, "reason": state.removeprefix("not warm: ")}
+        return {"figure": figure, "producers": states, "refused": refused}
 
     def m_warm_save(self, rid, figure, panels=None):
         if panels is not None and (not isinstance(panels, list) or not all(isinstance(p, str) for p in panels)):

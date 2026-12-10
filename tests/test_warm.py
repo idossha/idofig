@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -22,13 +23,25 @@ from idofig.serve import Server
 
 
 class _Out(io.StringIO):
+    """The server's output, waking a waiting test on every line (0.23.0: the tests wait on conditions,
+    never on sleeps that a slow machine outruns)."""
+
     def __init__(self):
         super().__init__()
-        self.lock = threading.Lock()
+        self.cond = threading.Condition()
+
+    def write(self, text):
+        with self.cond:
+            n = super().write(text)
+            self.cond.notify_all()
+        return n
 
     def messages(self):
-        with self.lock:
+        with self.cond:
             return [json.loads(line) for line in self.getvalue().splitlines()]
+
+
+DEADLINE = 120  # generous: each wait ends as soon as its condition holds
 
 
 class Client:
@@ -37,22 +50,28 @@ class Client:
         self.srv = Server(project, out=self.out)
         self.next = 0
 
-    def call(self, method, timeout=60, **params):
+    def send(self, method, **params):
         self.next += 1
-        rid = self.next
-        self.srv.dispatch({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        self.srv.dispatch({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params})
+        return self.next
+
+    def call(self, method, timeout=DEADLINE, **params):
+        rid = self.send(method, **params)
         return self.wait(lambda m: m.get("id") == rid, timeout)
 
-    def wait(self, pred, timeout=60):
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < timeout:
-            for m in self.out.messages():
-                if pred(m):
-                    return m
-            time.sleep(0.05)
-        raise AssertionError(f"timed out; got {self.out.messages()[-5:]}")
+    def wait(self, pred, timeout=DEADLINE):
+        deadline = time.monotonic() + timeout
+        with self.out.cond:
+            while True:
+                for m in self.out.messages():
+                    if pred(m):
+                        return m
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise AssertionError(f"timed out; got {self.out.messages()[-5:]}")
+                self.out.cond.wait(min(left, 1.0))
 
-    def event(self, name, timeout=60, **match):
+    def event(self, name, timeout=DEADLINE, **match):
         return self.wait(lambda m: m.get("method") == "event" and m["params"]["event"] == name
                          and all(m["params"].get(k) == v for k, v in match.items()), timeout)["params"]
 
@@ -177,12 +196,10 @@ def test_a_size_branching_script_diverges_and_the_cold_result_wins_remembered_an
 def test_a_crash_between_warm_and_confirm_leaves_the_panel_stale_never_fresh(client, project):
     client.call("warm_start", figure="fig-1")
     client.event("warm.ready")
-    W_SAVE = W.CONFIRM_AFTER_S
     client.srv.warm.schedule_confirm = lambda fid: None  # the engine dies before its confirmation
     S.update_style(project.panel_dir("fig-1", "a") / "style.json", "main.xlabel", {"fontsize": 9})
     reply = client.call("warm_save", figure="fig-1", panels=["a"])
     assert reply["result"]["panels"]["a"]["state"] == "warm"
-    time.sleep(W_SAVE + 0.3)
     pid = client.srv.warm.workers[("fig-1", "make")].proc.pid
     os.kill(pid, 9)  # and its worker with it
     from idofig.project import find_project
@@ -193,10 +210,18 @@ def test_a_crash_between_warm_and_confirm_leaves_the_panel_stale_never_fresh(cli
     assert sha256_file(project.panel_dir("fig-1", "a") / "panel.svg") != sha256_file(
         project.root / reply["result"]["panels"]["a"]["svg"])
     # a new server removes a dead server's previews
-    dead = project.state_dir / "warm" / "999999"
+    dead = project.state_dir / "warm" / "999999"  # 0.22 named it by the pid alone
     (dead / "fig-1").mkdir(parents=True)
-    Server(fresh, out=io.StringIO()).warm.close()
-    assert not dead.exists()
+    gone = project.state_dir / "warm" / "4242-0badc0de"  # 0.23: its owner lock is free
+    gone.mkdir()
+    (gone / ".owner").write_text("")
+    left = project.state_dir / "warm" / f"{os.getpid()}-00000000"  # left by a boot thread after its server closed
+    (left / "birth").mkdir(parents=True)
+    live = client.srv.warm.dir  # held by a server that runs: kept
+    other = Server(fresh, out=io.StringIO()).warm
+    assert other.dir != live and other.dir.name.startswith(f"{os.getpid()}-")  # a pid is reused; the nonce is not
+    other.close()
+    assert not dead.exists() and not gone.exists() and not left.exists() and live.is_dir()
 
 
 def test_a_changed_input_ends_warmth(client, project):
@@ -227,7 +252,7 @@ def test_workers_are_bounded_and_end_when_idle_or_orphaned(client, project, monk
     client.call("warm_start", figure="fig-1")
     client.wait(lambda m: len(client.events("warm.ready")) == 2, 60)
     w2 = client.srv.warm.workers[("fig-1", "make")]
-    assert w2.proc.wait(30) == 0
+    assert w2.proc.wait(DEADLINE) == 0
 
 
 def test_a_worker_exits_when_the_engine_does(project):
@@ -250,7 +275,7 @@ def test_a_worker_exits_when_the_engine_does(project):
         srv.kill()
         srv.wait()
         t0 = time.monotonic()
-        while time.monotonic() - t0 < 20 and any(_alive(k) for k in kids):
+        while time.monotonic() - t0 < DEADLINE and any(_alive(k) for k in kids):
             time.sleep(0.2)
         assert not any(_alive(k) for k in kids)
     finally:
@@ -282,9 +307,16 @@ def test_rapid_edits_are_batched_and_the_latest_wins(client, project, tmp_path):
     replies = [client.wait(lambda m, r=r: m.get("id") == r) for r in rids]
     assert all(r["result"]["panels"]["a"]["state"] == "warm" for r in replies)
     assert (project.root / replies[-1]["result"]["panels"]["a"]["svg"]).read_bytes() == _cold(project, tmp_path, "c")["a"]
+    # each warm result ends in exactly one event naming its seq: the replaced ones are dropped, the last confirmed
+    seqs = {r["result"]["panels"]["a"]["seq"] for r in replies}
+    last = max(seqs)
+    ev = client.event("warm.confirmed")
+    assert ev["seq"] == {"a": last}
+    ended = [s["seq"]["a"] for s in client.events("warm.dropped")] + [last]
+    assert sorted(ended) == sorted(seqs)
 
 
-def test_removing_a_sticky_override_is_not_previewed(client, project):
+def test_removing_a_sticky_override_is_not_previewed_and_the_worker_runs_its_script_again(client, project, tmp_path):
     style = project.panel_dir("fig-1", "a") / "style.json"
     S.update_style(style, "main.xlabel", {"color": "#cc0000"})
     build(project)
@@ -292,7 +324,80 @@ def test_removing_a_sticky_override_is_not_previewed(client, project):
     client.event("warm.ready")
     S.update_style(style, "main.xlabel", {"color": None})
     r = client.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]
-    assert r["state"] == "refused" and "main.xlabel.color" in r["reason"]
+    assert r["state"] == "refused" and r["code"] == "removed-override" and "main.xlabel.color" in r["reason"]
+    # 0.22 refused every later edit of the panel until its script changed: the worker now restarts
+    client.wait(lambda m: len(client.events("warm.ready")) == 2)
+    S.update_style(style, "main.xlabel", {"fontsize": 9})
+    reply = client.call("warm_save", figure="fig-1", panels=["a"])
+    assert reply["result"]["panels"]["a"]["state"] == "warm"
+    assert _warm_bytes(project, reply, "a") == _cold(project, tmp_path, "cold")["a"]
+
+
+PER_SAVE_SCRIPT = '''
+import idofig as idf
+
+p = idf.panels("a")
+f = p["a"]
+ax = f.subplots()
+idf.name(ax, "main")
+ax.plot([0, 1, 2], [1, 3, 2], label="one")
+ax.plot([0, 1, 2], [2, 1, 3], label="two")
+ax.plot([0, 1, 2], [3, 2, 1], label="three")
+ax.set_title("title")
+ax.legend()
+idf.save(p)
+'''
+
+
+def test_every_key_a_save_applies_starts_from_the_scripts_artists_on_each_warm_save(project, monkeypatch, tmp_path):
+    """Two warm saves of the same overrides, and a third after changing them, each equal a cold build:
+    a nudge, a scale or a turn applied twice moves twice, a legend reordered twice is reordered back."""
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 30)  # never confirmed here: each save is compared cold
+    write(project.root / "figures/fig-1/make.py", PER_SAVE_SCRIPT)
+    doc = json.loads(read(project.figure_json("fig-1")))
+    doc["producers"][0]["panels"] = ["a"]
+    doc["panels"] = [p for p in doc["panels"] if p["id"] == "a"]
+    project.figure_json("fig-1").write_text(json.dumps(doc))
+    build(project)
+    c = Client(project)
+    try:
+        c.call("warm_start", figure="fig-1")
+        c.event("warm.ready")
+        style = project.panel_dir("fig-1", "a") / "style.json"
+        parts = json.loads(read(project.panel_dir("fig-1", "a") / "manifest.json"))["parts"]
+        LINE = next(n for n, p in parts.items() if p.get("kind") == "line")
+        edits = [{"main": {"dx_mm": 1.5, "dy_mm": -1, "scale": 0.9, "rotate": 3},
+                  "main.legend": {"ncols": 2, "order": "2,0,1"}, "main.title": {"fontsize": 6, "text": "edited"},
+                  "main.xaxis": {"labelsize": 5}, LINE: {"vertices": {"0": [0.5, 1], "1.5": [0, 2]}}},
+                 None,  # the same again
+                 {"main": {"dx_mm": -1, "scale": 1.1}, "main.legend": {"ncols": 3, "order": "1,2,0"},
+                  "main.title": {"fontsize": 6, "text": "edited"}, "main.xaxis": {"labelsize": 5},
+                  LINE: {"vertices": {"-1": [1, 0]}}}]  # only what a save re-applies changed: still warm
+        for i, edit in enumerate(edits):
+            if edit is not None:
+                style.unlink(missing_ok=True)
+                for part, props in edit.items():
+                    S.update_style(style, part, props)
+            else:
+                style.write_text(style.read_text() + " ")  # the same keys, the file touched
+            reply = c.call("warm_save", figure="fig-1", panels=["a"])
+            assert reply["result"]["panels"]["a"]["state"] == "warm", reply
+            cold = _cold_one(project, tmp_path, f"c{i}")
+            assert _warm_bytes(project, reply, "a") == cold, i
+    finally:
+        c.close()
+
+
+def _cold_one(project, tmp_path, name):
+    import shutil
+
+    from idofig.project import find_project
+
+    copy = tmp_path / name
+    shutil.copytree(project.root, copy, ignore=shutil.ignore_patterns(".idofig"))
+    p = find_project(copy)
+    build(p, force=True)
+    return (p.panel_dir("fig-1", "a") / "panel.svg").read_bytes()
 
 
 def test_python_make_py_equals_idofig_build(project, tmp_path):
@@ -303,13 +408,177 @@ def test_python_make_py_equals_idofig_build(project, tmp_path):
     assert {pid: (project.panel_dir("fig-1", pid) / "panel.svg").read_bytes() for pid in ("a", "b")} == built
 
 
-def test_a_worker_too_large_is_refused_and_not_started_again(client, project, monkeypatch):
-    monkeypatch.setattr(W, "MAX_RSS_MB", 1)
+def test_a_worker_too_large_is_refused_remembered_and_not_run_again_by_a_new_server(client, project, monkeypatch):
+    monkeypatch.setenv("IDOFIG_WARM_MB", "1")
     client.call("warm_start", figure="fig-1")
     ev = client.event("warm.failed")
-    assert "more than the 1 MB" in ev["reason"]
-    again = client.call("warm_start", figure="fig-1")["result"]["producers"]["make"]
-    assert again.startswith("not warm:") and "1 MB" in again
+    assert ev["code"] == "memory" and "more than the 1 MB" in ev["reason"]
+    again = client.call("warm_start", figure="fig-1")["result"]
+    assert again["producers"]["make"].startswith("not warm:") and again["refused"]["make"]["code"] == "memory"
     S.update_style(project.panel_dir("fig-1", "a") / "style.json", "main.xlabel", {"fontsize": 9})
     r = client.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]
-    assert r["state"] == "refused" and "1 MB" in r["reason"]
+    assert r["state"] == "refused" and r["code"] == "memory" and "1 MB" in r["reason"]
+    cost = json.loads(read(project.state_dir / "warm.json"))["costs"]["fig-1/make"]
+    assert cost["rss_mb"] > 1 and cost["seconds"] > 0 and cost["versions"]["idofig"]
+    # a new server knows without running the script (0.22 ran it in full to learn it again)
+    other = Client(project)
+    try:
+        res = other.call("warm_start", figure="fig-1")["result"]
+        assert res["refused"]["make"]["code"] == "memory" and "when last measured" in res["refused"]["make"]["reason"]
+        assert ("fig-1", "make") not in other.srv.warm.workers
+        monkeypatch.setenv("IDOFIG_WARM_MB", "100000")  # a larger budget runs it
+        assert other.call("warm_start", figure="fig-1")["result"]["producers"]["make"] == "starting"
+        other.event("warm.ready")
+    finally:
+        other.close()
+
+
+def test_the_memory_budget_is_shared_by_all_workers_and_read_from_the_machine():
+    assert W.budget_mb() > 0
+    os.environ["IDOFIG_WARM_MB"] = "1234"
+    try:
+        assert W.budget_mb() == 1234
+        os.environ["IDOFIG_WARM_MB"] = "nonsense"
+        assert W.budget_mb() == round(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**20 * 0.25)
+    finally:
+        del os.environ["IDOFIG_WARM_MB"]
+
+
+SLOW = '''
+import os, time
+import idofig as idf
+from matplotlib.artist import Artist
+
+class Slow(Artist):
+    def draw(self, renderer):
+        time.sleep(float(os.environ.get("SLOW_DRAW", "0")))
+
+time.sleep(float(os.environ.get("SLOW_BOOT", "0")))
+p = idf.panels("a", "b")
+for pid, f in p.items():
+    ax = f.subplots()
+    idf.name(ax, "main")
+    ax.plot([0, 1, 2], [1, 3, 2])
+    f.add_artist(Slow())
+idf.save(p)
+'''
+
+
+@pytest.fixture
+def slow(project, monkeypatch):
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 0.3)
+    write(project.root / "figures/fig-1/make.py", SLOW)
+    build(project)
+    c = Client(project)
+    yield c
+    c.close()
+
+
+def test_a_worker_stopped_while_it_starts_stays_stopped(slow, project, monkeypatch):
+    monkeypatch.setenv("SLOW_BOOT", "3")
+    slow.call("warm_start", figure="fig-1")
+    w = slow.srv.warm.workers[("fig-1", "make")]
+    assert slow.call("warm_stop", figure="fig-1")["result"]["stopped"] == ["make"]
+    deadline = time.monotonic() + DEADLINE
+    while not (w.proc is not None and w.proc.poll() is not None) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert w.proc.poll() is not None and w.state == "stopped" and not w.failed
+    time.sleep(0.5)
+    assert not slow.events("warm.ready") and not slow.events("warm.failed")
+    assert ("fig-1", "make") not in slow.srv.warm.workers
+
+
+def test_a_worker_stopped_mid_save_answers_and_is_no_failure(slow, project, monkeypatch):
+    monkeypatch.setenv("SLOW_DRAW", "1.5")
+    slow.call("warm_start", figure="fig-1")
+    slow.event("warm.ready")
+    S.update_style(project.panel_dir("fig-1", "a") / "style.json", "main.title", {"fontsize": 6})
+    rid = slow.send("warm_save", figure="fig-1", panels=["a"])
+    w = slow.srv.warm.workers[("fig-1", "make")]
+    deadline = time.monotonic() + DEADLINE
+    while not w.lock.locked() and time.monotonic() < deadline:  # the save is under way
+        time.sleep(0.01)
+    slow.srv.warm._stop(w, "stopped")  # as warm_stop or an eviction does
+    r = slow.wait(lambda m: m.get("id") == rid)["result"]["panels"]["a"]
+    assert r["state"] == "refused" and r["code"] == "stopped"
+    assert not slow.events("warm.failed") and not w.failed
+    assert slow.call("warm_start", figure="fig-1")["result"]["producers"]["make"] == "starting"  # not "not warm"
+
+
+def test_a_save_that_hangs_is_answered_and_its_worker_given_up(slow, project, monkeypatch):
+    slow.call("warm_start", figure="fig-1")
+    slow.event("warm.ready")
+    w = slow.srv.warm.workers[("fig-1", "make")]
+    monkeypatch.setattr(W, "SAVE_TIMEOUT_S", 0.5)
+    os.kill(w.proc.pid, signal.SIGSTOP)  #: it reads nothing and answers nothing
+    S.update_style(project.panel_dir("fig-1", "a") / "style.json", "main.title", {"fontsize": 6})
+    r = slow.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]
+    assert r["state"] == "refused" and r["code"] == "timeout"
+    ev = slow.event("warm.failed")
+    assert ev["code"] == "timeout" and w.proc.poll() is not None
+
+
+def test_a_script_that_never_finishes_is_given_up_by_its_timeout(slow, project, monkeypatch):
+    doc = json.loads(read(project.figure_json("fig-1")))
+    doc["producers"][0]["timeout_s"] = 1  # a producer's own timeout, as for a cold run
+    project.figure_json("fig-1").write_text(json.dumps(doc))
+    build(project)
+    monkeypatch.setenv("SLOW_BOOT", "60")
+    slow.call("warm_start", figure="fig-1")
+    ev = slow.event("warm.failed")
+    assert ev["code"] == "timeout" and "within 1 s" in ev["reason"]
+    assert slow.srv.warm.workers[("fig-1", "make")].proc.poll() is not None
+
+
+def test_a_reply_that_cannot_be_composed_is_still_answered(client, project, monkeypatch):
+    client.call("warm_start", figure="fig-1")
+    client.event("warm.ready")
+
+    def broken(fid):
+        raise RuntimeError("no preview")
+    monkeypatch.setattr(client.srv.warm, "_preview", broken)
+    S.update_style(project.panel_dir("fig-1", "a") / "style.json", "main.title", {"fontsize": 6})
+    r = client.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]
+    assert r["state"] == "refused" and r["code"] == "error" and "no preview" in r["reason"]
+
+
+def test_a_build_decides_only_the_results_it_drew_from_their_files(client, project):
+    client.call("warm_start", figure="fig-1")
+    client.event("warm.ready")
+    warm = client.srv.warm
+    warm.schedule_confirm = lambda fid: None
+    style = project.panel_dir("fig-1", "a") / "style.json"
+    S.update_style(style, "main.title", {"fontsize": 6})
+    seq = client.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]["seq"]
+    # a build that did not draw it (another panel's) leaves it waiting, its timer armed again
+    S.update_style(project.panel_dir("fig-1", "b") / "style.json", "main.title", {"fontsize": 7})
+    build(project, only=["b"])
+    warm.after_build("fig-1")
+    assert warm.unconfirmed("fig-1")["a"]["seq"] == seq and not client.events("warm.dropped")
+    assert warm.timers["fig-1"].is_alive()
+    # the panel edited again and built from the newer file: this result is never decided, and says so
+    S.update_style(style, "main.title", {"fontsize": 8})
+    build(project)
+    warm.after_build("fig-1")
+    ev = client.event("warm.dropped")
+    assert ev["seq"] == {"a": seq} and ev["code"] == "superseded" and not warm.pending()
+    assert not client.events("warm.confirmed") and not client.events("warm.diverged")
+
+
+def test_what_is_remembered_holds_for_its_versions_survives_a_corrupt_file_and_is_bounded(project):
+    build(project)
+    fp = "f" * 64
+    W._update_record(project, lambda d: d["diverged"].update({"fig-1/make/a/size": {
+        "fingerprint": fp, "versions": W.built_versions(project, "fig-1", "make"), "panel": "a", "at": "x",
+        "reason": "r"}}))
+    assert W.diverged(project, "fig-1", "make", fp) == {("a", "size"): {
+        "fingerprint": fp, "versions": W.built_versions(project, "fig-1", "make"), "panel": "a", "at": "x",
+        "reason": "r"}}
+    assert W.diverged(project, "fig-1", "make", fp, versions={"idofig": "9.9", "matplotlib": "9.9"}) == {}
+    (project.state_dir / "warm.json").write_text("{not json")
+    assert W.diverged(project, "fig-1", "make", fp) == {}
+    W._update_record(project, lambda d: d["costs"].update(
+        {f"fig-1/p{i}": {"at": f"{i:04d}", "fingerprint": fp} for i in range(W.KEPT_RECORDS + 40)}))
+    W._update_record(project, lambda d: d["costs"].update({"fig-9/gone": {"at": "9999"}}))  # no such figure
+    costs = json.loads(read(project.state_dir / "warm.json"))["costs"]
+    assert len(costs) == W.KEPT_RECORDS and "fig-1/p0" not in costs and "fig-9/gone" not in costs
