@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -89,6 +90,16 @@ def client(project, monkeypatch):
     c = Client(project)
     yield c
     c.close()
+
+
+def _ended(proc, timeout=DEADLINE):
+    """Whether ``proc`` has ended, waiting for it: a stopped worker is terminated at once and reaped on a
+    thread of its own (0.24.0), never waited for under the manager's lock."""
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
 
 
 def _cold(project, tmp_path, name):
@@ -242,7 +253,7 @@ def test_workers_are_bounded_and_end_when_idle_or_orphaned(client, project, monk
     w = client.srv.warm.workers[("fig-1", "make")]
     monkeypatch.setattr(W, "MAX_WORKERS", 0)
     client.srv.warm._evict()
-    assert w.state == "stopped" and "used least recently" in w.reason and w.proc.poll() is not None
+    assert w.state == "stopped" and "used least recently" in w.reason and _ended(w.proc)
     ev = client.event("warm.stopped")
     assert ev["producer"] == "make"
 
@@ -445,9 +456,12 @@ def test_the_memory_budget_is_shared_by_all_workers_and_read_from_the_machine():
 
 
 SLOW = '''
-import os, time
+import os, signal, time
 import idofig as idf
 from matplotlib.artist import Artist
+
+if os.environ.get("DEAF"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
 class Slow(Artist):
     def draw(self, renderer):
@@ -479,11 +493,10 @@ def test_a_worker_stopped_while_it_starts_stays_stopped(slow, project, monkeypat
     slow.call("warm_start", figure="fig-1")
     w = slow.srv.warm.workers[("fig-1", "make")]
     assert slow.call("warm_stop", figure="fig-1")["result"]["stopped"] == ["make"]
-    deadline = time.monotonic() + DEADLINE
-    while not (w.proc is not None and w.proc.poll() is not None) and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert w.proc.poll() is not None and w.state == "stopped" and not w.failed
-    time.sleep(0.5)
+    for boot in [t for t in threading.enumerate() if t.name == "warm-fig-1-make"]:
+        boot.join(DEADLINE)  # its boot thread is done: nothing more can be said of it (0.24.0: a 0.5 s sleep)
+        assert not boot.is_alive()
+    assert w.proc is not None and _ended(w.proc) and w.state == "stopped" and not w.failed
     assert not slow.events("warm.ready") and not slow.events("warm.failed")
     assert ("fig-1", "make") not in slow.srv.warm.workers
 
@@ -515,7 +528,7 @@ def test_a_save_that_hangs_is_answered_and_its_worker_given_up(slow, project, mo
     r = slow.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]
     assert r["state"] == "refused" and r["code"] == "timeout"
     ev = slow.event("warm.failed")
-    assert ev["code"] == "timeout" and w.proc.poll() is not None
+    assert ev["code"] == "timeout" and _ended(w.proc)
 
 
 def test_a_script_that_never_finishes_is_given_up_by_its_timeout(slow, project, monkeypatch):
@@ -527,7 +540,7 @@ def test_a_script_that_never_finishes_is_given_up_by_its_timeout(slow, project, 
     slow.call("warm_start", figure="fig-1")
     ev = slow.event("warm.failed")
     assert ev["code"] == "timeout" and "within 1 s" in ev["reason"]
-    assert slow.srv.warm.workers[("fig-1", "make")].proc.poll() is not None
+    assert _ended(slow.srv.warm.workers[("fig-1", "make")].proc)
 
 
 def test_a_reply_that_cannot_be_composed_is_still_answered(client, project, monkeypatch):
@@ -582,3 +595,215 @@ def test_what_is_remembered_holds_for_its_versions_survives_a_corrupt_file_and_i
     W._update_record(project, lambda d: d["costs"].update({"fig-9/gone": {"at": "9999"}}))  # no such figure
     costs = json.loads(read(project.state_dir / "warm.json"))["costs"]
     assert len(costs) == W.KEPT_RECORDS and "fig-1/p0" not in costs and "fig-9/gone" not in costs
+
+
+# ----------------------------------------------------------------------------- 0.24.0: review of a5e6d20
+# Each test below failed on 0.23.0 (a5e6d20); the comment says how.
+
+ENDS = ("warm.confirmed", "warm.diverged", "warm.dropped")
+
+
+def test_each_warm_result_ends_in_exactly_one_event_under_interleaved_saves_and_builds(project):
+    # 0.23 decided outside the lock: a save landing between after_build's snapshot and its events dropped
+    # the old seq as superseded, and after_build then confirmed the same seq; two builds both confirmed it.
+    from collections import Counter
+
+    from idofig.build import read_lock
+
+    build(project)
+    events = []
+    warm = W.Warm(project, events.append, lambda *a, **k: None, lambda fid: None)
+    try:
+        entry = read_lock(project, "fig-1")["panels"]["a"]
+        w = W._Worker("fig-1", "make", entry["shared"])
+        saved = {"a": {"seconds": 0, "svg_sha": sha256_file(project.panel_dir("fig-1", "a") / "panel.svg"),
+                       "style": entry["style"], "size": entry["size"], "raced": False}}  # what a build confirms
+        issued = []
+        # Deterministically first: a save lands while a build's decision is read off disk.
+        import idofig.build as B
+
+        real = B.figure_status
+        out, dropped = warm._results(w, {"saved": saved})
+        issued.append(out["a"]["seq"])
+
+        def save_meanwhile(*a, **k):
+            B.figure_status = real
+            o, d = warm._results(w, {"saved": saved})
+            issued.append(o["a"]["seq"])
+            warm._drop("fig-1", d)
+            return real(*a, **k)
+        B.figure_status = save_meanwhile
+        try:
+            warm.after_build("fig-1")
+        finally:
+            B.figure_status = real
+
+        def saver():
+            for _ in range(40):
+                out, dropped = warm._results(w, {"saved": saved})
+                issued.append(out["a"]["seq"])
+                warm._drop("fig-1", dropped)
+
+        def builder():
+            for _ in range(40):
+                warm.after_build("fig-1")
+        threads = [threading.Thread(target=f) for f in (saver, saver, builder, builder)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        warm.after_build("fig-1")  # the last result is decided too
+        ended = Counter(seq for e in events if e["event"] in ENDS for seq in e["seq"].values())
+        assert len(issued) == 82 and sorted(ended) == sorted(issued) and set(ended.values()) == {1}, \
+            [s for s, n in ended.items() if n > 1][:5]
+    finally:
+        warm.close()
+
+
+def test_seq_increases_across_servers(project):
+    # 0.23 started every server at 0: a GUI holding seq 5 from the last server read the new one's 1 as old.
+    first = W.Warm(project, lambda e: None, lambda *a, **k: None, lambda fid: None)
+    first.seq += 50  # results it made
+    first.close()
+    second = W.Warm(project, lambda e: None, lambda *a, **k: None, lambda fid: None)
+    try:
+        assert second.seq > first.seq and second.seq < 2**53  # and exact in a JavaScript number
+    finally:
+        second.close()
+
+
+def test_a_server_whose_warm_directory_cannot_be_made_starts_and_refuses_warm_by_a_code(project):
+    # 0.23 raised in Warm.__init__ (a read-only .idofig, no lock), and the whole server failed to start.
+    build(project)
+    shutil.rmtree(project.state_dir / "warm", ignore_errors=True)
+    (project.state_dir / "warm").write_text("not a directory")
+    c = Client(project)
+    try:
+        r = c.call("warm_start", figure="fig-1")["result"]
+        assert r["refused"]["make"]["code"] == "unavailable" and "cannot be made" in r["refused"]["make"]["reason"]
+        a = c.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]
+        assert a["state"] == "fresh"
+        S.update_style(project.panel_dir("fig-1", "a") / "style.json", "main.title", {"fontsize": 6})
+        a = c.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]
+        assert a["state"] == "refused" and a["code"] == "unavailable"
+        assert c.call("status", figures=["fig-1"])["result"][0]["id"] == "fig-1"  # the rest of the server works
+    finally:
+        c.close()
+
+
+def test_a_starting_servers_directory_is_never_taken_for_a_dead_one(project, monkeypatch):
+    # 0.23 made <pid>-<nonce>, then locked its .owner: a server scanning between saw no lock and removed it.
+    base = project.state_dir / "warm"
+    real = W.fcntl.flock
+
+    def another_server_scans(fh, op):
+        if op & W.fcntl.LOCK_EX and getattr(fh, "name", "").endswith(".owner") and base.is_dir():
+            for d in base.iterdir():
+                if d.is_dir() and W._dead(d):
+                    shutil.rmtree(d, ignore_errors=True)
+        return real(fh, op)
+    monkeypatch.setattr(W.fcntl, "flock", another_server_scans)
+    warm = W.Warm(project, lambda e: None, lambda *a, **k: None, lambda fid: None)
+    monkeypatch.setattr(W.fcntl, "flock", real)
+    try:
+        assert warm.dir.parent == base and (warm.dir / ".owner").is_file() and not W._dead(warm.dir)
+    finally:
+        warm.close()
+
+
+def test_an_error_on_the_boot_thread_ends_in_warm_failed_with_the_worker_stopped(client, project, monkeypatch):
+    # 0.23 raised inside the daemon thread: the worker stayed `starting` for ever, its process alive.
+    import idofig.build as B
+
+    def broken(*a, **k):
+        raise OSError("no lock: ENOLCK")
+    monkeypatch.setattr(B, "figure_status", broken)  # what the boot gate reads once the script has drawn
+    client.call("warm_start", figure="fig-1")
+    ev = client.event("warm.failed")
+    monkeypatch.undo()
+    w = client.srv.warm.workers[("fig-1", "make")]
+    assert ev["code"] == "error" and "ENOLCK" in ev["reason"] and w.state == "stopped" and _ended(w.proc)
+
+
+def test_records_that_cannot_be_written_are_kept_in_memory_and_said_once(client, project, monkeypatch):
+    # 0.23 raised from the boot thread when .idofig/warm.json could not be written (read-only, a full disk).
+    def read_only(*a, **k):
+        raise OSError("read-only file system")
+    monkeypatch.setattr(W, "_update_record", read_only)
+    client.call("warm_start", figure="fig-1")
+    client.event("warm.ready")
+    warm = client.srv.warm
+    w = warm.workers[("fig-1", "make")]
+    assert W.remembered_cost(project, "fig-1", "make", w.shared, extra=warm.mem)["rss_mb"] > 0
+    warm._record_divergence("fig-1", "make", "a", "size", w.shared, "a", "r")
+    assert ("a", "size") in W.diverged(project, "fig-1", "make", w.shared, extra=warm.mem)
+    assert len(client.events("warm.unpersisted")) == 1 and "memory only" in client.events("warm.unpersisted")[0]["reason"]
+
+
+def test_warm_bookkeeping_that_fails_never_turns_a_good_build_into_an_error(client, project):
+    # 0.23 ran after_build inside the build's try: build.done ok:false for a build that succeeded, the other
+    # figures skipped, and after_build called again from the except branch.
+    warm = client.srv.warm
+    with warm.lock:
+        warm.results["fig-1"] = {"a": {"seq": 7, "builds": 0}}  # a result its bookkeeping cannot read
+    reply = client.call("build", figures=["fig-1"])
+    assert reply["result"]["ok"] and client.event("build.done")["ok"] is True
+    ev = client.event("warm.dropped")
+    assert ev["seq"] == {"a": 7} and ev["code"] == "failed" and not warm.pending()
+
+
+def test_a_script_that_fails_at_boot_is_not_run_again_by_a_new_server(client, project):
+    # 0.23 remembered only costs: every new server ran a failing script once more to learn it again.
+    write(project.root / "figures/fig-1/make.py", "raise SystemExit('no data today')\n")
+    client.call("warm_start", figure="fig-1")
+    assert client.event("warm.failed")["code"] == "failed"
+    c2 = Client(project)
+    try:
+        r = c2.call("warm_start", figure="fig-1")["result"]
+        assert r["producers"]["make"].startswith("not warm") and r["refused"]["make"]["code"] == "failed"
+        assert "when last run" in r["refused"]["make"]["reason"] and ("fig-1", "make") not in c2.srv.warm.workers
+    finally:
+        c2.close()
+
+
+def test_starting_workers_count_their_remembered_memory_against_the_budget(project, monkeypatch):
+    # 0.23 counted only ready workers: several starting ones, each known to be large, overshot the budget.
+    monkeypatch.setenv("IDOFIG_WARM_MB", "1000")
+    events = []
+    warm = W.Warm(project, events.append, lambda *a, **k: None, lambda fid: None)
+    try:
+        old, new = W._Worker("fig-1", "old", "x"), W._Worker("fig-1", "new", "y")
+        old.state, old.rss_mb, old.used = "ready", 600.0, 1.0
+        new.known_mb, new.used = 600.0, 2.0  # starting
+        warm.workers.update({("fig-1", "old"): old, ("fig-1", "new"): new})
+        warm._fit_budget(keep=new)
+        assert old.state == "stopped" and new.state == "starting"
+        assert [e["code"] for e in events if e["event"] == "warm.stopped"] == ["evicted"]
+    finally:
+        warm.close()
+
+
+def test_stopping_a_worker_that_does_not_end_does_not_hold_the_manager(slow, project, monkeypatch):
+    # 0.23 waited up to 5 s for the process under the manager's lock, stalling every save and status.
+    monkeypatch.setenv("DEAF", "1")  # its script ignores SIGTERM: only the kill after 5 s ends it
+    slow.call("warm_start", figure="fig-1")
+    slow.event("warm.ready")
+    w = slow.srv.warm.workers[("fig-1", "make")]
+    t0 = time.monotonic()
+    slow.srv.warm._stop(w, "stopped")
+    assert time.monotonic() - t0 < 1.0 and _ended(w.proc)
+
+
+def test_a_warm_save_reports_the_scripts_own_limits_though_the_live_figure_keeps_an_override(client, project):
+    # A limit stays set on the live figure after a save: read after the first warm save, the script's xlim
+    # was the override's (0.24.0 keeps what the script left, as `base` does for a property).
+    script = json.loads(read(project.panel_dir("fig-1", "a") / "manifest.json"))["axes"]["main"]["script"]
+    client.call("warm_start", figure="fig-1")
+    client.event("warm.ready")
+    client.srv.warm.schedule_confirm = lambda fid: None
+    style = project.panel_dir("fig-1", "a") / "style.json"
+    for xmin in (0.1, 0.2):
+        S.update_style(style, "main", {"xmin": xmin})
+        reply = client.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]
+        man = json.loads((project.root / reply["manifest"]).read_text())["axes"]["main"]
+        assert man["xlim"][0] == xmin and man["script"] == script

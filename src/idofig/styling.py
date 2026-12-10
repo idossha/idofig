@@ -716,6 +716,11 @@ def apply_offsets(fig, moves: list[tuple[Any, float, float]], undo: Undo,
         box = box.translated(dx / MM_PER_IN / w_in, -dy / MM_PER_IN / h_in)
         w_mm, h_mm = size.get(id(ax), (None, None))
         if w_mm or h_mm:
+            # The size it prints at without its own w_mm/h_mm, its twins' too: the manifest's script frame_mm.
+            laid = (box.width * w_in * MM_PER_IN, box.height * h_in * MM_PER_IN)
+            for t in ax._twinned_axes.get_siblings(ax):
+                undo.callback(vars(t).pop, "_idofig_laid_mm", None)
+                t._idofig_laid_mm = laid
             box = _rebox(ax, box, w_mm, h_mm, w_in, h_in)
             got = (box.width * w_in * MM_PER_IN, box.height * h_in * MM_PER_IN)
             asked = (w_mm or got[0], h_mm or got[1])
@@ -1116,26 +1121,104 @@ def apply_layout(fig, layout: dict, undo: Undo) -> list[str]:
     return warnings
 
 
+# Why a panel's `layout.width_ratios`/`height_ratios` do not apply, one code each (0.24.0; SPEC.md, *Shape
+# inside a panel*): the manifest's `grid` and the warning a written key gets say the same.
+GRID_CODES = ("no-layout-engine", "no-grid", "nested", "several-grids")
+
+
+def one_grid(fig):
+    """``(gridspec, None, None)`` when the panel is laid out by one grid — the constrained layout, and every
+    axes in a grid in that one — else ``(None, code, why)`` (``GRID_CODES``). What ``_apply_ratios`` applies
+    and the manifest's ``grid`` reports are decided here, so the two never disagree."""
+    from matplotlib.gridspec import GridSpecFromSubplotSpec
+    from matplotlib.layout_engine import ConstrainedLayoutEngine
+
+    if not isinstance(fig.get_layout_engine(), ConstrainedLayoutEngine):
+        return None, "no-layout-engine", ("this panel has no constrained layout engine (its axes are placed by the "
+                                          "script)")
+    grids = {id(g): g for ax in fig.axes if (ss := ax.get_subplotspec()) is not None for g in [ss.get_gridspec()]}
+    if len(grids) == 1:
+        return next(iter(grids.values())), None, None
+    if not grids:
+        return None, "no-grid", "no axes of this panel is in a grid (its axes are placed by the script)"
+    nested = any(isinstance(g, GridSpecFromSubplotSpec) or getattr(g, "figure", fig) is not fig for g in grids.values())
+    return None, "nested" if nested else "several-grids", (
+        f"its axes are in {len(grids)} grids (side by side, nested, or a colorbar made with its own gridspec), not "
+        "one: lay the panel out as one grid, or space it with wspace_mm/hspace_mm")
+
+
+def grid_fact(fig, table: PartTable) -> dict:
+    """The manifest's ``grid`` (0.24.0): whether the panel's ratios keys apply, and when they do the grid
+    itself — ``nrows``, ``ncols``, the ratios in effect, each named axes' cell (``rows``/``cols`` as
+    ``[start, stop)``) — and why each other named axes is not a cell (``colorbar``, ``inset``, ``twin``:
+    the frame of the twin drawn first, ``placed``: placed by the script outside the grid). Read, never
+    inferred from boxes: a colorbar or an inset counted as a column wrote the wrong number of ratios."""
+    gs, code, why = one_grid(fig)
+    if gs is None:
+        return {"applies": False, "code": code, "reason": why}
+    nrows, ncols = gs.get_geometry()
+    order = {id(a): i for i, a in enumerate(all_axes(fig))}
+    hosts = host_axes(fig)
+    cells, outside = {}, {}
+    for ax in all_axes(fig):
+        name = table.axes_names.get(id(ax))
+        if name is None:
+            continue
+        ss = ax.get_subplotspec()
+        first = min(ax._twinned_axes.get_siblings(ax), key=lambda t: order.get(id(t), 0))
+        if id(ax) in hosts:
+            outside[name] = "inset"
+        elif getattr(ax, "_colorbar", None) is not None or getattr(ax, "_colorbar_info", None):
+            outside[name] = "colorbar"
+        elif first is not ax:
+            outside[name] = "twin"
+        elif ss is None or ss.get_gridspec() is not gs:
+            outside[name] = "placed"
+        else:
+            cells[name] = {"rows": [ss.rowspan.start, ss.rowspan.stop], "cols": [ss.colspan.start, ss.colspan.stop]}
+    return {"applies": True, "nrows": nrows, "ncols": ncols,
+            "width_ratios": [round(float(v), 6) for v in gs.get_width_ratios()],
+            "height_ratios": [round(float(v), 6) for v in gs.get_height_ratios()],
+            "cells": cells, **({"outside": outside} if outside else {})}
+
+
+def script_limits(fig) -> dict:
+    """Each axes' ``(xlim, ylim)`` as its script left them, before any style override (0.24.0), read before
+    the first override is set: a limit stays set on the live figure after a save (a notebook, a warm
+    worker), so what an earlier save left is the script's still unless the script has set the axis since
+    — kept with what that save left it at (``keep_script_limits``), as ``base`` keeps a property's."""
+    out = {}
+    for ax in all_axes(fig):
+        now = (tuple(float(v) for v in ax.get_xlim()), tuple(float(v) for v in ax.get_ylim()))
+        was = vars(ax).get("_idofig_script_lims")
+        out[id(ax)] = was[0] if was and was[1] == now else now
+    return out
+
+
+def keep_script_limits(fig, script: dict) -> None:
+    for ax in all_axes(fig):
+        if id(ax) in script:
+            ax._idofig_script_lims = (script[id(ax)], (tuple(float(v) for v in ax.get_xlim()),
+                                                       tuple(float(v) for v in ax.get_ylim())))
+
+
 def _apply_ratios(fig, layout: dict, undo: Undo) -> list[str]:
     """A grid's ``width_ratios``/``height_ratios`` (0.18.0), set on the gridspec before the layout,
     so the constrained layout re-flows the panel as if the script had passed them: a canvas drags
     the divider between two subplots. Only where every axes in a grid is in one and the same grid
-    (a colorbar or an inset placed beside one is not in it); anything else is said, and nothing moves."""
+    (a colorbar or an inset placed beside one is not in it, ``one_grid``); anything else is said, and
+    nothing moves."""
     warnings = []
     for key, i, what in (("width_ratios", 1, "columns"), ("height_ratios", 0, "rows")):
         if key not in layout:
             continue
-        grids = {id(g): g for ax in fig.axes if (ss := ax.get_subplotspec()) is not None for g in [ss.get_gridspec()]}
-        gs = next(iter(grids.values())) if len(grids) == 1 else None
-        if gs is None:
-            why = ("no axes of this panel is in a grid (its axes are placed by the script)" if not grids else
-                   f"its axes are in {len(grids)} grids (side by side, nested, or a colorbar made with its own "
-                   "gridspec), not one: lay the panel out as one grid, or space it with wspace_mm/hspace_mm")
-        elif len(layout[key]) != gs.get_geometry()[i]:
+        gs, _, why = one_grid(fig)
+        if gs is not None and len(layout[key]) != gs.get_geometry()[i]:
             why = f"its grid has {gs.get_geometry()[i]} {what}; {key} lists {len(layout[key])}"
-        else:
+        elif gs is not None:
             undo.callback(getattr(gs, f"set_{key}"), getattr(gs, f"get_{key}")())
             getattr(gs, f"set_{key}")(layout[key])
             continue
         warnings.append(f"style.json layout {key} had no effect: {why}")
     return warnings
+

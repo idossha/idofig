@@ -13,6 +13,7 @@ Reproduce: `.venv/bin/python -m pytest tests/test_transfer.py`. Written 2026-12-
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -709,6 +710,8 @@ def test_comments_docstrings_and_plain_strings_never_refuse_a_copy(project):
 
 @pytest.mark.parametrize("line, message", [
     ('FID = "fig-1"\nX = f"figures/{FID}/x.csv"', "line 2: builds a path into figures/"),
+    # 0.24.0: a named field filled by keyword, the ordinary style (0.23 read .format only without keywords)
+    ('X = "figures/{fid}/x.csv".format(fid="fig-1")', "line 1: builds a path into figures/"),
     ('X = "figures/fig-1/" + "x.csv"', "line 1: reads a path in figures/fig-1/"),
     ('from pathlib import Path\nFID = "fig-1"\nX = Path("figures") / FID / "x.csv"', "line 3: builds a path into"),
     ('import importlib\nH = importlib.import_module("helpers")', "line 2: imports helpers by name beside it"),
@@ -1041,3 +1044,80 @@ def test_the_undo_records_are_listed_with_their_origin_and_recorded_before_any_f
     found = [u for u in T.undo_list(project) if u["undo"] == legacy]
     assert found and found[0]["kind"] == "transfer" and found[0]["figures"] == ["fig-2"]  # read from its paths
     assert _rpc(srv, "transfer_panel", {"figure": "fig-1", "panel": "a", "mode": "copy", "origin": 5})["error"]
+
+
+# ----------------------------------------------------------------------------- 0.24.0: review of a5e6d20
+# Each test below failed on 0.23.0 (a5e6d20); the comment says how.
+
+
+def _claimed(project, undo, apply):
+    """The state a restore killed mid-commit leaves: its record renamed ``.claim``, the files of ``undo``
+    at the indices in ``apply`` written to their target, the others as they were."""
+    rec = project.state_dir / "undo" / f"{T._undo_key(undo)}.json"
+    rec.rename(rec.with_suffix(".claim"))
+    for i in apply:
+        f = undo[i]
+        path = project.root / f["path"]
+        if f["text"] is None:
+            path.unlink()
+        else:
+            path.write_text(f["text"], encoding="utf-8")
+    return rec
+
+
+def test_a_restore_killed_mid_commit_is_recovered_from_the_files_themselves(project):
+    # 0.23 left only the `.claim`: undo_list read *.json alone, so the step vanished, and restore answered
+    # `used` although the files were half restored.
+    undo = _undo_of_a_transfer(project)
+    assert len(undo) >= 2
+    first = next(i for i, f in enumerate(undo) if f["text"] is not None)
+    rec = _claimed(project, undo, [first])  # half applied: one file at its target, the rest not
+    listed = [u for u in T.undo_list(project) if u["undo"] == undo]
+    assert listed and listed[0]["interrupted"] is True
+    assert T.restore_files(project, undo)[0] == ["fig-2"]  # completes it: a file at its target is not "changed"
+    assert all(sha256_file(project.root / f["path"]) == (None if f["text"] is None else
+               hashlib.sha256(f["text"].encode("utf-8")).hexdigest()) for f in undo)
+    assert rec.with_suffix(".used").is_file() and not rec.with_suffix(".claim").exists()
+
+    undo = T.transfer_panel(project, "fig-1", "b", mode="copy", to="fig-2")["undo"]
+    rec = _claimed(project, undo, [])  # killed before a byte was written: put back as it was
+    listed = [u for u in T.undo_list(project) if u["undo"] == undo]
+    assert listed and "interrupted" not in listed[0]
+
+    undo = T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2", new_id="c9")["undo"]
+    rec = _claimed(project, undo, range(len(undo)))  # killed after the last write: it was used
+    assert not [u for u in T.undo_list(project) if u["undo"] == undo]
+    assert rec.with_suffix(".used").is_file()
+    with pytest.raises(T.UndoUnavailable) as err:
+        T.restore_files(project, undo)
+    assert err.value.reason == "used"
+
+
+def test_a_claim_whose_restore_is_still_running_is_left_alone(project, monkeypatch):
+    undo = _undo_of_a_transfer(project)
+    real = T.commit
+    seen = []
+
+    def meanwhile(changes):  # another server lists and restores while this one writes
+        seen.append([u for u in T.undo_list(project) if u["undo"] == undo])
+        with pytest.raises(T.UndoUnavailable) as err:
+            T.restore_files(project, undo)
+        seen.append(err.value.reason)
+        return real(changes)
+    monkeypatch.setattr(T, "commit", meanwhile)
+    T.restore_files(project, undo)
+    assert seen == [[], "used"]
+
+
+def test_a_failed_restore_whose_key_was_issued_again_meanwhile_raises_its_own_error(project, monkeypatch):
+    # 0.23 put the claim back with os.replace, whose FileNotFoundError (the step issued again meanwhile
+    # removes the claim) replaced the write's own error.
+    undo = _undo_of_a_transfer(project)
+    claim = project.state_dir / "undo" / f"{T._undo_key(undo)}.claim"
+
+    def dies(changes):
+        claim.unlink()
+        raise RuntimeError("disk gone")
+    monkeypatch.setattr(T, "commit", dies)
+    with pytest.raises(RuntimeError, match="disk gone"):
+        T.restore_files(project, undo)

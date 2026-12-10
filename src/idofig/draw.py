@@ -595,6 +595,7 @@ def _save_one(ctx: Context, pid: str, fig, report: SaveReport) -> tuple[str, str
         undo.callback(styling.forget_offsets, table)
         _on_agg(fig, undo)
         layout_warnings = styling.apply_layout(fig, style.get("layout"), undo)
+        script_lims = styling.script_limits(fig)  # before any override is set (0.24.0)
         styling.tick_params_from_style(fig, table, style)
         styling.apply(table, style, sreport, final=False)
         fig.canvas.draw()
@@ -648,7 +649,9 @@ def _save_one(ctx: Context, pid: str, fig, report: SaveReport) -> tuple[str, str
                 walk(child, host)
         if named_mats:
             walk(ET.fromstring(svg_text))
-        parts, axes, roles = _measure(fig, table, sreport, height_pt, mats, hosts)
+        parts, axes, roles = _measure(fig, table, sreport, height_pt, mats, hosts, script_lims)
+        grid = styling.grid_fact(fig, table)
+        styling.keep_script_limits(fig, script_lims)
         _mesh_entries(table, parts, ctx.project.root)
         svg_text = marks.annotate(svg_text, table, parts)
         build = marks.build_steps(fig, table, parts)
@@ -676,6 +679,7 @@ def _save_one(ctx: Context, pid: str, fig, report: SaveReport) -> tuple[str, str
         **({"trim": trim} if trim else {}),
         "parts": parts,
         "axes": axes,
+        "grid": grid,
         "build": build,
         "style": {"applied": sreport.applied, "detached": sreport.detached, "invalid": sreport.invalid},
         "warnings": warnings,
@@ -748,7 +752,8 @@ def _trim(parts: dict, axes: dict, width_pt: float, height_pt: float, margin_pt:
     return {"x_pt": x0, "y_pt": y0, "w_pt": r(x1 - x0), "h_pt": r(y1 - y0)}
 
 
-def _measure(fig, table, sreport, height_pt: float, mats: dict, hosts: dict) -> tuple[dict, dict, dict]:
+def _measure(fig, table, sreport, height_pt: float, mats: dict, hosts: dict,
+             script_lims: dict) -> tuple[dict, dict, dict]:
     """The manifest's parts and axes, measured on the figure the save just wrote (its offsets
     still applied), and the roles the SVG marks. A part drawn in a scaled or rotated axes is
     boxed around its turned box (``mats``, from ``styling.axes_transforms``), and records the
@@ -816,6 +821,15 @@ def _measure(fig, table, sreport, height_pt: float, mats: dict, hosts: dict) -> 
                 entry["series"] = part.series
         if n in sreport.base:
             entry["base"] = sreport.base[n]
+        if part.kind == "legend" and not part.group:
+            # The script's own entries, in its order, with its labels (0.24.0): what `order` indexes, so a
+            # GUI reorders by label and sees that the script added or removed one since `order` was written.
+            entries = []
+            for text in part.artists[0].get_texts():
+                en = table.by_artist.get(id(text))
+                label = sreport.base.get(en, {}).get("text", text.get_text()) if en else text.get_text()
+                entries.append({"label": label, **({"part": en} if en else {})})
+            entry["script"] = {"entries": entries}
         parts[n] = entry
 
     from .naming import all_axes
@@ -825,6 +839,13 @@ def _measure(fig, table, sreport, height_pt: float, mats: dict, hosts: dict) -> 
         an = table.axes_names.get(id(ax))
         if an:
             axes[an] = _axes_info(ax, renderer, height_pt, {id(ax): (ax, *hosts[an])} if an in hosts else {})
+            # What the script set, before any override (0.24.0): its limits in its own order (an inverted
+            # axis reads inverted) and the frame's size without its own w_mm/h_mm (as drawn when it has none).
+            xlim, ylim = script_lims.get(id(ax), (ax.get_xlim(), ax.get_ylim()))
+            box = axes[an].get("frame", axes[an]["bbox"])
+            laid = vars(ax).get("_idofig_laid_mm") or (pt_to_mm(box[2] - box[0]), pt_to_mm(box[3] - box[1]))
+            axes[an]["script"] = {"xlim": [float(v) for v in xlim], "ylim": [float(v) for v in ylim],
+                                  "frame_mm": [round(float(v), 3) for v in laid]}
     return parts, axes, roles
 
 

@@ -75,7 +75,10 @@ LOCK_SCHEMA = 1
 # that does not follow a re-box: such a panel is drawn, or described, otherwise with no input changed.
 # 12, 0.23.0: an explicit `dx_mm`/`dy_mm` of 0 on one of two twins is a value — the twins disagree, the
 # first's applies and a warning says so (11 dropped the 0 and applied the other twin's move unsaid).
-RENDER = 12
+# 13, 0.24.0: every manifest says what the script itself set — an axes' `script` (its limits, its frame's
+# size), a legend's `script` (its entries) — and the panel's `grid`: every panel's manifest changes with no
+# input changed (its panel.svg does not), and `check` compares manifests.
+RENDER = 13
 
 
 def drawn_under(manifest: dict) -> int:

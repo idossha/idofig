@@ -2,7 +2,7 @@
   "schema": 1,
   "figure": "fig-1",
   "panel": "a",
-  "render": 12,
+  "render": 13,
   "size": {
     "w_pt": 249.449,
     "h_pt": 170.079,
@@ -609,6 +609,18 @@
         "dy_mm": 0.0,
         "rotate": 0.0,
         "scale": 1.0
+      },
+      "script": {
+        "entries": [
+          {
+            "label": "trend",
+            "part": "main.legend.trend"
+          },
+          {
+            "label": "control",
+            "part": "main.legend.control"
+          }
+        ]
       }
     },
     "main.legend.frame": {
@@ -1199,6 +1211,43 @@
           "A",
           "B",
           "C"
+        ]
+      },
+      "script": {
+        "xlim": [
+          -0.54,
+          2.5400000000000005
+        ],
+        "ylim": [
+          0.0,
+          2.1
+        ],
+        "frame_mm": [
+          75.919,
+          46.137
+        ]
+      }
+    }
+  },
+  "grid": {
+    "applies": true,
+    "nrows": 1,
+    "ncols": 1,
+    "width_ratios": [
+      1.0
+    ],
+    "height_ratios": [
+      1.0
+    ],
+    "cells": {
+      "main": {
+        "rows": [
+          0,
+          1
+        ],
+        "cols": [
+          0,
+          1
         ]
       }
     }

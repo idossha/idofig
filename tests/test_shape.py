@@ -227,8 +227,12 @@ def test_limits_are_the_view_the_script_setting_them_draws(shapes):
     _style(shapes, "sty", left={"xmin": 0.5, "xmax": 1.5, "ymax": 4})
     assert build(shapes).ok
     sty, ref = _man(shapes, "sty"), _man(shapes, "ref-lim")
-    assert sty["axes"]["left"] == ref["axes"]["left"]
+    drawn = lambda a: {k: v for k, v in a.items() if k != "script"}  # noqa: E731 — what the script set differs
+    assert drawn(sty["axes"]["left"]) == drawn(ref["axes"]["left"])
     assert _texts(sty, "left.") == _texts(ref, "left.")
+    # 0.24.0: the limits the script itself left, read before the override — the ones a run without it draws
+    assert sty["axes"]["left"]["script"]["xlim"] == _man(shapes, "ref-ratio")["axes"]["right"]["xlim"]
+    assert ref["axes"]["left"]["script"]["xlim"] == [0.5, 1.5]
 
 
 def test_a_log_axis_refuses_a_limit_at_or_below_zero_and_keeps_it(shapes):
@@ -262,12 +266,28 @@ def test_a_legend_reordered_in_columns_packs_as_matplotlib_packs_those_entries(s
 
 
 def test_a_legend_order_that_no_longer_fits_its_entries_is_reported_and_kept(shapes):
+    assert build(shapes).ok
+    script_order = _texts(_man(shapes, "sty"), "left.legend")
     path = _style(shapes, "sty", left__legend={"order": "1,0"})
     assert build(shapes).ok
-    assert _man(shapes, "sty")["style"]["invalid"] == [
+    man = _man(shapes, "sty")
+    assert man["style"]["invalid"] == [
         {"part": "left.legend", "prop": "order",
          "reason": "order must list each of the legend's 3 entries once, 0 to 2 (got '1,0')"}]
     assert json.loads(read(path))["parts"]["left.legend"] == {"order": "1,0"}
+    assert _texts(man, "left.legend") == script_order  # drawn in the script's order, never part-applied
+    # 0.24.0: the script's own entries, in its order, by label: a GUI sees there are 3, not the 2 it ordered
+    assert man["parts"]["left.legend"]["script"] == {"entries": [
+        {"label": "one", "part": "left.legend.one"}, {"label": "two", "part": "left.legend.two"},
+        {"label": "three", "part": "left.legend.three"}]}
+
+
+def test_a_reordered_relabelled_legend_reports_the_scripts_entries_in_the_scripts_order(shapes):
+    _style(shapes, "sty", left__legend={"order": "2,0,1"}, left__legend__two={"text": "deux"})
+    assert build(shapes).ok
+    entries = _man(shapes, "sty")["parts"]["left.legend"]["script"]["entries"]
+    assert [e["label"] for e in entries] == ["one", "two", "three"]  # the script's labels, as it made them
+    assert [e["part"] for e in entries] == ["left.legend.one", "left.legend.two", "left.legend.three"]
 
 
 def test_a_styled_panel_built_by_idofig_equals_a_direct_run_byte_for_byte(shapes):
@@ -430,6 +450,93 @@ def test_limits_that_cross_are_refused_or_reported_and_an_inverted_axis_keeps_it
     want = ax.get_xlim()
     plt.close(f)
     assert _man(boxes, "lim")["axes"]["main"]["xlim"] == pytest.approx(want, abs=1e-3)
+
+
+def test_the_scripts_own_limits_and_frame_are_reported_before_the_overrides(boxes):
+    """0.24.0: a GUI's placeholder for an unset key is the script's value; 0.23 reported only what was drawn
+    after the overrides, so once xmin was set the script's xmin was lost. The expectations are matplotlib's
+    own limits for the same drawing, and the frame panel.svg drew without the override."""
+    import matplotlib.pyplot as plt
+
+    assert build(boxes).ok
+    f, ax = plt.subplots()
+    ax.plot([0, 1, 2], [1, 3, 2])
+    ax.invert_xaxis()
+    want = [list(ax.get_xlim()), list(ax.get_ylim())]
+    plt.close(f)
+    x0, y0, x1, y1 = _frames(boxes, "ins")["main"]
+    _style(boxes, "lim", main={"xmin": 0.5, "ymax": 2.5})
+    _style(boxes, "ins", main={"w_mm": 40, "h_mm": 30})
+    assert build(boxes).ok
+    lim = _man(boxes, "lim")["axes"]["main"]
+    assert [lim["script"]["xlim"], lim["script"]["ylim"]] == [pytest.approx(v, abs=1e-9) for v in want]
+    assert lim["script"]["xlim"][0] > lim["script"]["xlim"][1]  # inverted, as the script left it
+    assert lim["xlim"][1] == 0.5 and lim["ylim"][1] == 2.5  # xmin on the inverted axis' right end
+    ins = _man(boxes, "ins")["axes"]["main"]
+    assert ins["script"]["frame_mm"] == pytest.approx([(x1 - x0) / PT_PER_MM, (y1 - y0) / PT_PER_MM], abs=0.002)
+    assert "frame" not in ins and [ins["bbox"][2] - ins["bbox"][0], ins["bbox"][3] - ins["bbox"][1]] == \
+        pytest.approx([40 * PT_PER_MM, 30 * PT_PER_MM], abs=0.01)
+    inset = _man(boxes, "ins")["axes"]["inset"]  # no w_mm of its own: its frame as drawn
+    assert inset["script"]["frame_mm"] == pytest.approx(
+        [(inset["bbox"][2] - inset["bbox"][0]) / PT_PER_MM, (inset["bbox"][3] - inset["bbox"][1]) / PT_PER_MM], abs=0.002)
+
+
+GRIDS = '''
+import numpy as np
+import idofig as idf
+
+p = idf.panels("mix", "nest")
+left, right = p["mix"].subplots(1, 2)
+idf.name(left, "left")
+idf.name(right, "right")
+idf.colorbar(left.pcolormesh(np.arange(4).reshape(2, 2)), ax=left, name="bar")
+idf.name(left.twinx(), "twin")
+idf.name(right.inset_axes([0.6, 0.6, 0.3, 0.3]), "zoom")
+right.plot([0, 1], [0, 1])
+outer = p["nest"].add_gridspec(1, 2)
+idf.name(p["nest"].add_subplot(outer[0]), "a")
+for i, spec in enumerate(outer[1].subgridspec(2, 1)):
+    idf.name(p["nest"].add_subplot(spec), f"b{i}")
+hand = idf.panel("hand", layout=None)
+idf.name(idf.axes_mm(hand, 12, 10, 50, 40), "main")
+idf.save(p, hand)
+'''
+
+
+@pytest.fixture
+def grids(tmp_path, monkeypatch):
+    root = tmp_path / "proj"
+    write(root / "idofig.toml", 'journal = "nature"\n')
+    names = ("mix", "nest", "hand")
+    fig = {"schema": 2, "id": "fig-1", "width": {"preset": "double"},
+           "producers": [{"id": "make", "run": ["python", "figures/fig-1/make.py"], "panels": list(names)}],
+           "panels": [{"id": n, "place": {"x": 0, "y": 70 * i, "w": 120, "h": 60}} for i, n in enumerate(names)],
+           "annotations": []}
+    write(root / "figures" / "fig-1" / "figure.json", json.dumps(fig, indent=2) + "\n")
+    write(root / "figures" / "fig-1" / "make.py", GRIDS)
+    monkeypatch.chdir(root)
+    return find_project(root)
+
+
+def test_the_manifest_says_whether_the_grid_keys_apply_and_reads_the_grid_never_infers_it(grids):
+    """0.24.0: a GUI inferred columns from axes boxes — a colorbar, an inset or a twin counted as a column
+    wrote the wrong number of ratios — and learnt only after writing a ratio that a panel had no one grid.
+    The expectations are the script's: subplots(1, 2) beside a colorbar, a twin and an inset; a nested
+    subgridspec; an axes placed in millimetres with no layout engine."""
+    S.update_panel_style(grids.panel_dir("fig-1", "mix") / "style.json", {"layout": {"width_ratios": [2, 1]}})
+    S.update_panel_style(grids.panel_dir("fig-1", "hand") / "style.json", {"layout": {"width_ratios": [2, 1]}})
+    assert build(grids).ok
+    mix = _man(grids, "mix")
+    assert mix["grid"] == {"applies": True, "nrows": 1, "ncols": 2, "width_ratios": [2.0, 1.0], "height_ratios": [1.0],
+                           "cells": {"left": {"rows": [0, 1], "cols": [0, 1]}, "right": {"rows": [0, 1], "cols": [1, 2]}},
+                           "outside": {"cbar.bar": "colorbar", "twin": "twin", "zoom": "inset"}}
+    assert not any("width_ratios" in w for w in mix["warnings"])
+    assert _man(grids, "nest")["grid"]["applies"] is False and _man(grids, "nest")["grid"]["code"] == "nested"
+    hand = _man(grids, "hand")
+    assert hand["grid"]["applies"] is False and hand["grid"]["code"] == "no-layout-engine"
+    # a key written where it does not apply is still said, as before, and kept
+    assert any(w.startswith("style.json layout had no effect: this panel has no constrained layout engine")
+               for w in hand["warnings"])
 
 
 def test_reshaped_boxes_built_by_idofig_equal_a_direct_run_byte_for_byte(boxes):

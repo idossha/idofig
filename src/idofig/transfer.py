@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import builtins
 import copy
+import fcntl
 import os
 import posixpath
 import re
@@ -203,7 +204,9 @@ def _flat(node, known: dict, depth: int = 0, memo: dict | None = None) -> str | 
         base = flat(node.value.value)
         return None if base is None else _up(base, node.slice.value + 1)
     if isinstance(node, ast.Call):
-        if isinstance(node.func, ast.Attribute) and not node.keywords:
+        # `.format(fid="fig-1")`, named fields filled by keyword, is the ordinary style (0.24.0: 0.23 read it
+        # only without keywords, so it slipped past); no other method here takes one.
+        if isinstance(node.func, ast.Attribute) and (not node.keywords or node.func.attr == "format"):
             attr, base = node.func.attr, node.func.value
             if attr in ("resolve", "absolute", "expanduser") and not node.args:
                 return flat(base)
@@ -877,7 +880,7 @@ def _prune(d: Path) -> None:
                 rec.with_suffix(".expired").touch()
             except FileNotFoundError:
                 pass
-    marks = _aged(d, "*.used") + _aged(d, "*.expired") + _aged(d, "*.claim")
+    marks = _aged(d, "*.used") + _aged(d, "*.expired")  # a `.claim` is recovered, never pruned (_recover)
     marks.sort()
     for i, (mtime, mark) in enumerate(marks):
         if i < len(marks) - MARKS_KEPT or mtime < now - MARKS_MAX_AGE_S * 10**9:
@@ -901,6 +904,56 @@ def _issue(project: Project, undo: list[dict], **meta) -> Path:
     return d / f"{key}.json"
 
 
+def _target_sha(f: dict) -> str | None:
+    """The sha256 a file holds once its undo is applied (None: the undo deletes it)."""
+    return None if f.get("text") is None else sha256_bytes(f["text"].encode("utf-8"))
+
+
+def _recover(project: Project, d: Path) -> None:
+    """Settle each ``.claim`` whose restore is gone (0.24.0; SPEC.md, The server, *An undo killed while it
+    writes*): its owner holds a lock on the record while it restores, so a claim nobody locks was left by a
+    restore killed mid-commit. The files say how far it got: every one at its target — it was used; every
+    one as the record expects — put back as it was; anything else — put back marked ``interrupted``, and a
+    retry completes it (a file already at its target is not a change). 0.23 left the claim alone: the step
+    vanished from undo_list and restore answered ``used`` over half-restored files."""
+    from .fsutil import read_json
+
+    for claim in d.glob("*.claim"):
+        try:
+            fh = open(claim, "rb")
+        except FileNotFoundError:
+            continue
+        with fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if os.fstat(fh.fileno()).st_ino != os.stat(claim).st_ino:
+                    continue  # settled by its owner or another server since it was opened
+            except OSError:
+                continue  # its restore is running
+            try:
+                rec = read_json(claim)
+            except (FileNotFoundError, ValueError):
+                claim.unlink(missing_ok=True)  # no record: nothing to put back
+                continue
+            files = rec if isinstance(rec, list) else rec.get("files") if isinstance(rec, dict) else None
+            if not isinstance(files, list) or _undo_key(files) != claim.stem:
+                claim.unlink(missing_ok=True)
+                continue
+            now = [sha256_file(project.root / f["path"]) for f in files]
+            try:
+                if all(n == _target_sha(f) for n, f in zip(now, files)):
+                    os.replace(claim, claim.with_suffix(".used"))
+                    claim.with_suffix(".used").touch()
+                elif all(n == f["expect_sha"] for n, f in zip(now, files)):
+                    os.replace(claim, claim.with_suffix(".json"))
+                else:
+                    rec = {"files": rec, "kind": "transfer"} if isinstance(rec, list) else rec
+                    write_atomic(claim.with_suffix(".json"), dump_json({**rec, "interrupted": True}))
+                    claim.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass  # another server settled it first
+
+
 def undo_list(project: Project, figure: str | None = None) -> list[dict]:
     """The undo records still usable, newest first (0.23.0, rpc ``undo_list``): ``{undo, kind, mode?,
     figures, files, at, origin?}`` — ``undo`` is what ``restore {files}`` takes, ``files`` its paths — so a
@@ -910,6 +963,7 @@ def undo_list(project: Project, figure: str | None = None) -> list[dict]:
     d = project.state_dir / "undo"
     if not d.is_dir():
         return []
+    _recover(project, d)
     _prune(d)
     out = []
     for _, path in reversed(_aged(d, "*.json")):
@@ -929,7 +983,8 @@ def undo_list(project: Project, figure: str | None = None) -> list[dict]:
             continue
         out.append({"undo": files, "kind": rec.get("kind", "transfer"), **({"mode": rec["mode"]} if "mode" in rec else {}),
                     "figures": figs, "files": paths, "at": rec.get("at"),  # null for a 0.22 record
-                    **({"origin": rec["origin"]} if rec.get("origin") else {})})
+                    **({"origin": rec["origin"]} if rec.get("origin") else {}),
+                    **({"interrupted": True} if rec.get("interrupted") else {})})
     return out
 
 
@@ -969,11 +1024,25 @@ def restore_files(project: Project, files: list[dict], *, overwrite: bool = Fals
         raise RestoreRefused("invalid", "overwrite must be true or false")
     d = project.state_dir / "undo"
     if d.is_dir():
+        _recover(project, d)
         _prune(d)
     record = d / f"{_undo_key(files)}.json"
-    if not record.is_file():
+    try:
+        # Held until the restore is settled: a `.claim` nobody locks is one a killed restore left (_recover).
+        owner = open(record, "rb")
+    except FileNotFoundError:
         raise UndoUnavailable(next((r for r, m in (("used", ".used"), ("used", ".claim"), ("expired", ".expired"))
-                                    if record.with_suffix(m).is_file()), "unknown"))
+                                    if record.with_suffix(m).is_file()), "unknown")) from None
+    with owner:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise UndoUnavailable("used") from None  # being taken by another server
+        return _restore_claimed(project, files, overwrite, record)
+
+
+def _restore_claimed(project: Project, files: list[dict], overwrite: bool, record: Path
+                     ) -> tuple[list[str], list[str], list[str]]:
     figures_dir = project.figures_dir.resolve()
     changes: list[tuple[Path, str | None]] = []
     for f in files:
@@ -998,7 +1067,9 @@ def restore_files(project: Project, files: list[dict], *, overwrite: bool = Fals
         changes.append((target, text))
 
     def changed_now() -> dict[str, str | None]:  # each changed file's sha now: what an overwrite replaces
-        return {f["path"]: now for f, (t, _) in zip(files, changes) if (now := sha256_file(t)) != f["expect_sha"]}
+        # A file already at its target is no change (0.24.0): an interrupted restore is completed by a retry.
+        return {f["path"]: now for f, (t, _) in zip(files, changes)
+                if (now := sha256_file(t)) not in (f["expect_sha"], _target_sha(f))}
     if (changed := changed_now()) and not overwrite:
         raise UndoConflict(list(changed))
     # Claimed before a byte is written (0.23.0): a rename only one server can win. 0.22 marked the record
@@ -1013,7 +1084,10 @@ def restore_files(project: Project, files: list[dict], *, overwrite: bool = Fals
             raise UndoConflict(list(changed))
         commit(changes)
     except BaseException:
-        os.replace(claim, record)
+        try:
+            os.replace(claim, record)
+        except OSError:
+            pass  # the step was issued again meanwhile (its claim removed): the write's own error is the one
         raise
     # The files are restored: nothing below may answer otherwise (0.22 answered a journal failure as an
     # error, so the client believed nothing was restored).

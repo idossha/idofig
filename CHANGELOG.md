@@ -4,6 +4,34 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.24.0] — unreleased
+
+### Added
+
+- **An editor can offer grid dividers only where they work, and write the right number of ratios.** Each
+  panel's manifest now says whether `layout.width_ratios`/`height_ratios` apply, and if not why (a code such as
+  `no-layout-engine` or `nested`); when they do, the grid's rows, columns, ratios and each subplot's cell, with
+  colorbars, insets and twins marked as not being cells. A ratio written where it does not apply is still
+  warned of, as before.
+- **An inspector can show the script's own value behind every override.** Each subplot's manifest entry carries
+  the limits the script set (an inverted axis reads inverted) and its frame size before any `w_mm`/`h_mm`; each
+  legend lists its entries in the script's order with their labels. Nothing about drawing changed: panel.svg is
+  byte for byte the same. Panels built by 0.23 read stale once (their manifest gained these fields).
+
+### Fixed
+
+- **A warm preview ends in exactly one verdict, whatever the timing.** An edit landing while a build was
+  deciding could give one preview both "dropped" and "confirmed"; a build whose warm bookkeeping failed was
+  reported as a failed build. Preview numbers now keep increasing across server restarts.
+- **The server starts even when warm previews cannot** (a read-only `.idofig`): warm requests are refused with
+  the code `unavailable` instead of the server failing. A producer that cannot start warm always ends in
+  `warm.failed`, never stuck "starting"; a script that failed is not re-run by every new server; what cannot be
+  written to `.idofig/warm.json` is kept in memory and said once.
+- **An undo interrupted by a crash is recovered.** Its step reappears in `undo_list` (marked `interrupted` when
+  it was half applied) and sending it again completes it; one fully applied is marked used.
+- **A script building a figure path with `"…/{fid}/…".format(fid=…)` is refused for copying**, like the other
+  spellings — it would have read the old figure's files.
+
 ## [0.23.0] — unreleased
 
 ### Added

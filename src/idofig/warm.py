@@ -57,7 +57,8 @@ PER_SAVE = {"dx_mm", "dy_mm", "scale", "rotate", "w_mm", "h_mm", "ncols", "order
 PROTOCOL = 2
 # Why a producer is not warm or a panel not previewed (SPEC.md lists them with their words).
 CODES = ("no-producer", "not-a-script", "version", "failed", "timeout", "memory", "diverged", "removed-override",
-         "stopped", "unreadable", "not-saved", "error")
+         "stopped", "unreadable", "not-saved", "error", "unavailable")
+REMEMBERED_FAILURES = ("failed", "timeout")  # a script's own failure at boot, remembered with its cost (0.24.0)
 DROPPED = ("superseded", "raced", "failed", "undecided")  # why a warm result ends without a decision
 KEPT_RECORDS = 256  # entries of each kind in .idofig/warm.json, the newest
 _TIMEOUT = object()
@@ -69,7 +70,9 @@ def _sha(data: bytes) -> str:
 
 def _rss_of(pid: int) -> float:
     """A worker's resident memory now, in MB (`ps`; 0 when it cannot be read). Not its peak
-    (`ru_maxrss`): a script that peaks at 1.6 GB while computing keeps far less once it has drawn."""
+    (`ru_maxrss`): a script that peaks at 1.6 GB while computing keeps far less once it has drawn.
+    shortcut: the worker's own process only — a child process its script left running is not counted
+    (SPEC.md, *Bounds*); sum the process group if a producer ever keeps one."""
     try:
         out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
         return round(int(out.strip()) / 1024, 1)
@@ -286,13 +289,22 @@ def built_versions(project, fid: str, prid: str) -> dict:
     return _versions(read_lock(project, fid), prid)
 
 
-def diverged(project, fid: str, prid: str, shared: str, versions: dict | None = None) -> dict[tuple[str, str], dict]:
+def _records(project, extra: dict | None) -> dict:
+    """``.idofig/warm.json`` with ``extra`` (a server's records it could not write, 0.24.0) over it."""
+    doc = _read_record(project)
+    for kind in ("diverged", "costs"):
+        doc[kind].update((extra or {}).get(kind, {}))
+    return doc
+
+
+def diverged(project, fid: str, prid: str, shared: str, versions: dict | None = None,
+             extra: dict | None = None) -> dict[tuple[str, str], dict]:
     """``{(panel, kind): {fingerprint, versions, panel, at, reason}}``: where a run of this producer's script
     drew otherwise than its warm preview, for the inputs and versions it has now (``panel`` ``*``: the
     whole producer — its worker's own run drew a fresh panel otherwise)."""
     versions = built_versions(project, fid, prid) if versions is None else versions
     out = {}
-    for key, v in _read_record(project)["diverged"].items():
+    for key, v in _records(project, extra)["diverged"].items():
         parts = key.split("/")
         if (len(parts) == 4 and parts[:2] == [fid, prid] and isinstance(v, dict) and v.get("fingerprint") == shared
                 and v.get("versions") == versions):
@@ -300,8 +312,10 @@ def diverged(project, fid: str, prid: str, shared: str, versions: dict | None = 
     return out
 
 
-def remembered_cost(project, fid: str, prid: str, shared: str) -> dict | None:
-    v = _read_record(project)["costs"].get(f"{fid}/{prid}")
+def remembered_cost(project, fid: str, prid: str, shared: str, extra: dict | None = None) -> dict | None:
+    """What keeping this producer warm cost — ``{fingerprint, versions, seconds, rss_mb, at, failed?}`` —
+    for its inputs and versions now; ``failed`` (0.24.0): ``{code, reason}`` of its script's failure at boot."""
+    v = _records(project, extra)["costs"].get(f"{fid}/{prid}")
     return v if isinstance(v, dict) and v.get("fingerprint") == shared \
         and v.get("versions") == built_versions(project, fid, prid) else None
 
@@ -332,6 +346,7 @@ class _Worker:
         self.lock = threading.Lock()  # one request at a time
         self.waiting: list = []  # (rid, panels, box) asked while it was busy: answered by one save
         self.sizes: dict = {}  # its panels' sizes when its script ran: what its live figures were made at
+        self.known_mb = 0.0  # its remembered resident memory, counted against the budget while it starts
 
 
 def _refused(code: str, reason: str) -> dict:
@@ -345,21 +360,32 @@ class Warm:
     def __init__(self, project, notify, reply, schedule_confirm):
         self.project = project
         self.notify, self.reply, self.schedule_confirm = notify, reply, schedule_confirm
-        base = project.state_dir / "warm"
-        # <pid>-<nonce>, held by a lock for this server's life (0.23.0): keyed on the pid alone, a reused pid
-        # kept a dead server's directory, or let a new server read its stale files.
-        self.dir = base / f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
-        self.dir.mkdir(parents=True)
-        self._owner = open(self.dir / ".owner", "w")
-        fcntl.flock(self._owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.workers: dict[tuple[str, str], _Worker] = {}
         self.results: dict[str, dict[str, dict]] = {}  # figure → panel → its latest warm result
         self.timers: dict[str, threading.Timer] = {}
-        self.seq = 0
+        # Increases across servers (0.24.0): microseconds since the epoch when the server started, then one
+        # per result — a server never makes a thousand results a millisecond, so a later server's seqs are
+        # all above an earlier one's (0.23 started at 0, and a GUI read a new server's events as old).
+        self.seq = time.time_ns() // 1000
         self.lock = threading.RLock()
-        for d in base.iterdir():  # a dead server's previews: never read, removed
-            if d != self.dir and d.is_dir() and _dead(d):
-                shutil.rmtree(d, ignore_errors=True)
+        self.mem: dict = {"diverged": {}, "costs": {}}  # records .idofig/warm.json would not take (0.24.0)
+        self.unpersisted = False
+        self.unavailable: str | None = None  # why warm cannot run in this server at all (0.24.0)
+        self._owner = None
+        try:
+            self.dir, self._owner = _own_dir(project.state_dir / "warm")
+        except OSError as exc:
+            # Warm is an optimisation: the server starts, and every warm request is refused, saying why
+            # (0.23 raised here, and the whole server failed to start on a read-only .idofig).
+            self.dir = project.state_dir / "warm" / "unavailable"
+            self.unavailable = _line(f"its directory cannot be made or locked ({exc})")
+            return
+        try:
+            for d in self.dir.parent.iterdir():  # a dead server's previews: never read, removed
+                if d != self.dir and d.is_dir() and _dead(d):
+                    shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass  # left for the next server
 
     # -- eligibility
     def _producer(self, fid: str, prid: str):
@@ -386,6 +412,8 @@ class Warm:
     def start(self, fid: str, prid: str) -> tuple[str, str | None]:
         """Start the producer's worker unless it runs or cannot: ``(its state, None)``, or
         ``("not warm: why", code)``."""
+        if self.unavailable is not None:
+            return f"not warm: {self.unavailable}", "unavailable"
         doc, pr, shared = self._producer(fid, prid)
         if pr is None:
             return f"not warm: no producer {prid!r}", "no-producer"
@@ -398,25 +426,42 @@ class Warm:
                 return f"not warm: {w.reason}", w.code  # until its script or inputs change: it would fail again
             if w is not None:
                 self._stop(w, "its script or inputs changed")
-            if (d := diverged(self.project, fid, prid, shared).get(("*", "run"))) is not None:
+            if (d := diverged(self.project, fid, prid, shared, extra=self.mem).get(("*", "run"))) is not None:
                 return f"not warm: {d['reason']}", "diverged"
             argv = self._argv(pr)
             if isinstance(argv, str):
                 return f"not warm: {argv}", "not-a-script"
             # Known to exceed the budget, for these inputs and versions: refused without running it (0.23.0:
             # 0.22 ran a 35 s, 2 GB producer in full after every server start to learn it again).
-            cost = remembered_cost(self.project, fid, prid, shared)
-            if cost is not None and cost.get("rss_mb", 0) > (budget := budget_mb()):
+            cost = remembered_cost(self.project, fid, prid, shared, extra=self.mem)
+            if cost is not None and (cost.get("rss_mb") or 0) > (budget := budget_mb()):
                 return (f"not warm: its live figures took {cost['rss_mb']:.0f} MB when last measured ({cost['at']}), "
                         f"more than the {budget:.0f} MB warm workers may hold (IDOFIG_WARM_MB sets it)"), "memory"
+            # Its script failed at boot for these inputs and versions (0.24.0: 0.23 ran it once more in every
+            # new server to learn it again).
+            failed = (cost or {}).get("failed")
+            if isinstance(failed, dict) and failed.get("code") in REMEMBERED_FAILURES:
+                return f"not warm: {failed.get('reason')} (when last run, {cost.get('at')})", failed["code"]
             w = _Worker(fid, prid, shared)
             w.sizes = _sizes(doc, pr)
+            w.known_mb = float((cost or {}).get("rss_mb") or 0)
             self.workers[key] = w
             self._evict()
+            self._fit_budget(keep=w)
         threading.Thread(target=self._boot, args=(w, doc, pr, argv), daemon=True, name=f"warm-{fid}-{prid}").start()
         return "starting", None
 
     def _boot(self, w: _Worker, doc: dict, pr: dict, argv: list[str]) -> None:
+        """Run the worker's script and make it ready; whatever goes wrong ends in ``warm.failed`` with the
+        worker stopped (0.24.0: an error here — a disk, ``figure_status`` — left it ``starting`` for ever,
+        its process alive, every save answered ``starting``)."""
+        try:
+            self._boot_inner(w, doc, pr, argv)
+        except Exception as exc:  # noqa: BLE001 — never a worker left starting
+            self._failed(w, f"the worker could not be started ({type(exc).__name__}: {exc})", "error")
+            self._done_reading(w)
+
+    def _boot_inner(self, w: _Worker, doc: dict, pr: dict, argv: list[str]) -> None:
         from ._version import __version__
         from .build import figure_status, producer_env
 
@@ -425,6 +470,7 @@ class Warm:
         birth = self.dir / "birth" / f"{w.fid}-{w.prid}"
         shutil.rmtree(birth, ignore_errors=True)
         birth.mkdir(parents=True)
+        env = producer_env(self.project, w.fid, doc, pr, list(pr["panels"]), birth)  # before a pipe is open
         r1, w1 = os.pipe()  # engine → worker
         r2, w2 = os.pipe()  # worker → engine
         argv = [a.format(rfd=r1, wfd=w2) for a in argv]
@@ -433,8 +479,7 @@ class Warm:
         try:
             with open(logpath, "w", encoding="utf-8") as log:
                 proc = subprocess.Popen(argv, cwd=self.project.root, pass_fds=(r1, w2), stdin=subprocess.DEVNULL,
-                                        stdout=log, stderr=subprocess.STDOUT,
-                                        env=producer_env(self.project, w.fid, doc, pr, list(pr["panels"]), birth))
+                                        stdout=log, stderr=subprocess.STDOUT, env=env)
         except OSError as exc:
             for fd in (r1, w1, r2, w2):
                 os.close(fd)
@@ -455,11 +500,12 @@ class Warm:
         self._done_reading(w, keep_open=True)
         if msg is _TIMEOUT:
             return self._failed(w, f"its script did not finish within {pr.get('timeout_s') or BOOT_TIMEOUT_S:g} s",
-                                "timeout")
+                                "timeout", remember=True)
         if msg is None or "error" in msg:
             tail = logpath.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-1:] or ["no output"]
+            # Remembered only when the script itself failed: a worker that ended unsaid may have been killed.
             return self._failed(w, (msg or {}).get("error") or f"the worker ended before its script did ({tail[0]})",
-                                "failed")
+                                "failed", remember=msg is not None)
         if msg.get("protocol") != PROTOCOL or msg.get("version") != __version__:
             return self._failed(w, f"its producer runs idofig {msg.get('version')}, this engine {__version__}: warm "
                                    "edits need the same idofig on both sides", "version")
@@ -534,15 +580,21 @@ class Warm:
 
     @staticmethod
     def _kill(proc) -> None:
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
+        """Terminate ``proc`` now and reap it on a thread of its own: callers hold the manager's lock, and
+        waiting there stalled every save and status for up to 5 s (0.24.0)."""
+        if proc is None or proc.poll() is not None:
+            return
+        proc.terminate()
+
+        def reap():
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                proc.kill()  # a stopped (SIGSTOP) or deaf worker
                 proc.wait()
+        threading.Thread(target=reap, daemon=True, name=f"warm-reap-{proc.pid}").start()
 
-    def _failed(self, w: _Worker, reason: str, code: str) -> None:
+    def _failed(self, w: _Worker, reason: str, code: str, remember: bool = False) -> None:
         """``w`` cannot be warm (for these inputs): stopped, said, and not started again. A worker stopped
         on purpose first (warm_stop, eviction) is no failure (0.22 read its closed pipe as one, and kept it
         `not warm` until its script changed)."""
@@ -553,6 +605,8 @@ class Warm:
             w.failed = True
             self._stop(w, reason, code)
             batch, w.waiting = w.waiting, []
+        if remember:  # its script's own failure: a later server refuses it without running it (0.24.0)
+            self._remember_cost(w, None, None, failed={"code": code, "reason": reason})
         self.notify({"event": "warm.failed", "figure": w.fid, "producer": w.prid, "reason": reason, "code": code,
                      "log": str(Path(self.dir.name) / f"{w.fid}-{w.prid}.log")})
         self._deliver(w.fid, batch, {p: _refused(code, f"not warm: {reason}") for _, ps, _ in batch for p in ps}, {})
@@ -579,19 +633,22 @@ class Warm:
     def _fit_budget(self, keep: _Worker | None = None) -> None:
         """Stop the least recently used workers until all hold no more than the budget together."""
         budget = budget_mb()
+
+        def mb(w):  # a starting worker counts what it held when last measured (0.24.0: 0.23 counted none)
+            return w.rss_mb if w.state == "ready" else w.known_mb
         with self.lock:
-            live = sorted((w for w in self.workers.values() if w.state == "ready"), key=lambda w: w.used)
-            total = sum(w.rss_mb for w in live)
+            live = sorted((w for w in self.workers.values() if w.state != "stopped"), key=lambda w: w.used)
+            total = sum(mb(w) for w in live)
             for w in live:
                 if total <= budget:
                     break
-                if w is keep:
+                if w is keep or not mb(w):
                     continue
                 self._stop(w, f"warm workers held {total:.0f} MB together, more than the {budget:.0f} MB budget; it "
                               "was used least recently", "stopped")
                 self.notify({"event": "warm.stopped", "figure": w.fid, "producer": w.prid, "reason": w.reason,
                              "code": "evicted"})
-                total -= w.rss_mb
+                total -= mb(w)
 
     def stop(self, fid: str | None = None) -> list[str]:
         with self.lock:
@@ -605,12 +662,20 @@ class Warm:
             return out
 
     def close(self) -> None:
+        with self.lock:
+            procs = [w.proc for w in self.workers.values() if w.proc is not None]
         self.stop()
         with self.lock:
             for t in self.timers.values():
                 t.cancel()
-        self._owner.close()
-        shutil.rmtree(self.dir, ignore_errors=True)
+        for proc in procs:  # outside the lock: the server is going, its workers with it
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if self._owner is not None:
+            self._owner.close()
+            shutil.rmtree(self.dir, ignore_errors=True)
 
     # -- saving
     def save(self, rid, fid: str, panels: list[str] | None) -> None:
@@ -646,7 +711,7 @@ class Warm:
                 answer.update({p: _refused(code, state) for p in pids})
                 continue
             _, pr, shared = self._producer(fid, prid)
-            kinds = diverged(self.project, fid, prid, shared)
+            kinds = diverged(self.project, fid, prid, shared, extra=self.mem)
             with self.lock:
                 w = self.workers[(fid, prid)]
             if any(k == "size" for _, k in kinds) and w.state != "stopped" and w.sizes != _sizes(doc, pr):
@@ -858,14 +923,30 @@ class Warm:
                         "seq": r["seq"]} for p, r in self.results.get(fid, {}).items()}
 
     def after_build(self, fid: str) -> None:
-        """A build of ``fid`` ran: each warm result it drew from the same files is decided — confirmed when
-        the bytes are equal, replaced and the divergence remembered when not — and one it can never decide
-        is dropped, said. Every other result keeps waiting, its timer armed (0.22 dropped every result of
-        the figure: a save landing during the confirm, or an unrelated build, left the panel stale, its
-        preview gone unsaid, no confirmation queued)."""
+        """A build of ``fid`` ran: decide its warm results (``_after_build``). Never raises — warm bookkeeping
+        never changes a build's outcome (0.24.0): if it fails, the figure's pending results end as
+        ``warm.dropped {failed}``, said."""
+        try:
+            self._after_build(fid)
+        except Exception as exc:  # noqa: BLE001
+            with self.lock:
+                figs = self.results.pop(fid, {})
+                if (t := self.timers.pop(fid, None)) is not None:
+                    t.cancel()
+            self._drop(fid, [(pid, r["seq"], "failed", _line(f"its confirmation failed ({type(exc).__name__}: {exc})"))
+                             for pid, r in figs.items()])
+
+    def _after_build(self, fid: str) -> None:
+        """Each warm result the build drew from the same files is decided — confirmed when the bytes are
+        equal, replaced and the divergence remembered when not — and one it can never decide is dropped,
+        said. Every other result keeps waiting, its timer armed (0.22 dropped every result of the figure: a
+        save landing during the confirm, or an unrelated build, left the panel stale, its preview gone
+        unsaid, no confirmation queued). Decisions are read off disk unlocked, then each is taken only if
+        its result is still the panel's — removed and decided under one hold of the lock — and only those
+        removed are said: a save landing meanwhile, which drops the old result as superseded, or a second
+        build deciding it first, gives each seq one event (0.24.0: 0.23 said both)."""
         from .build import figure_status, read_lock
         from .fsutil import sha256_file
-        from .transfer import journal
 
         with self.lock:
             results = dict(self.results.get(fid, {}))
@@ -873,35 +954,36 @@ class Warm:
             return
         lock = read_lock(self.project, fid)
         states = {p.id: p.state for p in figure_status(self.project, fid).panels}
-        confirmed, replaced, dropped, done = {}, {}, [], []
+        decided: dict = {}  # pid → (result, verdict, code, reason)
         for pid, r in results.items():
             entry = lock["panels"].get(pid) or {}
             if entry.get("style") == r["style"] and entry.get("size") == r["size"] and entry.get("shared") == r["shared"]:
-                if sha256_file(self.project.panel_dir(fid, pid) / "panel.svg") == r["svg_sha"]:
-                    confirmed[pid] = r["seq"]
-                else:
-                    replaced.setdefault((r["producer"], r["kind"], r["shared"]), {})[pid] = r["seq"]
+                same = sha256_file(self.project.panel_dir(fid, pid) / "panel.svg") == r["svg_sha"]
+                decided[pid] = (r, "confirmed" if same else "diverged", None, None)
             elif states.get(pid) == "fresh":
-                dropped.append((pid, r["seq"], "superseded", "the build drew the panel from files changed since"))
+                decided[pid] = (r, "dropped", "superseded", "the build drew the panel from files changed since")
             elif states.get(pid) == "failed":
-                dropped.append((pid, r["seq"], "failed", "the build that confirms it failed"))
+                decided[pid] = (r, "dropped", "failed", "the build that confirms it failed")
             elif r["builds"] >= 2:  # a third build that does not draw it (cancelled, or another's)
-                dropped.append((pid, r["seq"], "undecided", "three builds of the figure did not draw it from its files"))
+                decided[pid] = (r, "dropped", "undecided", "three builds of the figure did not draw it from its files")
             else:
                 r["builds"] += 1
-                continue
-            done.append((pid, r))
         with self.lock:
             figs = self.results.get(fid, {})
-            for pid, r in done:
-                if figs.get(pid) is r:  # not replaced by a newer save meanwhile
-                    del figs[pid]
+            taken = {pid: d for pid, d in decided.items() if figs.get(pid) is d[0]}
+            for pid in taken:
+                del figs[pid]
             if figs:
                 self._arm(fid, restart=False)
             else:
                 self.results.pop(fid, None)
                 if (t := self.timers.pop(fid, None)) is not None:
                     t.cancel()
+        confirmed = {pid: r["seq"] for pid, (r, v, _, _) in taken.items() if v == "confirmed"}
+        replaced: dict = {}
+        for pid, (r, v, _, _) in taken.items():
+            if v == "diverged":
+                replaced.setdefault((r["producer"], r["kind"], r["shared"]), {})[pid] = r["seq"]
         if confirmed:
             self.notify({"event": "warm.confirmed", "figure": fid, "panels": sorted(confirmed), "seq": confirmed})
         for (prid, kind, shared), seqs in replaced.items():
@@ -909,40 +991,95 @@ class Warm:
             reason = (f"a run of its script draws {', '.join(map(repr, pids))} otherwise than the warm "
                       f"preview after {KIND_WORDS[kind]} (the script reads its size or state the live figure "
                       "kept), so such changes are shown once the script runs")
-            for pid in pids:
+            for pid in pids:  # remembered before it is said: a client reading status on the event sees it
                 self._record_divergence(fid, prid, pid, kind, shared, pid, reason)
-            journal(self.project, "warm.diverged", figure=fid, producer=prid, kind=kind, panels=pids)
+            self._journal("warm.diverged", figure=fid, producer=prid, kind=kind, panels=pids)
             self.notify({"event": "warm.diverged", "figure": fid, "producer": prid, "panels": pids, "seq": seqs,
                          "kind": kind, "reason": reason})
-        self._drop(fid, dropped)
+        self._drop(fid, [(pid, r["seq"], code, why) for pid, (r, v, code, why) in taken.items() if v == "dropped"])
+
+    def _persist(self, change) -> None:
+        """Apply ``change`` to ``.idofig/warm.json`` and to this server's memory of it. A file that cannot be
+        written (read-only, no lock, a full disk) leaves the record in memory for this server's life, said
+        once in a ``warm.unpersisted`` event (0.24.0: 0.23 raised, which stopped the path that wrote it)."""
+        with self.lock:
+            change(self.mem)
+        try:
+            _update_record(self.project, change)
+        except Exception as exc:  # noqa: BLE001 — an optimisation's memory: never worth a failure
+            with self.lock:
+                said, self.unpersisted = self.unpersisted, True
+            if not said:
+                self.notify({"event": "warm.unpersisted", "reason": _line(
+                    f".idofig/warm.json cannot be written ({type(exc).__name__}: {exc}): what this server learns of "
+                    "costs and divergences is kept in memory only, until it stops")})
+
+    def _journal(self, event: str, **fields) -> None:
+        from .transfer import journal
+
+        try:
+            journal(self.project, event, **fields)
+        except OSError:
+            pass  # the event said it; the journal is a record beyond it
 
     def _record_divergence(self, fid: str, prid: str, pid: str, kind: str, shared: str, panel: str, reason: str) -> None:
-        versions = built_versions(self.project, fid, prid)
+        try:
+            versions = built_versions(self.project, fid, prid)
+        except Exception:  # noqa: BLE001 — an unreadable lock: kept for no versions, so never matched
+            versions = None
 
         def change(doc):
             doc["diverged"][f"{fid}/{prid}/{pid}/{kind}"] = {
                 "fingerprint": shared, "versions": versions, "panel": panel,
                 "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "reason": reason}
-        _update_record(self.project, change)
+        self._persist(change)
 
-    def _remember_cost(self, w: _Worker, seconds: float | None, rss: float) -> None:
+    def _remember_cost(self, w: _Worker, seconds: float | None, rss: float | None, failed: dict | None = None) -> None:
         """What keeping this producer warm costs, for these inputs and versions: a later server refuses one
-        known to exceed the budget without running it."""
-        versions = built_versions(self.project, w.fid, w.prid)
+        known to exceed the budget, or whose script failed at boot (``failed``, 0.24.0), without running it."""
+        try:
+            versions = built_versions(self.project, w.fid, w.prid)
+        except Exception:  # noqa: BLE001
+            versions = None
 
         def change(doc):
             old = doc["costs"].get(f"{w.fid}/{w.prid}") or {}
+            same = old.get("fingerprint") == w.shared and old.get("versions") == versions
             doc["costs"][f"{w.fid}/{w.prid}"] = {
                 "fingerprint": w.shared, "versions": versions,
-                "seconds": seconds if seconds is not None else old.get("seconds"), "rss_mb": rss,
-                "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
-        _update_record(self.project, change)
+                "seconds": seconds if seconds is not None else old.get("seconds") if same else None,
+                "rss_mb": rss if rss is not None else old.get("rss_mb") if same else None,
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S"), **({"failed": failed} if failed else {})}
+        self._persist(change)
 
 
 def _sizes(doc: dict, pr: dict) -> dict:
     from . import spec as S
 
     return {pid: [(S.panel_entry(doc, pid) or {}).get("place", {}).get(k) for k in ("w", "h")] for pid in pr["panels"]}
+
+
+def _own_dir(base: Path):
+    """``base/<pid>-<nonce>``, made already owned (0.24.0): made under a temporary name outside ``base``, its
+    ``.owner`` locked, then renamed in — so no server scanning ``base`` ever sees it without its lock (0.23
+    made it, then locked it, and a server scanning between took it for a dead one's and removed it).
+    Returns the directory and the open, locked ``.owner``.
+    shortcut: a server killed between mkdtemp and the rename leaves an empty ``.idofig/.warm-*``; nothing
+    reads it, and none has been seen — sweep them if one ever is."""
+    import tempfile
+
+    base.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=".warm-", dir=base.parent))
+    owner = open(tmp / ".owner", "w")
+    try:
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        final = base / f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        os.rename(tmp, final)
+    except OSError:
+        owner.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return final, owner
 
 
 def _dead(d: Path) -> bool:

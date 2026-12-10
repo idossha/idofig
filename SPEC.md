@@ -868,6 +868,13 @@ layout width_ratios had no effect: its grid has 2 columns; width_ratios lists 3`
 2 grids (side by side, nested, or a colorbar made with its own gridspec), not one …`, `… no axes of
 this panel is in a grid …` — and the key is kept, so it applies again once the grid fits. A panel
 without the constrained layout (`layout=None`, axes placed with `axes_mm`) takes none, as for spacing.
+**Whether they apply, and the grid itself, are in the manifest (0.24.0)**, as `grid` (manifest.json, *The grid*),
+decided by the same code that applies them: a canvas reads `ncols`, the ratios in effect and each axes' cell
+there, offers dividers only where `applies` is true, and writes `ncols` ratios — never counting columns from
+axes boxes, where a colorbar, an inset or a twin looks like a column. The codes for "they do not apply"
+(`styling.GRID_CODES`): `no-layout-engine` (no constrained layout: axes placed by the script), `no-grid` (no
+axes is in a grid), `nested` (a subgridspec, a subfigure, or a colorbar made with a gridspec of its own),
+`several-grids` (side by side). A ratio key written where it does not apply is still warned of, as above.
 
 **Limits — `xmin`, `xmax`, `ymin`, `ymax`** (finite numbers, any of them). A view, like an image's
 `vmin`/`vmax` or a 3D axes' `elev`/`azim`: it chooses which part of the data the axes shows, set before
@@ -887,14 +894,22 @@ them (`sharex=True` panels stay aligned); two axes of one group given different 
 applied last (entries apply in resolution order: by specificity, then name) and the manifest warns
 `left and right share their x axis and set xmax to 1.5 and 1.8: one limit prints for both (1.8, …)`.
 A colorbar refuses them (`a colorbar's range is its image's or collection's vmin/vmax`). The limits as
-drawn are the manifest's `axes.<name>.xlim`/`ylim`, which an inspector shows as the script's value.
+drawn are the manifest's `axes.<name>.xlim`/`ylim`; the script's own, which an inspector shows as the value an
+unset key would have, are `axes.<name>.script.xlim`/`ylim` (0.24.0: 0.23 had only the drawn ones, so once
+`xmin` was set the script's `xmin` was lost). Both are `[left, right]` (`[bottom, top]`) as matplotlib holds
+them — an inverted axis reads inverted, `[2.1, -0.1]` — so on an inverted axis `xmin` is `xlim[1]` and `xmax`
+is `xlim[0]`, and setting `xmin` moves the right end (`test_shape`).
 
 **A legend's columns and order — `ncols`** (a whole number, 1–50) **and `order`** (a single legend
 only: its entries' indices in the order to show them, comma-separated, `"2,0,1"`, the index being an
 entry's place in the order the script made them). The legend's entries are re-packed, column by
 column as matplotlib packs them (`test_shape` compares with `legend(handles in that order, ncols=…)`);
 the entries themselves, their names and the series they are joined to are the script's. An `order`
-that does not list each entry once — the script added a series — is **invalid**, reported and kept.
+that does not list each entry once — the script added or removed a series — is **invalid**, reported by name
+in `style.invalid` and kept, and the legend is drawn in the script's order: never part-applied (what still
+matched could put an entry the author never placed first). The script's entries, in its order and by its
+labels, are the legend part's `script.entries` (0.24.0, manifest.json *What the script set*): a canvas shows and
+reorders them by label, and sees that their number no longer matches an `order` it wrote.
 Its location is `loc`, as before. Unlike other overrides, the re-pack lasts one save (0.20.0): once the
 panel is written the legend has the script's columns again, so a notebook that removes `order` before
 saving the same figure again draws the script's order (0.18–0.19 kept it, and a later `ncols` re-packed
@@ -993,8 +1008,9 @@ one, like any part that is not drawn, has no id in the SVG.
 
 `{schema, figure, panel, render, size{w_pt,h_pt,w_mm,h_mm}, trim?{x_pt,y_pt,w_pt,h_pt}, parts{name: {kind, role,
 stability, parent?, group?, members?, bbox, drawn?, props?, thinnest_pt?, effective_scale?, base?, data?, series?, mesh?, vertex_count?, vertices?}},
-axes{name: {bbox, frame?, matrix?, xscale, yscale, xlim, ylim, anchors?, categories?}}, build[{stage, parts, entrance}],
-style{applied, detached, invalid}, warnings}` — `render` is the `build.RENDER` of
+axes{name: {bbox, frame?, matrix?, xscale, yscale, xlim, ylim, anchors?, categories?, script}}, grid, build[{stage, parts, entrance}],
+style{applied, detached, invalid}, warnings}` (a legend part also carries `script`; `grid` and both `script`s
+0.24.0, render 13) — `render` is the `build.RENDER` of
 the idofig that drew the panel (absent: 0.2.x). `trim` (a trimmed panel only) is the crop in
 the drawn panel's points; every `bbox` of such a panel, a part's or an axes', is then
 measured from the crop's corner — the frame compose places at the panel's place — so a
@@ -1121,6 +1137,33 @@ zorder, then the order they were added), one `legend` step per legend or colorba
 `fade` (everything else). The figure's background, parts drawn inside a listed part (tick
 labels in an axis, a legend's entries, a colorbar's contents) and parts that are not drawn are
 in no step; what is drawn and unnamed is not in any step either, and stays visible throughout.
+
+**What the script set (0.24.0).** Read-only facts an inspector shows as the value an unset key would have — never
+style keys. Each named axes carries `script: {xlim: [a, b], ylim: [c, d], frame_mm: [w, h]}`: the limits as the
+script left them, read before any override is set, in matplotlib's order (an inverted axis reads inverted; see
+*Shape inside a panel*, Limits), and the size in mm its frame prints at without its own `w_mm`/`h_mm` (a twin's
+count as its own; for an axes with neither, its frame as drawn, before `scale`/`rotate`). The scale kind is
+`xscale`/`yscale`, which no style key changes. A legend part carries `script: {entries: [{label, part?}]}`: its
+entries in the order the script made them — the indices `order` lists — with the script's labels (a `text`
+override on an entry does not change it) and each entry's part name. A limit or label stays set on a figure
+after a save (a notebook saving again, a warm worker): what an earlier save left is still the script's unless the
+script set it since, as for `base`, so a warm save reports what a cold one does.
+
+**The grid (0.24.0).** `grid` says whether the panel's `layout.width_ratios`/`height_ratios` apply — decided by the
+code that applies them, so the two never disagree:
+
+```json
+{"applies": true, "nrows": 1, "ncols": 2, "width_ratios": [2.0, 1.0], "height_ratios": [1.0],
+ "cells": {"left": {"rows": [0, 1], "cols": [0, 1]}, "right": {"rows": [0, 1], "cols": [1, 2]}},
+ "outside": {"cbar.bar": "colorbar", "twin": "twin", "zoom": "inset"}}
+{"applies": false, "code": "no-layout-engine", "reason": "this panel has no constrained layout engine (…)"}
+```
+
+`width_ratios`/`height_ratios` are the ratios in effect (style.json's when they apply, else the script's; one
+each when unset), `cells` each named axes that is a cell of the grid with its span (`[start, stop)`, as
+matplotlib's `rowspan`/`colspan`), and `outside` (absent when empty) each other named axes and why: `colorbar`,
+`inset`, `twin` (drawn in the frame of the twin drawn first, which is the cell), `placed` (placed by the script
+outside the grid). `code` is one of `styling.GRID_CODES` (*Shape inside a panel*, Grid ratios).
 
 ## figure.lock.json — schema 1
 
@@ -1573,7 +1616,7 @@ with idofig; …`.
 producer's script, run once by the producer's interpreter as `python -m idofig.warm` in the environment a
 build gives it — keeps the matplotlib figures each `idofig.save` was handed, and re-saves a panel from them
 on request, reading figure.json and style.json fresh. That result is **unconfirmed**: it is written only
-under `.idofig/warm/<server pid>-<nonce>/` (0.23.0: a pid alone is reused; the directory is held by a lock while its server runs, and the next server removes one whose lock is free) (never `panels/`, never the lock, never figure.svg), and a build of the
+under `.idofig/warm/<server pid>-<nonce>/` (0.23.0: a pid alone is reused; the directory is held by a lock while its server runs, and the next server removes one whose lock is free; 0.24.0: it is made under a temporary name outside `warm/`, locked, then renamed in, so no server ever sees it unlocked — 0.23 made it, then locked it, and a server scanning between removed it) (never `panels/`, never the lock, never figure.svg), and a build of the
 figure — the script run cold — then confirms it. Equal bytes: `warm.confirmed`, and what the build
 published is what was shown. Different: the build's result is the panel, `warm.diverged` says so in words,
 and the divergence is remembered per panel and kind of change (`style` | `size`; 0.22 remembered it for
@@ -1607,15 +1650,24 @@ values, one build confirms them — as an ordinary queued build of that figure; 
 build first whatever is unconfirmed, so nothing that reads the build reads around a preview.
 
 **Every warm result ends in exactly one event naming it (0.23.0).** A `warm` answer carries `seq`, a number
-unique within the server; the result then ends in one of `warm.confirmed {figure, panels, seq}`,
+that **increases across servers** (0.24.0: the server's start time in microseconds since the epoch, then one per
+result — a later server's seqs are all above an earlier one's while the clock does not go back; 0.23 started
+every server at 0, so a GUI holding an old seq read a new server's events as old; it stays below 2^53, exact in a
+JavaScript number); the result then ends in one of `warm.confirmed {figure, panels, seq}`,
 `warm.diverged {figure, producer, panels, seq, kind, reason}` or `warm.dropped {figure, panels, seq, code,
 reason}`, where `seq` is `{panel: n}`. A build decides only the results it drew **from the same files** —
 the panel's style.json, size and the producer's fingerprint as the warm save read them; a result the build
 did not draw (another panel's build, a cancelled one) keeps waiting and its timer is armed again (0.22
 dropped every result of the figure on any build, unsaid). `warm.dropped` codes: `superseded` (a newer warm
 save of the panel replaced it, or the build drew the panel from files changed since), `raced` (its files
-changed while it was saved: the next save is coming), `failed` (the confirming build failed), `undecided`
-(three builds of the figure did not draw it).
+changed while it was saved: the next save is coming), `failed` (the confirming build failed, or its
+confirmation could not be read — 0.24.0), `undecided` (three builds of the figure did not draw it). **Exactly one,
+under any interleaving (0.24.0):** a build's decisions are read off disk unlocked, then each is taken only if its
+result is still the panel's, removed and decided under one hold of the lock, and only the removed ones are said —
+0.23 decided outside the lock, so a save landing meanwhile dropped the old seq as `superseded` and the build
+then confirmed it too (`test_warm`, interleaved saves and builds, counts one event per seq). The bookkeeping never
+changes a build's outcome: it runs after the build, never raises, and a figure whose bookkeeping fails ends its
+pending results as `warm.dropped {failed}` (0.23 answered `build.done ok: false` for a build that had succeeded).
 
 **Why not warm, as codes (0.23.0).** `warm_start` answers `refused: {producer: {code, reason}}` beside the
 words, and a `refused` panel of `warm_save` carries `code`; `warm.failed` carries `code` and `log` (the
@@ -1624,7 +1676,10 @@ worker's log under the server's warm directory). The codes (`warm.CODES`): `no-p
 script failed or the worker ended), `timeout`, `memory`, `diverged` (remembered), `removed-override` (the
 worker runs its script again at once, so the next edit is warm — 0.22 refused every later edit of the panel),
 `stopped` (warm_stop or an eviction while it was asked: not a failure, the next `warm_start` starts it),
-`unreadable` (style.json or figure.json is invalid), `not-saved` (its script saved no such panel), `error`.
+`unreadable` (style.json or figure.json is invalid), `not-saved` (its script saved no such panel), `error` (also:
+anything that goes wrong starting a worker — 0.24.0 ends it in `warm.failed` with the worker stopped; 0.23 left it
+`starting` for ever), `unavailable` (0.24.0: the server's warm directory cannot be made or locked — a read-only
+`.idofig`; the server starts and every warm request is refused with this code, where 0.23 failed to start).
 `warm.stopped` (an eviction) carries `code: "evicted"`. Every `warm_save` is answered, a result or a refusal,
 within the timeouts below — a worker that dies, hangs or is stopped mid-save, and a preview that cannot be
 composed, answer as refusals.
@@ -1649,7 +1704,16 @@ refuses one known to exceed the budget **without running it** (0.22 kept a fixed
 a 35 s, 2 GB producer in full after every server start to learn it again). **Timeouts (0.23.0):** a
 script that has not saved its panels within its producer's `timeout_s` (as a cold run), else
 `BOOT_TIMEOUT_S` (300 s), and a warm save that takes longer than `SAVE_TIMEOUT_S` (120 s) end the worker
-(`timeout`). `.idofig/warm.json` (schema 2) is read and written under a file lock (`.idofig/warm.lock`) and
+(`timeout`). **A script that fails at boot** (`failed` — the script's own error, not a worker that ended unsaid, which may have been killed — or `timeout`) is remembered with its cost, keyed the same
+way (`costs.<fig>/<producer>.failed: {code, reason}`, 0.24.0), so a later server refuses it with that code without
+running it, until its script, inputs, journal or versions change (0.23 ran it once more in every new server).
+Resident memory is the worker process's own: a child process its script leaves running is not counted. A
+starting worker counts against the budget what it held when last measured (0.24.0; 0.23 counted only ready
+workers, so several large ones starting together overshot it). A stopped worker is sent SIGTERM at once and
+reaped on a thread of its own — killed after 5 s — never waited for under the manager's lock (0.23 stalled every
+save and status meanwhile). **Records that cannot be written** — a read-only `.idofig`, no file lock, a full disk
+— are kept in memory for the server's life and said once, `warm.unpersisted {reason}` (0.24.0; 0.23 raised,
+which stopped the path that wrote them). `.idofig/warm.json` (schema 2) is read and written under a file lock (`.idofig/warm.lock`) and
 replaced atomically, so two servers keep each other's entries; each kind keeps its 256 newest, of figures
 that exist, and a corrupt or older file reads as empty. One unused for `IDLE_S` (600 s) exits; a
 worker exits when its pipe closes or its parent changes (the engine ended, however), and the server stops
@@ -1766,7 +1830,7 @@ once, through the same code, and prints `{result}` or `{error}`. Every method
 | `restore` | `path, text, expect_sha` | undo: puts a figure.json or style.json back, only if unchanged since; answers the text it replaced (for redo). A style.json's undo reads figure.json only to learn whether the panel exists, without validating it (0.22.0: an invalid figure.json blocked undoing a style edit; unreadable, the panel counts as unknown — its style.json is put back if there, never made or deleted). Only `figures/<id>/figure.json` of a figure that exists, or `figures/<id>/panels/<id>/style.json` of one, valid ids both (0.18.0: with figures at the project root, any such name in the project was in reach; 0.20.0: 0.19 made `figures/Zz/panels/!!/style.json`, directories and all). A style.json is written for a panel the figure has, or put back where a removed panel's kept one is; it is deleted (undoing a panel's first style edit) only for a panel the figure has — a removed panel's kept style is never deleted, and a piece or image panel has none. A figure.json is never made or deleted |
 | `restore` | `files: [{path, text, expect_sha}], overwrite?` | undo of a step that wrote several files (a transfer's `undo`, sent whole), all or nothing; only an undo the engine issued and has not used, refused whole — `data.changed` naming the files — if any changed since, unless `overwrite: true` (0.20.0; see Moving and copying panels); answers `{restored, overwritten, warnings, compose: {figure: …}}` (0.23.0: `warnings`, what failed after the files were restored; a figure that fails to compose is `{error}`) |
 | `transfer_panel` | `figure, panel, mode: move\|copy, to?, id?, place?, origin?` | moves or copies a panel to another figure, or duplicates it (`to` omitted); a piece takes its source along, hidden; see Moving and copying panels. `origin` (0.23.0): who asked, free text (`"canvas"`, `"agent"`), kept in the undo record — made one line, at most 80 characters |
-| `undo_list` | `figure?` | 0.23.0: the engine's still-usable undo records, newest first — `{undos: [{undo, kind: "transfer", mode: "move"\|"copy"\|"duplicate", figures, files, at, origin?}]}`: `undo` is what `restore {files}` takes, `files` its paths, `figures` the figures it writes (with `figure`, only those that touch it). A record is written **before** the first figure file changes (and taken back if the write fails), so a watcher that sees a figure file change finds its undo listed already. A GUI never reads `.idofig/undo/` itself |
+| `undo_list` | `figure?` | 0.23.0: the engine's still-usable undo records, newest first — `{undos: [{undo, kind: "transfer", mode: "move"\|"copy"\|"duplicate", figures, files, at, origin?}]}`: `undo` is what `restore {files}` takes, `files` its paths, `figures` the figures it writes (with `figure`, only those that touch it). A record is written **before** the first figure file changes (and taken back if the write fails), so a watcher that sees a figure file change finds its undo listed already. A GUI never reads `.idofig/undo/` itself. `interrupted: true` (0.24.0): a restore of it was killed half way — sending it again completes it (*An undo killed while it writes*) |
 | `new_figure` | `figure, width?, extra?` | creates a figure (`extra`: application keys) |
 | `add_panel` | `figure, panel, template?, script?, image?, place?, letter?, mesh?` | adds a drawn panel (and a producer), or an image panel; `mesh` (a project mesh file) writes the `mesh` template's producer with the file in its `inputs` |
 | `check` | `figures?, run?` | CI's verdict: fresh, reproducible, within the journal's rules; builds any figure with unconfirmed warm results first (0.22.0) |
@@ -1833,4 +1897,14 @@ reworded. Nothing is restored on any of them.
 | `expired` | past the 64 newest or a week old |
 | `unknown` | never issued here, altered, or forgotten |
 | `error` | anything else (a disk error): the write is all or nothing, so nothing was restored |
+
+**An undo killed while it writes (0.24.0).** A restore claims its record before a byte is written (renamed
+`<key>.claim`) and holds a lock on it until it is settled. A `.claim` nobody locks was left by a restore killed
+mid-commit (SIGKILL, a power loss); the next `restore` or `undo_list` settles it from the files themselves,
+comparing each file's sha256 with the record: every file at its target content — it was used (`<key>.used`);
+every file as the record expects — put back as it was; anything else — put back marked `interrupted`, listed by
+`undo_list` with `interrupted: true`. `restore` is idempotent over a file already at its target content (it is
+not "changed"), so sending the undo again completes it. 0.23 left only the `.claim`: the step vanished from
+`undo_list`, and `restore` answered `used` over half-restored files. A restore whose write fails puts its claim
+back; if the step was issued again meanwhile (its claim gone), the write's own error is the one raised.
 

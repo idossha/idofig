@@ -306,19 +306,24 @@ class Server:
                 report = build(self.project, job["figures"], only=job["only"], force=job["force"],
                                on_event=self.notify, cancelled=self.cancel_flag.is_set, timeout=job["timeout"],
                                include_expensive=job["include_expensive"], retry_failed=job["retry_failed"])
-                for fid in report.figures:  # what a run of the scripts drew confirms or replaces the warm results
-                    self.warm.after_build(fid)
                 result = report.to_json()
-                self.notify({"event": "build.done", "ok": result["ok"], "figures": result["figures"]})
-                self.reply(rid, result)
             except Exception as exc:  # noqa: BLE001
                 self.notify({"event": "build.done", "ok": False, "error": str(exc)})
                 self.reply(rid, error=exc)
-                for fid in job["figures"] or []:  # its warm results wait for the next build, timer armed (0.23.0)
+                report = None
+            # What a run of the scripts drew confirms or replaces the warm results; a failed build's wait for
+            # the next one, timer armed (0.23.0). Outside the build's `try` (0.24.0): `after_build` never
+            # raises, and its bookkeeping never turns a good build into an error — 0.23 answered
+            # `build.done ok:false` for one, skipped the other figures, and decided the first twice.
+            try:
+                for fid in report.figures if report is not None else job["figures"] or self.warm.pending():
+                    self.warm.after_build(fid)
+                if report is not None:
                     try:
-                        self.warm.after_build(fid)
-                    except Exception:  # noqa: BLE001, S110 — the build's own error is the one to report
-                        pass
+                        self.notify({"event": "build.done", "ok": result["ok"], "figures": result["figures"]})
+                        self.reply(rid, result)
+                    except Exception as exc:  # noqa: BLE001 — an answer that cannot be written is still answered
+                        self.reply(rid, error=exc)
             finally:
                 self.building = False
 
