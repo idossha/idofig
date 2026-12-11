@@ -1,4 +1,5 @@
-"""A legend key follows its series, and a colorbar its mappable (0.26.0, SPEC.md *Style overrides*).
+"""A legend key follows its series, and a colorbar its mappable (0.26.0, SPEC.md *Style overrides*); the
+key is the one made from that series, found by what the legend was built from, never by its text (0.26.1).
 
 What is pinned: a style.json write that addresses a whole series (its group, or a `*` pattern over every
 member) restyles that series' legend key, for each series kind whose label matplotlib keeps on a
@@ -91,6 +92,8 @@ SERIES = {
                      "main.series.f", {"facecolor": "#2a9d8f"}, ["fill: #2a9d8f"]),
     "stackplot": ('ax.stackplot([0, 1, 2], [1, 2, 3], [1, 1, 1], labels=["S1", "S2"])\nax.legend()',
                   "main.series.s1", {"facecolor": "#2a9d8f"}, ["fill: #2a9d8f"]),
+    "line": ('ax.plot([0, 1, 2], [1, 2, 3], label="Ln", color="#1f77b4")\nax.legend()',
+             "main.series.ln", {"color": "#2a9d8f"}, ["stroke: #2a9d8f"]),
     "step": ('ax.step([0, 1, 2], [1, 2, 3], label="St", color="#1f77b4")\nax.legend()',
              "main.series.st", {"color": "#2a9d8f"}, ["stroke: #2a9d8f"]),
     "figure-legend": ('ax.bar([0, 1, 2], [1, 2, 3], label="Before", color="#1f77b4")\nf.legend()',
@@ -119,9 +122,91 @@ def test_one_bar_leaves_the_key_and_a_pattern_over_every_bar_moves_it(project):
     assert "fill: #2a9d8f" in _styles(root, "main.series.before.1")
     root, _ = _draw(project, body, {"main.series.before.*": {"facecolor": "#2a9d8f"}})
     assert "fill: #2a9d8f" in _styles(root, "main.legend")
-    # a pattern over some bars only is not the series
-    root, _ = _draw(project, body, {"main.series.before.[01]": {"facecolor": "#2a9d8f"}})
+    # a pattern over some bars only is not the series (`1*` resolves to bar 1 alone of the three)
+    root, manifest = _draw(project, body, {"main.series.before.1*": {"facecolor": "#2a9d8f"}})
+    assert manifest["style"]["applied"] == ["main.series.before.1*"]
+    assert "fill: #2a9d8f" in _styles(root, "main.series.before.1")
     assert "#2a9d8f" not in _styles(root, "main.legend")
+
+
+# --- a key follows the series it was made from (0.26.1), never one that shares its label ------------
+
+RED = "fill: #ff0000"
+
+
+def test_twin_axes_series_sharing_a_label_each_keep_their_own_key(project):
+    body = ('ax.bar([0, 1], [1, 2], label="A", color="#1f77b4")\n'
+            't = ax.twinx(); idf.name(t, "tw")\n'
+            't.bar([0, 1], [2, 1], label="A", color="#00aa00")\n'
+            'h1, l1 = ax.get_legend_handles_labels(); h2, l2 = t.get_legend_handles_labels()\n'
+            'ax.legend(h1 + h2, l1 + l2)')
+    root, manifest = _draw(project, body, {"main.series.a": {"facecolor": "#ff0000"}})
+    key = _styles(root, "main.legend")
+    assert key.count(RED) == 1 and "fill: #00aa00" in key, key
+    # the twin's series recolours the key it made, though that key is in the other axes' legend
+    root, _ = _draw(project, body, {"tw.series.a": {"facecolor": "#ff0000"}})
+    key = _styles(root, "main.legend")
+    assert key.count(RED) == 1 and "fill: #1f77b4" in key, key
+
+
+def test_a_figure_legend_over_two_axes_sharing_a_label_recolours_one_key(project):
+    body = ('ax.remove()\nax, side = f.subplots(1, 2)\nidf.name(ax, "main"); idf.name(side, "side")\n'
+            'ax.bar([0, 1], [1, 2], label="A", color="#1f77b4")\n'
+            'side.bar([0, 1], [2, 1], label="A", color="#00aa00")\nf.legend()')
+    root, _ = _draw(project, body, {"side.series.a": {"facecolor": "#ff0000"}})
+    key = _styles(root, "legend")
+    assert key.count(RED) == 1 and "fill: #1f77b4" in key, key
+
+
+def test_a_proxy_handle_sharing_the_label_is_not_the_series_key(project):
+    body = ('from matplotlib.patches import Patch\n'
+            'ax.bar([0, 1], [1, 2], label="A", color="#1f77b4")\n'
+            'ax.legend(handles=[Patch(color="#00ff00", label="A")])')
+    root, manifest = _draw(project, body, {"main.series.a": {"facecolor": "#ff0000"}})
+    assert "fill: #ff0000" in _styles(root, "main.series.a.0")
+    key = _styles(root, "main.legend")
+    assert RED not in key and "fill: #00ff00" in key, key
+    assert not any("legend" in w for w in manifest["warnings"])  # its origin is known: it is no series
+
+
+def test_a_renamed_entry_follows_its_series(project):
+    body = 'b = ax.bar([0, 1], [1, 2], label="A", color="#1f77b4")\nax.legend([b], ["Renamed"])'
+    root, _ = _draw(project, body, {"main.series.a": {"facecolor": "#ff0000"}})
+    assert RED in _styles(root, "main.legend")
+
+
+def test_an_entry_whose_text_is_overridden_still_follows(project):
+    body = ('ax.bar([0, 1], [1, 2], label="A", color="#1f77b4")\n'
+            'ax.bar([0, 1], [1, 2], label="B", color="#00aa00")\nax.legend()')
+    root, _ = _draw(project, body, {"main.series.a": {"facecolor": "#ff0000"}, "main.legend.a": {"text": "Q"}})
+    key = _styles(root, "main.legend")
+    assert key.count(RED) == 1 and "fill: #00aa00" in key, key
+
+
+def test_lines_sharing_a_label_each_key_takes_the_groups_value(project):
+    # each line is its own entry's origin; the label makes them one group, and a write to it moves both keys
+    body = ('ax.plot([0, 1], [1, 2], label="L", color="#1f77b4")\n'
+            'ax.plot([0, 1], [2, 1], label="L", color="#00aa00")\nax.legend()')
+    root, manifest = _draw(project, body, {"main.series.l": {"color": "#ff0000"}})
+    assert manifest["style"]["applied"] == ["main.series.l"]
+    key = _styles(root, "main.legend")
+    assert key.count("stroke: #ff0000") == 2 and "#00aa00" not in key and "#1f77b4" not in key, key
+
+
+def test_a_key_whose_origin_is_unknown_stays_as_drawn_and_is_reported_once(project):
+    # a legend built where idofig's record cannot see it (here: a matplotlib whose builder is not the one
+    # idofig wraps) is never matched by its text
+    body = ('import matplotlib.legend as L\n'
+            'L.Legend._init_legend_box = L.Legend._init_legend_box.__wrapped__\n'
+            'ax.bar([0, 1], [1, 2], label="A", color="#1f77b4")\n'
+            'ax.plot([0, 1], [1, 2], label="B", color="#00aa00")\nax.legend()')
+    root, manifest = _draw(project, body, {"main.series.a": {"facecolor": "#ff0000"},
+                                           "main.series.b": {"color": "#ff0000"}})
+    assert "fill: #ff0000" in _styles(root, "main.series.a.0")
+    key = _styles(root, "main.legend")
+    assert "#ff0000" not in key and "fill: #1f77b4" in key and "stroke: #00aa00" in key, key
+    said = [w for w in manifest["warnings"] if w.startswith("main.legend:")]
+    assert len(said) == 1 and "as the script drew" in said[0], manifest["warnings"]
 
 
 def test_a_hist_bar_carrying_the_label_is_one_bar_and_leaves_the_key(project):

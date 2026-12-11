@@ -445,6 +445,95 @@ def test_a_legend_key_and_a_colorbar_follow_alike_warm_and_cold(project, monkeyp
         c.close()
 
 
+def _warm_panel(project, script):
+    write(project.root / "figures/fig-1/make.py", script)
+    doc = json.loads(read(project.figure_json("fig-1")))
+    doc["producers"][0]["panels"] = ["a"]
+    doc["panels"] = [p for p in doc["panels"] if p["id"] == "a"]
+    project.figure_json("fig-1").write_text(json.dumps(doc))
+    build(project)
+    c = Client(project)
+    c.call("warm_start", figure="fig-1")
+    c.event("warm.ready")
+    return c, project.panel_dir("fig-1", "a") / "style.json"
+
+
+TWO_SERIES_SCRIPT = '''
+import idofig as idf
+
+p = idf.panels("a")
+ax = p["a"].subplots()
+idf.name(ax, "main")
+ax.bar([0, 1], [1, 2], label="A", color="#1f77b4")
+ax.bar([0, 1], [1, 2], label="B", color="#00aa00")
+ax.legend()
+idf.save(p)
+'''
+
+
+def test_a_key_follows_its_series_warm_as_cold_whatever_its_entry_text_reads(project, monkeypatch, tmp_path):
+    """0.26.1: the reviewer's sequence. Cold applies the series' group before the entry's text; warm, the
+    live entry already read "Q", and a key found by its text was never found (the bars turned blue, the key
+    stayed red). The key is the one made from the series, so each warm save equals a cold build."""
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 30)
+    c, style = _warm_panel(project, TWO_SERIES_SCRIPT)
+    try:
+        steps = [("#ff0000", "Q"), ("#0000ff", "Q"), ("#0000ff", "R"), ("#1f77b4", "R")]  # the last: the script's
+        for i, (colour, text) in enumerate(steps):
+            style.unlink(missing_ok=True)
+            S.update_style(style, "main.series.a", {"facecolor": colour})
+            S.update_style(style, "main.legend.a", {"text": text})
+            reply = c.call("warm_save", figure="fig-1", panels=["a"])
+            assert reply["result"]["panels"]["a"]["state"] == "warm", reply
+            warm = _warm_bytes(project, reply, "a")
+            assert warm.count(f"fill: {colour}".encode()) == 3, i  # two bars and the key
+            assert warm == _cold_one(project, tmp_path, f"c{i}"), i
+    finally:
+        c.close()
+
+
+IDENTITY_SCRIPT = '''
+import idofig as idf
+from matplotlib.patches import Patch
+
+p = idf.panels("a")
+main, px, rn = p["a"].subplots(1, 3)
+idf.name(main, "main"); idf.name(px, "px"); idf.name(rn, "rn")
+main.bar([0, 1], [1, 2], label="A", color="#1f77b4")
+tw = main.twinx(); idf.name(tw, "tw")
+tw.bar([0, 1], [2, 1], label="A", color="#00aa00")
+h1, l1 = main.get_legend_handles_labels(); h2, l2 = tw.get_legend_handles_labels()
+main.legend(h1 + h2, l1 + l2)
+px.bar([0, 1], [1, 2], label="A", color="#1f77b4")
+px.legend(handles=[Patch(color="#00ff00", label="A")])
+b = rn.bar([0, 1], [1, 2], label="A", color="#1f77b4")
+rn.legend([b], ["Renamed"])
+idf.save(p)
+'''
+
+
+def test_twin_proxy_and_renamed_keys_warm_as_cold(project, monkeypatch, tmp_path):
+    """0.26.1: a twin's key sharing the label and a proxy's stay as drawn, a renamed entry follows — warm
+    (twice: the live figure keeps the first save's overrides) as cold."""
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 30)
+    c, style = _warm_panel(project, IDENTITY_SCRIPT)
+    try:
+        for part in ("main.series.a", "px.series.a", "rn.series.a"):
+            S.update_style(style, part, {"facecolor": "#ff0000"})
+        for i in range(2):
+            if i:
+                style.write_text(style.read_text() + " ")
+            reply = c.call("warm_save", figure="fig-1", panels=["a"])
+            assert reply["result"]["panels"]["a"]["state"] == "warm", reply
+            warm = _warm_bytes(project, reply, "a")
+            # 6 bars; main's key and the renamed key, not the twin's nor the proxy
+            assert warm.count(b"fill: #ff0000") == 8, i
+            assert b"fill: #00ff00" in warm and warm.count(b"fill: #00aa00") == 3, i
+            assert warm == _cold_one(project, tmp_path, f"c{i}"), i
+    finally:
+        c.close()
+
+
 def _cold_one(project, tmp_path, name):
     import shutil
 

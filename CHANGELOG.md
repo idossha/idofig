@@ -4,6 +4,22 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.26.1] — unreleased
+
+### Fixed
+
+- **A legend key follows the series it was drawn from, and only that one.** Recolouring a series in
+  style.json now recolours exactly the legend key made from it. Until now the key was found by its label:
+  a twin axes' series or a hand-made legend patch that happened to share the label was recoloured too, a
+  key whose entry the script renamed (`ax.legend([bars], ["Renamed"])`) never followed, and after renaming
+  an entry in style.json the editor's live preview stopped recolouring its key while a full build did.
+  Lines, scatters, fills, bars, hist, errorbar and stem keys follow as before. Where idofig cannot tell
+  which series a legend's keys were made from, it leaves them as the script drew them and says so in the
+  panel's warnings, rather than guess.
+
+Panels with a whole-series override are drawn under a new render number, so they show as stale and rebuild
+once; panels without one draw the same bytes.
+
 ## [0.26.0] — unreleased
 
 ### Fixed
@@ -14,7 +30,7 @@ Releases before 0.7.0 are described in their commit messages (`git log`) and in 
   restyling one member always should. Lines, scatters, fills and stacks already followed and still do,
   in an axes' legend and a figure's.
 - **A colorbar keeps its name and its own colormap when its image is recoloured.** Changing an image's or a
-  collection's `cmap`, `vmin` or `vmax` redraws its colorbar; the colorbar's solids now keep their name
+  collection's `cmap`, `vmin` or `vmax` redraws its colorbar (so any of the three changes the colorbar in panel.svg); the colorbar's solids now keep their name
   (`cbar.<name>.solids`) in panel.svg and in the manifest, which reports the colormap drawn, and a `cmap`
   set on the colorbar itself now wins on it instead of being dropped. A colorbar drawn from a separate
   `ScalarMappable` still follows nothing; restyle it on its own.

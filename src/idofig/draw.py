@@ -175,8 +175,10 @@ def panels(*ids: str, figure: str | None = None, layout: str | None = "constrain
     import matplotlib.pyplot as plt
 
     from .mplsetup import apply_rc
+    from .styling import record_legend_origins
 
     apply_rc(ctx.journal)
+    record_legend_origins()  # before the script builds a legend: a key follows the series it was made from
     # The ids are the names the script asks for. Its producer may place one under another id
     # (`draws`, 0.16.0: a copied panel whose id was taken) or not place it at all (`unplaced`):
     # the script gets a figure of the declared size, drawn and never saved, so one panel of a

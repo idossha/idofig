@@ -90,8 +90,10 @@ Discover the running engine's properties with `idofig rpc props '{}'`; its role 
 validation determines which edits work. Pick a `cmap` from `idofig colormaps` (≥ 0.25: every
 palette and colormap the project's matplotlib has, with its colours and family); a name it does not
 list is reported invalid at the build and not applied. Recolour a series on its group (`main.series.before`,
-a hist's `main.bars0`), never bar by bar: ≥ 0.26 only a whole-series write moves its legend key. A colorbar
-made from the image or collection (`idf.colorbar(im, …)`) follows that one's `cmap` (≥ 0.26): write the
+a hist's `main.bars0`), never bar by bar: ≥ 0.26 only a whole-series write moves its legend key, and
+≥ 0.26.1 exactly the key made from that series (a twin's or a proxy's key sharing the label stays; a renamed
+entry follows; a legend whose origins are unknown stays as drawn, with a manifest warning). A colorbar
+made from the image or collection (`idf.colorbar(im, …)`) follows that one's `cmap`, `vmin` and `vmax` (≥ 0.26): write the
 image's alone; a `cmap` on `<cbar>.solids` overrules it on the colorbar, and a colorbar of a separate
 `ScalarMappable` needs its own. Authors choose the figure's content and presentation;
 use the same operations for canvas and AI edits so both rebuild from the same source files.

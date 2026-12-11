@@ -79,9 +79,13 @@ LOCK_SCHEMA = 1
 # size), a legend's `script` (its entries) — and the panel's `grid`: every panel's manifest changes with no
 # input changed (its panel.svg does not), and `check` compares manifests.
 # 14, 0.26.0: an override on a whole bar, hist, errorbar or stem series restyles its legend key, and a
-# colorbar's solids keep their name (and its own overrides) when its image's or collection's override draws
-# them anew: such a panel is drawn otherwise with no input changed; a panel with neither is not.
-RENDER = 14
+# colorbar's solids keep their name (and its own overrides) when its image's or collection's override
+# (`cmap`, `vmin` or `vmax`) draws them anew: such a panel is drawn otherwise with no input changed; a panel
+# with neither is not.
+# 15, 0.26.1: a legend key follows the series it was made from, never one sharing its label: a twin's or a
+# proxy's key that shared the label is no longer restyled, and a renamed entry's now is. A panel with a
+# whole-series override is drawn otherwise with no input changed; a panel with none is not.
+RENDER = 15
 
 
 def drawn_under(manifest: dict) -> int:

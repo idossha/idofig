@@ -89,6 +89,15 @@ def slug(text: Any, limit: int = 48) -> str:
     return (s[:limit].rstrip("-")) or "unnamed"
 
 
+def script_text(text: Any) -> str:
+    """The text the script gave, under an override a save set on the live figure (styling's
+    ``_idofig_base``: the script's value and the value set): a part named by its text keeps the
+    name a cold run gives it. Until 0.26.1 a warm save after a ``text`` override named a legend
+    entry by the new text, and the entry's own override no longer resolved."""
+    was = text.__dict__.get("_idofig_base", {}).get("text")
+    return was[0] if was and was[1] == text.get_text() else text.get_text()
+
+
 def kind_of(artist: Any) -> str | None:
     if isinstance(artist, Spine):
         return "spine"
@@ -292,8 +301,8 @@ def assign_structural(fig: Figure) -> PartTable:
             t.add(name, text, name, "semantic")
     arrows = [0]
     for text in fig.texts:
-        if text.get_text():
-            t.add(f"text.{slug(text.get_text())}", text, "text", "semantic")
+        if script_text(text):
+            t.add(f"text.{slug(script_text(text))}", text, "text", "semantic")
         _name_arrow(t, text, None, arrows)
     _name_figure_artists(t, fig)
     for k, legend in enumerate(fig.legends):
@@ -347,8 +356,8 @@ def _name_legend(t: PartTable, legend: Legend, name: str, parent: str | None) ->
     if frame is not None:
         t.add(f"{name}.frame", frame, "legend-frame", "semantic", name)
     for text in legend.get_texts():
-        if text.get_text():
-            t.add(f"{name}.{slug(text.get_text())}", text, "legend-entry", "semantic", name)
+        if script_text(text):
+            t.add(f"{name}.{slug(script_text(text))}", text, "legend-entry", "semantic", name)
     title = legend.get_title()
     if title is not None and title.get_text():
         t.add(f"{name}.title", title, "legend-title", "semantic", name)
@@ -473,8 +482,8 @@ def _name_axes_contents(t: PartTable, ax: Axes, p: str) -> None:
 
     arrows = [0]
     for text in ax.texts:
-        if text.get_text() and not t.claimed(text):
-            t.add(f"{p}.text.{slug(text.get_text())}", text, "text", "semantic", p)
+        if script_text(text) and not t.claimed(text):
+            t.add(f"{p}.text.{slug(script_text(text))}", text, "text", "semantic", p)
         _name_arrow(t, text, p, arrows)
     legend = ax.get_legend()
     if legend is not None:  # with a gid too: skipped, it kept the role "author" and its entries no name

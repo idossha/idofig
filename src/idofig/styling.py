@@ -23,12 +23,12 @@ from matplotlib.axes import Axes
 from matplotlib.collections import PathCollection
 from matplotlib.colors import to_hex, to_rgba
 from matplotlib.legend import Legend
-from matplotlib.offsetbox import DrawingArea, TextArea
+from matplotlib.offsetbox import DrawingArea
 from matplotlib.text import Annotation
 from matplotlib.transforms import Bbox, ScaledTranslation
 
 from . import props as P
-from .naming import AUTO, PartTable, _container_members, _label, all_axes, axis_letters, host_axes, kind_of
+from .naming import AUTO, PartTable, _container_members, all_axes, axis_letters, host_axes, kind_of
 from .units import MM_PER_IN
 
 
@@ -427,52 +427,90 @@ _LEGEND_KEYS = {"color", "facecolor", "edgecolor", "linewidth", "linestyle", "al
                 "markerfacecolor", "markeredgecolor", "hatch"}
 
 
-def _series(artist: Any) -> tuple[list, str | None]:
-    """The artists one legend entry stands for, and its label. A bar, errorbar or stem series is its
-    container: matplotlib keeps the label on the container and makes every bar, cap and stem
-    ``_nolegend_`` (``hist`` keeps it on its first bar alone). Read from the styled artist, as until
-    0.26.0, a bar series' key never followed its bars and one hist bar's override moved it."""
+def record_legend_origins() -> None:
+    """Keep, on each entry of every legend built from now on, the handle it was made from
+    (``entry._idofig_origin``: a ``Line2D``, a ``BarContainer``, a proxy ``Patch`` …). matplotlib
+    keeps no link from an entry to it; its builder is handed each one, so the record is made there,
+    when the script builds its legend, before any override, and stays on the live figure (a warm
+    save reads the record a cold run made) and on the entry through a repack. Until 0.26.1 a key
+    was found by its text: a twin's or a proxy's key sharing the label was restyled, a renamed one
+    never, and a warm save whose entry text was overridden found none."""
+    from functools import wraps
+
+    build = Legend.__dict__.get("_init_legend_box")
+    if build is None or hasattr(build, "__wrapped__"):  # another matplotlib, or recorded already
+        return
+
+    @wraps(build)
+    def recording(self, *args, **kwargs):
+        build(self, *args, **kwargs)
+        try:
+            handles, labels = (list(args) + [kwargs.get("handles"), kwargs.get("labels")])[:2]
+            hmap = self.get_legend_handler_map()
+            # the entries matplotlib packs: one per handle it has a handler for, in order
+            made = [h for h, _ in zip(handles, labels) if self.get_legend_handler(hmap, h) is not None]
+            entries = [e for column in self._legend_handle_box.get_children() for e in column.get_children()]
+            if len(made) == len(entries):
+                for entry, handle in zip(entries, made):
+                    entry._idofig_origin = handle
+        except Exception:  # internals that differ leave the origins unknown (said at the save), never a failed legend
+            pass
+
+    Legend._init_legend_box = recording
+
+
+def _series(artist: Any) -> tuple[list, list]:
+    """The artists one series is, and what a legend entry made from it can have been made from. A
+    bar, errorbar or stem series is its container (matplotlib labels the container and makes every
+    bar, cap and stem ``_nolegend_``; ``hist`` labels its first bar alone, so its legend is made from
+    that bar): read from the styled artist, as until 0.26.0 a bar series' key never followed."""
     for c in getattr(getattr(artist, "axes", None), "containers", []):
         members = _container_members(c)
         if any(m is artist for m in members):
-            return members, _label(c) or next((lab for m in members if (lab := _label(m))), None)
-    return [artist], _label(artist)
+            return members, [c, *members]
+    return [artist], [artist]
 
 
 def _sync_legend(table: PartTable, names: list[str], props: dict) -> None:
     """A legend entry is a copy of its series made when the legend was built; restyling the
-    series must restyle its key too, or the legend describes a different plot. Only an entry that
-    addresses the whole series moves its key (a group, or a pattern over every member): one bar's
-    override is that bar's. Every artist of the key takes what its kind can (an errorbar's key is a
-    line, caps and bars; ``legend_handles`` holds only the first of them)."""
+    series must restyle its key too, or the legend describes a different plot. A key follows the
+    series it was made from (``record_legend_origins``), whatever its text says and wherever its
+    legend is, never another that shares its label; a legend whose origins are unknown is left as
+    drawn and said once. Only an entry that addresses the whole series moves its key (a group, or a
+    pattern over every member): one bar's override is that bar's. Every artist of the key takes
+    what its kind can (an errorbar's key is a line, caps and bars)."""
     wanted = {k: v for k, v in props.items() if k in _LEGEND_KEYS}
     if not wanted:
         return
     styled = {id(a) for n in names for a in table.parts[n].artists}
-    done: set[int] = set()
+    origins: set[int] = set()
     for name in names:
         for artist in table.parts[name].artists:
             if kind_of(artist) not in {"line", "patch", "collection"}:
                 continue
-            members, label = _series(artist)
-            if label is None or id(members[0]) in done or not all(id(m) in styled for m in members):
-                continue
-            done.add(id(members[0]))
-            fig = getattr(artist, "figure", None)
-            ax = getattr(artist, "axes", None)
-            legends = [lg for lg in [ax.get_legend() if ax is not None else None,
-                                     *getattr(fig, "legends", [])] if lg is not None]
-            for legend in legends:
-                for column in legend._legend_handle_box.get_children():
-                    for entry in column.get_children():
-                        boxes = entry.get_children()
-                        text = next((b for b in boxes if isinstance(b, TextArea)), None)
-                        if text is None or text.get_text() != label:
-                            continue
-                        for box in boxes:
-                            if isinstance(box, DrawingArea):
-                                for handle in box.get_children():
-                                    _set_key(handle, wanted)
+            members, made_from = _series(artist)
+            if all(id(m) in styled for m in members):
+                origins.update(map(id, made_from))
+    if not origins:
+        return
+    for lname, part in table.parts.items():
+        legend = part.artists[0] if not part.group and part.artists else None
+        if not isinstance(legend, Legend):
+            continue
+        for column in legend._legend_handle_box.get_children():
+            for entry in column.get_children():
+                if "_idofig_origin" not in vars(entry):
+                    note = (f"{lname}: the series its keys were made from is not known (a legend built where "
+                            "idofig cannot record it), so its keys stay as the script drew them")
+                    if note not in table.warnings:
+                        table.warnings.append(note)
+                    continue
+                if id(entry._idofig_origin) not in origins:
+                    continue
+                for box in entry.get_children():
+                    if isinstance(box, DrawingArea):
+                        for handle in box.get_children():
+                            _set_key(handle, wanted)
 
 
 def _set_key(handle: Any, wanted: dict) -> None:

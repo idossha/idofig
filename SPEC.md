@@ -688,12 +688,31 @@ An axes' legend and a figure's (`fig.legend`) both follow. Until 0.26.0 a bar, e
 key did not follow (matplotlib labels the container, and each bar `_nolegend_`), and one hist bar moved it.
 What a legend's key draws is not in the manifest (its entries are its texts and their `script`).
 
+**A key follows the series it was made from** (0.26.1). When the script builds a legend, idofig records,
+for each entry, the handle matplotlib built it from (a line, a bar or errorbar or stem container, a
+collection, a proxy `Patch`): the series' container, or the series' artist, or (a hist) its first bar.
+A whole-series write restyles exactly the keys made from that series — whatever the entry's text says now
+(its own `text` override included, cold and warm alike), in whichever legend it is (a twin's combined
+legend, a `fig.legend` over several axes) — and never a key made from anything else: a twin's series or a
+proxy handle that shares the label stays as drawn, and a renamed entry (`ax.legend([bars], ["Renamed"])`)
+follows. Lines sharing one label are one group and each its own entry's origin: a write to the group moves
+every one of their keys. The record survives a repack (`ncols`, `order`) and a legend the script builds
+again is recorded again. Where the origin is not known (a matplotlib whose legend builder differs, a legend
+built where idofig cannot see it), that legend's keys are left as the script drew them and one warning
+names the legend (`<legend>: the series its keys were made from is not known …`): never matched by text,
+since a key that silently takes another series' colour is worse than one that does not follow. Until
+0.26.1 a key was found by its text: a twin's or a proxy's key sharing the label was restyled, a renamed
+one never, and a warm save after an entry's `text` override found none. A part named by its text (a
+legend entry, an axes' or a figure's text) keeps its script-text name on a warm save after a `text`
+override, as a cold run names it.
+
 **A colorbar follows its mappable** (0.26.0). A colorbar matplotlib ties to an image or a colour-mapped
 collection (`idofig.colorbar(im, …)`, `fig.colorbar(im, …)`: `imshow`, `pcolormesh`, `scatter(c=…)`,
 `contourf`) takes that mappable's `cmap`, `vmin` and `vmax` overrides: matplotlib draws its solids anew,
 and `<cbar>.solids` names the solids drawn (until 0.26.0 it named the removed ones: the manifest gave the
 old `cmap`, panel.svg lost the solids' id, and the colorbar's own override was dropped whenever the
-mappable's was applied after it). Two exceptions. The colorbar's own `cmap` override (on `<cbar>.solids`)
+mappable's was applied after it). Since 0.26.0 (render 14) any of the three on the mappable — a `vmin` or
+`vmax` as much as a `cmap` — changes the colorbar part's bytes in panel.svg. Two exceptions. The colorbar's own `cmap` override (on `<cbar>.solids`)
 wins on the colorbar — the colorbar then shows another colormap than its image, by the author's own
 choice; its range stays the mappable's. A colorbar of a separate `ScalarMappable`, which matplotlib does
 not tie to the image, cannot be known to belong to it and follows nothing: a client restyling the image
