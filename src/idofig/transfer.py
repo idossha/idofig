@@ -779,7 +779,7 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
                        "text": path.read_text(encoding="utf-8") if path.exists() else None,
                        "expect_sha": sha256_bytes(content.encode("utf-8") if isinstance(content, str) else content)}
                       for path, content in reversed(changes)]
-    record = _issue(project, result["undo"], kind="transfer", mode=mode if to != fid else "duplicate",
+    record, result["undo"] = _issue(project, result["undo"], kind="transfer", mode=mode if to != fid else "duplicate",
                     figures=list(dict.fromkeys([fid, to])), origin=origin)
     try:
         commit(changes)
@@ -853,7 +853,9 @@ MARKS_MAX_AGE_S = 30 * 24 * 3600
 
 
 def _undo_key(files: list[dict]) -> str:
-    return sha256_json([[f.get("path"), f.get("text"), f.get("expect_sha")] for f in files])
+    # `step` (0.29.0) is in the key only when present: a record issued before it keeps its name.
+    return sha256_json([[f.get("path"), f.get("text"), f.get("expect_sha")] + ([f["step"]] if "step" in f else [])
+                        for f in files])
 
 
 def _aged(d: Path, pattern: str) -> list[tuple[int, Path]]:
@@ -887,21 +889,25 @@ def _prune(d: Path) -> None:
             mark.unlink(missing_ok=True)
 
 
-def _issue(project: Project, undo: list[dict], **meta) -> Path:
+def _issue(project: Project, undo: list[dict], **meta) -> tuple[Path, list[dict]]:
     """Record ``undo`` as one the engine issued, with what `undo_list` says of it (``kind``, ``mode``,
-    ``figures``, ``origin``; 0.23.0 — 0.22 records were the bare list, read as kind ``transfer``)."""
+    ``figures``, ``origin``; 0.23.0 — 0.22 records were the bare list, read as kind ``transfer``). Answers
+    the record and the undo to hand out: each file stamped with the record's ``step`` (0.29.0), a nonce, so
+    two steps whose files are the same bytes (a size going 9, 10, 9, 10) are two records with their own
+    ``.used`` marks — 0.28.1 keyed by the files alone, and undoing step 3 used step 1's undo too."""
+    import secrets
     import time
 
     d = project.state_dir / "undo"
     d.mkdir(exist_ok=True)
+    step = secrets.token_hex(8)
+    undo = [{**f, "step": step} for f in undo]
     key = _undo_key(undo)
-    for mark in (".used", ".expired", ".claim"):  # the same step issued again is a new undo
-        (d / f"{key}{mark}").unlink(missing_ok=True)
     record = {"files": undo, "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
               **{k: v for k, v in meta.items() if v is not None}}
     write_atomic(d / f"{key}.json", dump_json(record))
     _prune(d)
-    return d / f"{key}.json"
+    return d / f"{key}.json", undo
 
 
 def _target_sha(f: dict) -> str | None:
@@ -1016,10 +1022,11 @@ def restore_files(project: Project, files: list[dict], *, overwrite: bool = Fals
     touched, the files whose later changes ``overwrite`` replaced, and what went wrong after the
     files were restored (they stay restored). Redo is the transfer again."""
     if not isinstance(files, list) or not files:
-        raise RestoreRefused("invalid", "files must be a non-empty list of {path, text, expect_sha}")
+        raise RestoreRefused("invalid", "files must be a non-empty list of {path, text, expect_sha, step}")
     for f in files:
-        if not isinstance(f, dict) or set(f) != {"path", "text", "expect_sha"} or not isinstance(f["path"], str):
-            raise RestoreRefused("invalid", "each file is {path, text, expect_sha}")
+        if (not isinstance(f, dict) or not {"path", "text", "expect_sha"} <= set(f) <= {"path", "text", "expect_sha", "step"}
+                or not isinstance(f["path"], str)):
+            raise RestoreRefused("invalid", "each file is {path, text, expect_sha, step} (step: since 0.29.0)")
     if not isinstance(overwrite, bool):
         raise RestoreRefused("invalid", "overwrite must be true or false")
     d = project.state_dir / "undo"

@@ -1352,3 +1352,98 @@ def test_a_stale_boot_thread_never_removes_a_new_workers_birth_output(client, pr
     client.call("warm_start", figure="fig-1")
     client.event("warm.ready")
     assert seen["b"] == ["a", "b"]
+
+
+SLOW_ONE = '''
+import time
+import idofig as idf
+
+t0 = time.time()
+p = idf.panels("{pid}")
+ax = p["{pid}"].subplots()
+idf.name(ax, "main")
+time.sleep(0.8)
+with open("data/boots.txt", "a") as fh:
+    fh.write(f"{pid} {{t0}} {{time.time()}}\\n")
+idf.save(p)
+'''
+
+
+def _producers(project, n):
+    """fig-1 with ``n`` one-panel producers p0…, each taking 0.8 s to boot and logging when it ran."""
+    ids = [f"p{i}" for i in range(n)]
+    doc = json.loads(read(project.figure_json("fig-1")))
+    doc["producers"] = [{"id": i, "run": ["python", f"figures/fig-1/{i}.py"], "panels": [i]} for i in ids]
+    doc["panels"] = [{"id": i, "letter": chr(97 + k), "place": {"x": k * 30.0, "y": 0, "w": 28, "h": 28}}
+                     for k, i in enumerate(ids)]
+    project.figure_json("fig-1").write_text(json.dumps(doc))
+    for i in ids:
+        write(project.root / f"figures/fig-1/{i}.py", SLOW_ONE.format(pid=i))
+    build(project)
+    (project.root / "data" / "boots.txt").unlink()
+    return ids
+
+
+def _boots(project):
+    """``[(producer, start, end)]`` of every warm boot, in the order they started."""
+    rows = [line.split() for line in read(project.root / "data" / "boots.txt").splitlines()]
+    return sorted(((p, float(a), float(b)) for p, a, b in rows), key=lambda r: r[1])
+
+
+def _most_at_once(boots):
+    return max(sum(1 for _, a, b in boots if a <= t < b) for _, t, _ in boots)
+
+
+def test_prewarm_boots_two_at_a_time_and_a_never_measured_producer_alone(project, monkeypatch):
+    # 0.29.0: a prewarm booted every producer at once (a cortex figure: eight scripts, ~30 s of CPU and >1 GB
+    # each, before the budget had measured one). The overlap is read from what each script logged.
+    ids = _producers(project, 4)
+    c = Client(project)
+    try:
+        c.call("warm_start", figure="fig-1")
+        c.wait(lambda m: len(c.events("warm.ready")) == 4)
+    finally:
+        c.close()
+    assert _most_at_once(_boots(project)) == 1  # never measured: each alone
+    (project.root / "data" / "boots.txt").unlink()
+    monkeypatch.setattr(W, "remembered_cost", lambda *a, **k: {"rss_mb": 50.0, "seconds": 1.0, "at": "then"})
+    c = Client(project)
+    try:
+        c.call("warm_start", figure="fig-1")
+        c.wait(lambda m: len(c.events("warm.ready")) == 4)
+    finally:
+        c.close()
+    assert _most_at_once(_boots(project)) == 2 and len(_boots(project)) == len(ids)
+
+
+def test_the_selected_producer_boots_first_and_an_edit_jumps_the_queue(project):
+    _producers(project, 4)
+    c = Client(project)
+    try:
+        c.call("warm_start", figure="fig-1", producers=["p0", "p1"])  # p0 boots, p1 waits (never measured)
+        c.call("warm_start", figure="fig-1", producers=["p2"], priority=5)  # the selection's: before p1
+        c.call("warm_start", figure="fig-1", producers=["p3"])
+        S.update_style(project.panel_dir("fig-1", "p3") / "style.json", "main.xlabel", {"fontsize": 9})
+        assert c.call("warm_save", figure="fig-1", panels=["p3"])["result"]["panels"]["p3"] == {"state": "starting"}
+        c.wait(lambda m: len(c.events("warm.ready")) == 4)
+        assert "error" in c.call("warm_start", figure="fig-1", priority=101)
+    finally:
+        c.close()
+    assert [p for p, _, _ in _boots(project)] == ["p0", "p3", "p2", "p1"]
+
+
+def test_the_producer_being_edited_is_never_evicted_for_a_prewarm(project, monkeypatch):
+    monkeypatch.setattr(W, "MAX_WORKERS", 1)
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 30)
+    _producers(project, 3)
+    c = Client(project)
+    try:
+        c.call("warm_start", figure="fig-1", producers=["p0"])
+        c.event("warm.ready", producer="p0")
+        S.update_style(project.panel_dir("fig-1", "p0") / "style.json", "main.xlabel", {"fontsize": 9})
+        assert c.call("warm_save", figure="fig-1", panels=["p0"])["result"]["panels"]["p0"]["state"] == "warm"
+        c.call("warm_start", figure="fig-1", producers=["p1", "p2"])
+        stopped = [e["producer"] for e in c.events("warm.stopped")]
+        assert "p0" not in stopped and set(stopped) >= {"p1"}
+    finally:
+        c.close()

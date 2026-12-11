@@ -392,8 +392,7 @@ def test_restore_takes_only_an_undo_the_engine_issued(project):
     assert fig.is_file() and (project.figure_dir("fig-1") / "make.py").is_file()
     assert not project.panel_dir("fig-1", "zz").exists()
     # A record on disk is still checked: an undo never deletes a figure.json, whoever wrote the record.
-    forged = attacks[0]
-    T._issue(project, forged)
+    forged = T._issue(project, attacks[0])[1]
     with pytest.raises(IdofigError, match="never deletes a figure.json"):
         T.restore_files(project, forged)
     assert fig.is_file()

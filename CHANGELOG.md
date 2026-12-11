@@ -4,6 +4,28 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.29.0] — unreleased
+
+### Fixed
+
+- **Undoing back and forth works.** A size going 9, 10, 9, 10 made two undo steps the engine could not tell
+  apart; undoing the last one used up the first, which an editor then refused as "used" and dropped while
+  the file still held it. Every undo is now its own: each file of an issued undo carries `step`. Undos
+  issued by an older idofig are taken as before.
+- **Removing a colour from a hatched bar previews as the script draws it.** An editor's live preview of a
+  removed `color` kept the override's hatch colour; a build drew the script's. Every property an editor
+  previews the removal of now puts back everything its setter changed, checked for every kind of part a
+  script commonly draws.
+- **An alpha override on a scatter whose script gave an alpha per point draws.** Before, it failed the
+  build.
+
+### Changed
+
+- **Opening a figure's style popup no longer boots all its producers at once.** At most two scripts boot
+  at a time, and one whose memory has never been measured boots alone. The producer of the selected panel
+  boots first, a panel being edited jumps the queue, and its worker is never stopped to make room for
+  another. **`warm_start`** takes `priority` (0–100, higher first); without it the order is the order asked.
+
 ## [0.28.1] — unreleased
 
 ### Fixed

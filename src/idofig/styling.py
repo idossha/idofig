@@ -266,7 +266,8 @@ def _all_stroke(coll: Any) -> bool:
 # What a warm worker can put back of an artist as the script left it (0.28.0, SPEC.md *Edits land warm*):
 # per kind, the properties whose setter takes back exactly what its getter (or the attribute named) gave.
 # A removed override of one of these is previewed warm; any other stays set on a live figure, and its
-# removal waits for the script (`removed-override`). Measured warm == cold in tests/test_warm.py for each.
+# removal waits for the script (`removed-override`). Measured warm == cold for every kind × property on the parts
+# scripts commonly draw: tests/test_warm_reversible.py (matplotlib 3.8.4 and 3.11.2).
 REVERSIBLE = {
     "text": ("visible", "alpha", "color", "fontsize", "fontweight", "fontstyle", "fontfamily", "text"),
     "line": ("visible", "alpha", "color", "linewidth", "markersize", "markerfacecolor", "markeredgecolor"),
@@ -286,11 +287,18 @@ _STATE = {("patch", "facecolor"): "_original_facecolor", ("patch", "edgecolor"):
 # Put back in this order: a patch's or collection's alpha recolours from the colours it was given.
 _PUT_ORDER = ("alpha", "facecolor", "edgecolor", "color", "markerfacecolor", "markeredgecolor", "linewidth",
               "markersize", "hatch", "cmap", "fontsize", "fontweight", "fontstyle", "fontfamily", "text", "visible")
-# Set only in a warm worker (idofig.warm): {id(artist): (artist, kind, {prop: what the script left})}, each prop
-# read the first time an override sets it, so every value is the script's; None in every other run (a build).
+# Set only in a warm worker (idofig.warm): {id(artist): (artist, kind, {prop: what the script left}, {attribute:
+# what the script left})}, each prop read the first time an override sets it, so every value is the script's; None in
+# every other run (a build). The attributes are every one of the artist's own a setter replaced, read before it ran
+# the first time it replaced it: a setter touches more than its getter tells — a patch's `set_color` also sets its
+# hatch colour (`_hatch_color`), which putting the face and edge back left green (review of f9688ce, warm != cold).
+# Put back after the props, they make the artist's own state the script's whatever matplotlib's setters do; a setter
+# that changes another object in place (a colormap's colorizer, a colorbar) is the props' to put back.
 # Only what was set is put back: a 3D collection's setters also recompute its shaded colours, so putting
 # back a face colour nobody set redrew a lit surface flat (measured 2026-12-11, a cortex panel diverged).
 ORIGINALS: dict | None = None
+_ABSENT = object()  # an attribute a setter added: put back by removing it
+_NOT_STATE = ("_idofig", "_stale", "stale_callback")  # idofig's own records (put back by name), and the redraw flag
 
 
 def _was(artist: Any, kind: str, key: str) -> Any:
@@ -303,12 +311,18 @@ def revert_overrides() -> None:
     """Every artist a warm worker's saves restyled put back as its script left it, for the properties
     ``REVERSIBLE`` names (0.28.0): a save then applies style.json from there, so an override removed
     since the last save is drawn as the script drew it — as a run of the script draws it."""
-    for artist, kind, was in (ORIGINALS or {}).values():
+    for artist, kind, was, attrs in (ORIGINALS or {}).values():
         for key in sorted(was, key=_PUT_ORDER.index):
-            getattr(artist, f"set_{key}")(was[key])
+            _apply(artist, kind, key, was[key])
             solids_again = artist.__dict__.get("_idofig_set")
             if solids_again:
                 solids_again.pop(key, None)  # a colorbar's own override, set again on new solids: gone with it
+        for k, v in attrs.items():  # then what else a setter changed, exactly as the script left it
+            if v is _ABSENT:
+                artist.__dict__.pop(k, None)
+            else:
+                artist.__dict__[k] = v
+        artist.stale = True
 
 
 def reversible(kind: str | None, key: str) -> bool:
@@ -318,11 +332,24 @@ def reversible(kind: str | None, key: str) -> bool:
 
 
 def _set(artist: Any, kind: str, key: str, value: Any) -> None:
-    if ORIGINALS is not None and key in REVERSIBLE.get(kind, ()):
-        was = ORIGINALS.setdefault(id(artist), (artist, kind, {}))[2]
-        for k in ("facecolor", "edgecolor") if (kind, key) == ("patch", "color") else (key,):  # a patch's colour is both
-            if k not in was:
-                was[k] = _was(artist, kind, k)
+    if ORIGINALS is None or key not in REVERSIBLE.get(kind, ()):
+        return _apply(artist, kind, key, value)
+    _, _, was, attrs = ORIGINALS.setdefault(id(artist), (artist, kind, {}, {}))
+    for k in ("facecolor", "edgecolor") if (kind, key) == ("patch", "color") else (key,):  # a patch's colour is both
+        if k not in was:
+            was[k] = _was(artist, kind, k)
+    before = dict(vars(artist))
+    _apply(artist, kind, key, value)
+    for k, v in vars(artist).items():
+        if k not in attrs and not k.startswith(_NOT_STATE) and (k not in before or before[k] is not v):
+            attrs[k] = before.get(k, _ABSENT)
+
+
+def _apply(artist: Any, kind: str, key: str, value: Any) -> None:
+    if key == "alpha" and (np.ndim(value) or np.ndim(artist.get_alpha())):
+        # matplotlib compares the new alpha with the old one (`alpha != self._alpha`), which raises when either
+        # is an array (a scatter's alpha per mark): an alpha override on one failed the save, warm and cold.
+        artist._alpha = None
     if key in _MOVES:  # recorded now, applied once the layout is frozen (apply_offsets, axes_transforms)
         setattr(artist, f"_idofig_{key}", float(value))
     elif key == P.VERTICES:  # recorded now, applied once the layout is frozen (apply_vertices)

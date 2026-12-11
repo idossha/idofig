@@ -42,6 +42,11 @@ from pathlib import Path
 # Measured on five real figures (SPEC.md, *Edits land warm*).
 CONFIRM_AFTER_S = 1.5  # a run of the script confirms the warm results once a figure's edits pause this long
 IDLE_S = 600  # a worker no edit has used for ten minutes exits
+# Scripts booting at once (0.29.0): 0.28.1 booted every producer a prewarm named together, and a figure's eight
+# never-measured cortex producers each took ~30 s of CPU and over 1 GB before the budget could count one. A
+# producer never measured boots alone (UNKNOWN_BOOTS_ALONE): its memory is what the budget cannot yet see.
+MAX_BOOTS = 2
+EDIT_PRIORITY = 1000  # a producer a save waits on boots before any a prewarm asked for (warm_start `priority`, 0-100)
 MAX_WORKERS = 8  # live producers per server (0.28.0: 3 — one three-producer figure evicted every other); memory is the bound that matters (budget_mb)
 # A script that has not saved its panels by then is given up on (a producer's `timeout_s` wins, as for a
 # cold run): the slowest real producer measured booted in 35 s.
@@ -378,6 +383,8 @@ class _Worker:
         self.waiting: list = []  # (rid, panels, box) asked while it was busy: answered by one save
         self.sizes: dict = {}  # its panels' sizes when its script ran: what its live figures were made at
         self.known_mb = 0.0  # its remembered resident memory, counted against the budget while it starts
+        self.priority = 0  # its place in the boot queue: higher boots first (EDIT_PRIORITY: a save waits on it)
+        self.boot: tuple | None = None  # (doc, pr, argv) while it waits in the queue to boot
 
 
 def _refused(code: str, reason: str) -> dict:
@@ -394,6 +401,9 @@ class Warm:
         self.workers: dict[tuple[str, str], _Worker] = {}
         self.results: dict[str, dict[str, dict]] = {}  # figure → panel → its latest warm result
         self.timers: dict[str, threading.Timer] = {}
+        self.queue: list[_Worker] = []  # starting, waiting for a boot slot (MAX_BOOTS), in the order they asked
+        self.booting: set[_Worker] = set()
+        self.edited: set[tuple[str, str]] = set()  # the producers the latest save waited on: never evicted for another
         # Increases across servers (0.24.0): microseconds since the epoch when the server started, then one
         # per result — a server never makes a thousand results a millisecond, so a later server's seqs are
         # all above an earlier one's (0.23 started at 0, and a GUI read a new server's events as old).
@@ -440,9 +450,11 @@ class Warm:
         return [argv[0], "-m", "idofig.warm", "{rfd}", "{wfd}", str(IDLE_S), *argv[1:]]
 
     # -- workers
-    def start(self, fid: str, prid: str, retry: bool = False) -> tuple[str, str | None]:
+    def start(self, fid: str, prid: str, retry: bool = False, priority: int = 0) -> tuple[str, str | None]:
         """Start the producer's worker unless it runs or cannot: ``(its state, None)``, or
-        ``("not warm: why", code)``. ``retry`` ignores a remembered boot failure (never the memory budget)."""
+        ``("not warm: why", code)``. ``retry`` ignores a remembered boot failure (never the memory budget).
+        Its script boots when a slot is free (``MAX_BOOTS``), higher ``priority`` first; one still queued is
+        moved up when asked again with a higher one (an edit of its panel: ``EDIT_PRIORITY``)."""
         if self.unavailable is not None:
             return f"not warm: {self.unavailable}", "unavailable"
         doc, pr, shared = self._producer(fid, prid)
@@ -452,6 +464,9 @@ class Warm:
         with self.lock:
             w = self.workers.get(key)
             if w is not None and w.state != "stopped" and w.shared == shared:
+                if priority > w.priority:
+                    w.priority = priority
+                    self._pump()  # queued still: moved up (the lock is re-entrant)
                 return w.state, None
             if w is not None and w.failed and w.shared == shared:
                 if w.code not in REMEMBERED_FAILURES:  # until its script or inputs change: it would fail again
@@ -482,11 +497,37 @@ class Warm:
             w = _Worker(fid, prid, shared)
             w.sizes = _sizes(doc, pr)
             w.known_mb = float((cost or {}).get("rss_mb") or 0)
+            w.priority, w.boot = priority, (doc, pr, argv)
             self.workers[key] = w
+            self.queue.append(w)
             self._evict()
             self._fit_budget(keep=w)
-        threading.Thread(target=self._boot, args=(w, doc, pr, argv), daemon=True, name=f"warm-{fid}-{prid}").start()
+        self._pump()
         return "starting", None
+
+    def _pump(self) -> None:
+        """Boot the queued workers a slot is free for, highest priority first (in the order asked among equals),
+        never past the head: a later, smaller producer never overtakes the one the author selected. A producer
+        whose memory was never measured boots with no other booting, and none boots beside it."""
+        with self.lock:
+            self.queue = [w for w in self.queue if w.state != "stopped"]
+            self.queue.sort(key=lambda w: -w.priority)  # stable: the order asked among equals
+            go = []
+            # a worker stopped while booting holds no slot: its process is ended, its thread only tidies up
+            booting = [b for b in self.booting if b.state != "stopped"]
+            while self.queue and len(booting) < MAX_BOOTS:
+                w = self.queue[0]
+                if any(not b.known_mb for b in booting) or (not w.known_mb and booting):
+                    break
+                self.queue.pop(0)
+                self.booting.add(w)
+                booting.append(w)
+                go.append(w)
+        for w in go:
+            doc, pr, argv = w.boot
+            w.boot = None
+            threading.Thread(target=self._boot, args=(w, doc, pr, argv), daemon=True,
+                             name=f"warm-{w.fid}-{w.prid}").start()
 
     def _boot(self, w: _Worker, doc: dict, pr: dict, argv: list[str]) -> None:
         """Run the worker's script and make it ready; whatever goes wrong ends in ``warm.failed`` with the
@@ -503,6 +544,9 @@ class Warm:
             self._done_reading(w)
         finally:
             shutil.rmtree(birth, ignore_errors=True)
+            with self.lock:
+                self.booting.discard(w)
+            self._pump()
 
     def _boot_inner(self, w: _Worker, doc: dict, pr: dict, argv: list[str], birth: Path) -> None:
         from ._version import __version__
@@ -661,11 +705,13 @@ class Warm:
         with self.lock:
             if not w.reading:
                 self._close(w)
+        self._pump()  # its boot slot, if it held one, is free
 
     def _evict(self) -> None:
         with self.lock:
             live = sorted((w for w in self.workers.values() if w.state != "stopped"), key=lambda w: w.used)
-            for w in live[:max(0, len(live) - MAX_WORKERS)]:
+            spare = [w for w in live if (w.fid, w.prid) not in self.edited]  # never the one being edited
+            for w in spare[:max(0, len(live) - MAX_WORKERS)]:
                 self._stop(w, f"more than {MAX_WORKERS} producers were warm; it was used least recently", "stopped")
                 self.notify({"event": "warm.stopped", "figure": w.fid, "producer": w.prid, "reason": w.reason,
                              "code": "evicted"})
@@ -682,7 +728,7 @@ class Warm:
             for w in live:
                 if total <= budget:
                     break
-                if w is keep or not mb(w):
+                if w is keep or not mb(w) or (w.fid, w.prid) in self.edited:  # never the one being edited
                     continue
                 self._stop(w, f"warm workers held {total:.0f} MB together, more than the {budget:.0f} MB budget; it "
                               "was used least recently", "stopped")
@@ -745,8 +791,10 @@ class Warm:
             else:
                 by_worker.setdefault(pr["id"], []).append(pid)
         pending = []
+        with self.lock:
+            self.edited = {(fid, prid) for prid in by_worker}
         for prid, pids in by_worker.items():
-            state, code = self.start(fid, prid)
+            state, code = self.start(fid, prid, priority=EDIT_PRIORITY)
             if code is not None:
                 answer.update({p: _refused(code, state) for p in pids})
                 continue
@@ -758,7 +806,7 @@ class Warm:
                 # This script reads its size: figures made at the old one draw a style change otherwise
                 # too (measured on four real figures, each placing its axes in mm from its width).
                 self._stop(w, "its panels were resized and its script draws from its size: it runs again")
-                state, code = self.start(fid, prid)
+                state, code = self.start(fid, prid, priority=EDIT_PRIORITY)
                 if code is not None:
                     answer.update({p: _refused(code, state) for p in pids})
                     continue
@@ -828,7 +876,7 @@ class Warm:
         if w.restart:
             w.restart = False
             self._stop(w, "its live figure keeps a removed style override: its script runs again")
-            self.start(w.fid, w.prid)
+            self.start(w.fid, w.prid, priority=EDIT_PRIORITY)
         with self.lock:
             again = bool(w.waiting)
         if again:

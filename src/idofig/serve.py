@@ -449,7 +449,7 @@ class Server:
         undo = [{"path": rel(path, self.project.root),
                  "text": path.read_text(encoding="utf-8") if path.exists() else None,
                  "expect_sha": sha256_bytes(text.encode("utf-8"))} for _, path, text in changes]
-        record = _issue(self.project, undo, kind="styles", figures=[figure], origin=_origin(origin)) if undo else None
+        record, undo = _issue(self.project, undo, kind="styles", figures=[figure], origin=_origin(origin)) if undo else (None, [])
         try:
             commit([(path, text) for _, path, text in changes])
         except BaseException:
@@ -633,12 +633,14 @@ class Server:
         """A figure's warm edits paused: queue the build that confirms them (no client waits on it)."""
         self.m_build(None, figures=[fid], include_expensive=True)
 
-    def m_warm_start(self, rid, figure, producers=None, retry=False):
+    def m_warm_start(self, rid, figure, producers=None, retry=False, priority=0):
+        if isinstance(priority, bool) or not isinstance(priority, int) or not 0 <= priority <= 100:
+            raise IdofigError("priority must be a whole number from 0 to 100 (higher boots first)")
         doc = S.load_figure(self.project.figure_json(figure))
         states, refused = {}, {}
         for p in doc.get("producers", []):
             if p.get("panels") and (producers is None or p["id"] in producers):
-                state, code = self.warm.start(figure, p["id"], retry=retry is True)
+                state, code = self.warm.start(figure, p["id"], retry=retry is True, priority=priority)
                 states[p["id"]] = state
                 if code is not None:  # 0.23.0: why, as a code (warm.CODES) beside the words
                     refused[p["id"]] = {"code": code, "reason": state.removeprefix("not warm: ")}

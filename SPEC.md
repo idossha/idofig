@@ -388,8 +388,12 @@ across both figures, refused whole if any file changed since. Redo is the transf
 
 **Only an undo the engine issued (0.18.0).** A transfer records its `undo` in
 `.idofig/undo/<sha256 of the whole undo>.json`; `restore {files}` takes only a list that is a record
-— every path, text and `expect_sha`, in its order — and uses the record up: a second restore of it is
-refused. **The engine notices a later edit (0.20.0):** each file must still hold what the step left
+— every path, text, `expect_sha` and `step`, in its order — and uses the record up: a second restore of it is
+refused. **Every record is its own (0.29.0):** each file of an issued undo carries `step`, a nonce the record
+was issued with, so two steps whose files are the same bytes (a size going 9, 10, 9, 10: steps 1 and 3 put the
+same text back under the same sha) are two records with their own marks. 0.28 keyed a record by its files
+alone: undoing step 3 marked step 1's record used too, and step 1 was refused `used` while the file still held
+it. A list without `step` is a record issued before 0.29, keyed as it was. **The engine notices a later edit (0.20.0):** each file must still hold what the step left
 (the record's `expect_sha`); any that does not refuses the whole undo, naming each file (the error's
 `data.changed`), unless the request says `overwrite: true` — the caller's explicit choice to lose those
 edits, reported in the answer's `overwritten`. 0.18–0.19 keyed the record by path and text and compared
@@ -1716,7 +1720,7 @@ remembered to diverge on size draws from its size, so once its panels are resize
 made at the old size — are not used for any change: the worker is started again (`starting`) and the
 script runs at the new size.
 
-**The failure it prevents.** An edit waited for its whole script: a font size on fig-5 took 2.9 s, a full
+**The failure it prevents.** An edit waited for its whole script: a font size on a topographic-map figure took 2.9 s, a full
 run of its producer — imports, data, drawing — for a change only its save reads. Showing a re-saved live figure *as the build*
 would be wrong in ways that cannot be seen: a script that reads its figure's size (`ncols = 2 if w > 3`), a
 callback, state an earlier save left on the live figure. So nothing warm is ever recorded as fresh — a
@@ -1732,10 +1736,22 @@ re-applied from scratch by every save; every other style key is set with matplot
 **Removing an override is previewed when the worker can put the property back (0.28.0):** the first time a
 save sets an override on an artist, the worker records what the script left of every property
 `styling.REVERSIBLE` lists for its kind — text: visible, alpha, color, fontsize, fontweight, fontstyle,
-fontfamily, text; line: visible, alpha, color, linewidth, markersize; patch: visible, alpha, facecolor,
-edgecolor, color, linewidth, hatch; collection and image: visible, alpha, cmap; axes and axis: visible — and
-every save puts those back before it applies style.json, so a removed one is drawn as the script drew it
-(`test_warm`, each property set, removed and set again, equal to a cold build). Only a property an
+fontfamily, text; line: visible, alpha, color, linewidth, markersize, markerfacecolor, markeredgecolor; patch:
+visible, alpha, facecolor, edgecolor, color, linewidth, hatch; collection: visible, alpha, cmap, facecolor,
+edgecolor; image: visible, alpha, cmap; axes and axis: visible — and every save puts those back before it
+applies style.json, so a removed one is drawn as the script drew it. **And every attribute of the artist a
+setter replaced (0.29.0):** a setter touches more than its getter tells — a patch's `set_color` also sets its
+hatch colour, which 0.28 left as the override's, so a hatched bar whose colour override was removed kept a
+green hatch the cold build drew black. The worker reads the artist's own attributes before each setter
+runs and keeps, the first time one changes, what it was; it puts those back after the properties, whatever
+matplotlib version's setters touch. A setter that changes another object in place (a colormap's colorizer,
+a colorbar) is put back through its property. `tests/test_warm_reversible.py` sets each property on every
+part of its kind — text with a box, mathtext, markers, an errorbar's lines and caps, hatched bars with and
+without an edge, a histogram, a span, a fill, mapped and unmapped scatters, an alpha per mark, a hatched
+fill_between, an image — saves, removes it and compares the removal's preview with a cold build byte for
+byte (exact for all, measured under matplotlib 3.8.4 and 3.11.2). **An alpha override on a part whose script
+gave an alpha per mark (0.29.0)** draws: matplotlib's `set_alpha` compared the array with the new value and
+raised, and the build failed. Only a property an
 override set is recorded and put back (a 3D collection's setters recompute its shaded colours), and a
 part's kind is read from its last warm save's manifest, else its build's (a worker born on a style.json
 that already holds the override). **Not put back:** a mappable a colorbar `follows` — its colormap set
@@ -1798,7 +1814,16 @@ matplotlib nor numpy): a script that lists `sys.modules` sees `idofig.warm` and 
 the build only for panels that are **fresh**: a stale panel's first warm save is checked by its confirming
 build instead, which replaces it if it differs.
 
-**Bounds.** At most `MAX_WORKERS` (8; 3 before 0.28.0, when one figure of three producers evicted every other figure's) live producers per server, the least recently used stopped beyond.
+**Bounds.** At most `MAX_WORKERS` (8; 3 before 0.28.0, when one figure of three producers evicted every other figure's) live producers per server, the least recently used stopped beyond —
+never the producers the latest `warm_save` waited on (0.29.0: a prewarm of other producers evicted the one
+being edited). **Boots are queued (0.29.0):** at most `MAX_BOOTS` (2) scripts boot at once, and a producer
+whose memory was never measured boots alone, with none beside it — the budget cannot count what it has not
+seen; 0.28 booted every producer a prewarm named together, and eight never-measured cortex producers each
+took ~30 s of CPU and over 1 GB before one was measured. The queue boots the highest `priority` first
+(`warm_start`'s, 0–100; in the order asked among equals) and never past its head, so a smaller producer
+asked later never overtakes the one asked first; a producer a `warm_save` waits on is moved to the front
+(`EDIT_PRIORITY`), and asking again with a higher priority moves a queued one up. A queued worker is
+`starting`; its boot timeout runs from when its script starts.
 **Memory (0.23.0)** is one budget for all of a server's workers together: `IDOFIG_WARM_MB`, else a quarter of
 the machine's physical memory (8192 MB on a 32 GB machine; 2048 when it cannot be read). A worker's
 resident memory (`ps`, once its script has drawn and after each save; its peak `ru_maxrss` when `ps`
@@ -1839,13 +1864,13 @@ one panel per producer; *cold* is `idofig build` after the change, *warm* is `wa
 
 | producer (panels) | worker start, kept | style: cold | style: warm | confirmed | resize: cold | resize: warm, verdict |
 |---|---|---|---|---|---|---|
-| fig-1 make (3) | 0.78 s, 133 MB | 0.66 s | **0.21 s** | 2.46 s, equal | 0.62 s | 0.24 s, diverged |
-| story-fig-6 make (4) | 1.78 s, 295 MB | 1.30 s | **0.12 s** | 3.14 s, equal | 1.25 s | 0.11 s, diverged |
-| story-fig-5 make (11) | 2.75 s, 319 MB | 1.16 s | **0.30 s** | 3.08 s, equal | 1.20 s | 0.32 s, diverged |
-| fig-5 maps (1) | 3.01 s, 349 MB | 2.98 s | **1.51 s** | 5.83 s, equal | 2.99 s | 1.43 s, diverged |
-| fig-letter concept (5) | 1.22 s, 190 MB | 1.01 s | **0.12 s** | 2.64 s, equal | 0.98 s | 0.12 s, diverged |
-| fig-letter landscape (1) | 3.73 s, 1535 MB | 3.78 s | **0.37 s** | 5.85 s, equal | 3.33 s | 0.37 s, dropped (`failed`: its script refuses the narrower panel) |
-| fig-letter cortex (2) | 32.2 s, 2697 MB | 22.9 s | **13.9 s** | 37.9 s, equal | 22.9 s | 14.6 s, diverged |
+| a line-and-bar figure, one producer (3) | 0.78 s, 133 MB | 0.66 s | **0.21 s** | 2.46 s, equal | 0.62 s | 0.24 s, diverged |
+| a time-series figure, one producer (4) | 1.78 s, 295 MB | 1.30 s | **0.12 s** | 3.14 s, equal | 1.25 s | 0.11 s, diverged |
+| an 11-panel summary figure, one producer (11) | 2.75 s, 319 MB | 1.16 s | **0.30 s** | 3.08 s, equal | 1.20 s | 0.32 s, diverged |
+| a topographic-map figure (1) | 3.01 s, 349 MB | 2.98 s | **1.51 s** | 5.83 s, equal | 2.99 s | 1.43 s, diverged |
+| an 8-panel figure with cortical surfaces: its schematic producer (5) | 1.22 s, 190 MB | 1.01 s | **0.12 s** | 2.64 s, equal | 0.98 s | 0.12 s, diverged |
+| the same figure's landscape producer (1) | 3.73 s, 1535 MB | 3.78 s | **0.37 s** | 5.85 s, equal | 3.33 s | 0.37 s, dropped (`failed`: its script refuses the narrower panel) |
+| the same figure's cortex producer (2) | 32.2 s, 2697 MB | 22.9 s | **13.9 s** | 37.9 s, equal | 22.9 s | 14.6 s, diverged |
 
 So: a style change is shown 2–11× sooner and every one was confirmed equal; the two producers 0.22 refused
 under its 1500 MB-per-worker cap are now kept (together 4.2 GB) and previewed — landscape 10× sooner,
@@ -1960,13 +1985,13 @@ once, through the same code, and prints `{result}` or `{error}`. Every method
 | `update_panel_style` | `figure, panel, props` | sets style.json's panel-wide keys — `layout` {hspace_mm, wspace_mm, pad_mm, width_ratios, height_ratios} (merged key by key; `null` removes; a ratio list is replaced whole), `trim`, `trim_mm`; answers like `update_style` |
 | `move_style` | `figure, panel, from, to` | re-attaches a detached override to a part's new name |
 | `restore` | `path, text, expect_sha` | undo: puts a figure.json or style.json back, only if unchanged since; answers the text it replaced (for redo). A style.json's undo reads figure.json only to learn whether the panel exists, without validating it (0.22.0: an invalid figure.json blocked undoing a style edit; unreadable, the panel counts as unknown — its style.json is put back if there, never made or deleted). Only `figures/<id>/figure.json` of a figure that exists, or `figures/<id>/panels/<id>/style.json` of one, valid ids both (0.18.0: with figures at the project root, any such name in the project was in reach; 0.20.0: 0.19 made `figures/Zz/panels/!!/style.json`, directories and all). A style.json is written for a panel the figure has, or put back where a removed panel's kept one is; it is deleted (undoing a panel's first style edit) only for a panel the figure has — a removed panel's kept style is never deleted, and a piece or image panel has none. A figure.json is never made or deleted |
-| `restore` | `files: [{path, text, expect_sha}], overwrite?` | undo of a step that wrote several files (a transfer's `undo`, sent whole), all or nothing; only an undo the engine issued and has not used, refused whole — `data.changed` naming the files — if any changed since, unless `overwrite: true` (0.20.0; see Moving and copying panels); answers `{restored, overwritten, warnings, compose: {figure: …}}` (0.23.0: `warnings`, what failed after the files were restored; a figure that fails to compose is `{error}`) |
+| `restore` | `files: [{path, text, expect_sha, step?}], overwrite?` | undo of a step that wrote several files (a transfer's `undo`, sent whole), all or nothing; only an undo the engine issued and has not used, refused whole — `data.changed` naming the files — if any changed since, unless `overwrite: true` (0.20.0; see Moving and copying panels); answers `{restored, overwritten, warnings, compose: {figure: …}}` (0.23.0: `warnings`, what failed after the files were restored; a figure that fails to compose is `{error}`) |
 | `transfer_panel` | `figure, panel, mode: move\|copy, to?, id?, place?, origin?` | moves or copies a panel to another figure, or duplicates it (`to` omitted); a piece takes its source along, hidden; see Moving and copying panels. `origin` (0.23.0): who asked, free text (`"canvas"`, `"agent"`), kept in the undo record — made one line, at most 80 characters |
 | `undo_list` | `figure?` | 0.23.0: the engine's still-usable undo records, newest first — `{undos: [{undo, kind: "transfer"\|"styles", mode?: "move"\|"copy"\|"duplicate", figures, files, at, origin?}]}` — `mode` for a transfer only: `undo` is what `restore {files}` takes, `files` its paths, `figures` the figures it writes (with `figure`, only those that touch it). A record is written **before** the first figure file changes (and taken back if the write fails), so a watcher that sees a figure file change finds its undo listed already. A GUI never reads `.idofig/undo/` itself. `interrupted: true` (0.24.0): a restore of it was killed half way — sending it again completes it (*An undo killed while it writes*) |
 | `new_figure` | `figure, width?, extra?` | creates a figure (`extra`: application keys) |
 | `add_panel` | `figure, panel, template?, script?, image?, place?, letter?, mesh?` | adds a drawn panel (and a producer), or an image panel; `mesh` (a project mesh file) writes the `mesh` template's producer with the file in its `inputs` |
 | `check` | `figures?, run?` | CI's verdict: fresh, reproducible, within the journal's rules; builds any figure with unconfirmed warm results first (0.22.0) |
-| `warm_start` | `figure, producers?, retry?` | 0.22.0 (Edits land warm): starts a warm worker per producer (default: every one; a worker that failed is not started again until its script or inputs change — a boot failure, `failed` or `timeout`, for an hour, or at once with `retry: true`, 0.24.1); answers `{figure, producers: {id: "starting" \| "ready" \| "not warm: …"}, refused: {id: {code, reason, retryable?}}}` (`refused`, 0.23.0; `retryable: true`, 0.24.1, on a refusal `retry` overrides); events `warm.ready {figure, producer, seconds, rss_mb}`, `warm.failed {figure, producer, reason, code, log}` or `warm.stopped {figure, producer, reason, code: "evicted"}` |
+| `warm_start` | `figure, producers?, retry?, priority?` | 0.22.0 (Edits land warm): starts a warm worker per producer (queued, two booting at a time, higher `priority` — 0–100, default 0 — first: 0.29.0, *Bounds*) (default: every one; a worker that failed is not started again until its script or inputs change — a boot failure, `failed` or `timeout`, for an hour, or at once with `retry: true`, 0.24.1); answers `{figure, producers: {id: "starting" \| "ready" \| "not warm: …"}, refused: {id: {code, reason, retryable?}}}` (`refused`, 0.23.0; `retryable: true`, 0.24.1, on a refusal `retry` overrides); events `warm.ready {figure, producer, seconds, rss_mb}`, `warm.failed {figure, producer, reason, code, log}` or `warm.stopped {figure, producer, reason, code: "evicted"}` |
 | `warm_save` | `figure, panels?` | re-saves the panels (default: the stale ones) from the live figures, starting workers as needed; answers once saved `{figure, panels: {id: {state: "warm", svg, manifest, seconds, kind, seq} \| {state: "starting" \| "fresh"} \| {state: "refused", code, reason}}, preview, confirm_after_s}` — `svg`, `manifest` and `preview` (the figure composed with them) are project-relative paths under `.idofig/warm/`, never a build's. Then each `seq` ends in exactly one of `warm.confirmed {figure, panels, seq}`, `warm.diverged {figure, producer, panels, seq, kind, reason}` or `warm.dropped {figure, panels, seq, code, reason}` (`seq`: `{panel: n}`; 0.23.0). A status panel's `warm` carries its `seq` |
 | `warm_flush` | `figures?` | builds every figure with unconfirmed warm results (answers the build report, or `{ok: true, figures: []}`) |
 | `warm_stop` | `figure?` | `{stopped: [producer ids]}` |
@@ -2072,5 +2097,8 @@ every file as the record expects — put back as it was; anything else — put b
 `undo_list` with `interrupted: true`. `restore` is idempotent over a file already at its target content (it is
 not "changed"), so sending the undo again completes it. 0.23 left only the `.claim`: the step vanished from
 `undo_list`, and `restore` answered `used` over half-restored files. A restore whose write fails puts its claim
-back; if the step was issued again meanwhile (its claim gone), the write's own error is the one raised.
+back; if the step was issued again meanwhile (its claim gone), the write's own error is the one raised. **A
+step killed between its files** (an `update_styles` or a transfer, some files written and some not) is undone
+the same way: an unwritten file still holds what the undo puts back, which is no change, so its undo restores
+the written ones (`test_a_batch_killed_between_its_files_can_still_be_undone`).
 

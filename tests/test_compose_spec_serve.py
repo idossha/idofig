@@ -209,6 +209,54 @@ def test_update_styles_refuses_whole_naming_every_part_and_writes_nothing(projec
     assert not any(r["kind"] == "styles" for r in reply["result"]["undos"])
 
 
+def test_update_styles_going_back_and_forth_issue_an_undo_per_step(project):
+    # 0.28.1 keyed a record by the hash of its files alone: a fontsize going 9, 10, 9, 10 issued byte-identical
+    # undos for steps 1 and 3, one record; undoing step 3 marked it used and step 1 was refused "used" while the
+    # file still held step 1's value. Expected values are the fontsizes each step asked for.
+    build(project)
+    srv = Server(project, out=io.StringIO())
+    a = project.panel_dir("fig-1", "a") / "style.json"
+
+    def edit(size):
+        reply, _ = _rpc(srv, "update_styles", figure="fig-1",
+                        edits=[{"panel": "a", "part": "main.xlabel", "props": {"fontsize": size}}])
+        return reply["result"]["undo"]
+
+    edit(9)
+    steps = [edit(10), edit(9), edit(10)]
+    assert steps[0] != steps[2]  # two steps, two undos, though their files are the same bytes
+    for undo, back_to in zip(reversed(steps), (9, 10, 9)):
+        reply, _ = _rpc(srv, "restore", files=undo)
+        assert "result" in reply, reply
+        assert json.loads(read(a))["parts"]["main.xlabel"] == {"fontsize": back_to}
+    reply, _ = _rpc(srv, "restore", files=steps[0])
+    assert reply["error"]["data"]["reason"] == "used"
+
+
+def test_a_batch_killed_between_its_files_can_still_be_undone(project):
+    # A hard kill between the files of a multi-file batch leaves some written, some not: an unwritten file holds
+    # what the undo puts back, which is no change (SPEC, *An undo killed while it writes*), so the undo still
+    # restores the written ones. The record and the written file are made here as `update_styles` makes them.
+    from idofig.fsutil import dump_json, sha256_bytes
+    from idofig.transfer import _issue
+
+    build(project)
+    srv = Server(project, out=io.StringIO())
+    a, b = (project.panel_dir("fig-1", p) / "style.json" for p in ("a", "b"))
+    S.update_style(b, "main.ylabel", {"fontsize": 7})
+    b_before = read(b)
+    new_a = dump_json({"schema": 2, "parts": {"main.xlabel": {"fontsize": 9}}})
+    new_b = dump_json({"schema": 2, "parts": {"main.ylabel": {"fontsize": 8}}})
+    undo = _issue(project, [{"path": "figures/fig-1/panels/a/style.json", "text": None,
+                             "expect_sha": sha256_bytes(new_a.encode())},
+                            {"path": "figures/fig-1/panels/b/style.json", "text": b_before,
+                             "expect_sha": sha256_bytes(new_b.encode())}], kind="styles", figures=["fig-1"])[1]
+    a.write_text(new_a)  # killed before b was written
+    reply, _ = _rpc(srv, "restore", files=undo)
+    assert "result" in reply, reply
+    assert not a.exists() and read(b) == b_before
+
+
 def test_update_styles_that_change_nothing_write_nothing_and_issue_no_undo(project):
     build(project)
     srv = Server(project, out=io.StringIO())
