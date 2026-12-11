@@ -696,7 +696,9 @@ A whole-series write restyles exactly the keys made from that series — whateve
 legend, a `fig.legend` over several axes) — and never a key made from anything else: a twin's series or a
 proxy handle that shares the label stays as drawn, and a renamed entry (`ax.legend([bars], ["Renamed"])`)
 follows. Lines sharing one label are one group and each its own entry's origin: a write to the group moves
-every one of their keys. The record survives a repack (`ncols`, `order`) and a legend the script builds
+every one of their keys. An entry made from several handles at once (a tuple under `HandlerTuple`) is
+made from no ONE series and follows none: its key stays as the script drew it, without a warning (measured
+on 0.26.1). The record survives a repack (`ncols`, `order`) and a legend the script builds
 again is recorded again. Where the origin is not known (a matplotlib whose legend builder differs, a legend
 built where idofig cannot see it), that legend's keys are left as the script drew them and one warning
 names the legend (`<legend>: the series its keys were made from is not known …`): never matched by text,

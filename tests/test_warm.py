@@ -492,6 +492,55 @@ def test_a_key_follows_its_series_warm_as_cold_whatever_its_entry_text_reads(pro
         c.close()
 
 
+EMPTIED_TEXTS_SCRIPT = '''
+import idofig as idf
+
+p = idf.panels("a")
+ax = p["a"].subplots()
+idf.name(ax, "main")
+ax.plot([0, 1], [0, 1], label="Foo")
+ax.set_title("T"); ax.set_xlabel("X")
+ax.legend(title="LT")
+p["a"].suptitle("S")
+idf.save(p)
+'''
+
+
+def test_a_text_emptied_by_an_override_is_still_a_part_warm_as_cold(project, monkeypatch, tmp_path):
+    '''0.26.2 (review of 0.26.1): a `text` override of "" emptied the live title, x label, legend title
+    and figure title; the next warm save asked the LIVE text whether there was a part, found none, and its
+    manifest called those overrides detached, where a cold build names the parts and applies them. The
+    SVGs were equal, so a test comparing bytes alone could not see it: this one compares the manifests.'''
+    import shutil
+
+    from idofig.project import find_project
+
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 30)
+    c, style = _warm_panel(project, EMPTIED_TEXTS_SCRIPT)
+    emptied = ("main.title", "main.xlabel", "main.legend.title", "suptitle")
+    try:
+        for part in emptied:
+            S.update_style(style, part, {"text": ""})
+        for i in range(2):
+            if i:  # the save that went wrong: the live texts are already empty
+                S.update_style(style, "main.spine.top", {"linewidth": 2})
+            reply = c.call("warm_save", figure="fig-1", panels=["a"])
+            res = reply["result"]["panels"]["a"]
+            assert res["state"] == "warm", reply
+            warm = json.loads((project.root / res["manifest"]).read_text())
+            copy = tmp_path / f"c{i}"
+            shutil.copytree(project.root, copy, ignore=shutil.ignore_patterns(".idofig"))
+            p = find_project(copy)
+            build(p, force=True)
+            cold = json.loads((p.panel_dir("fig-1", "a") / "manifest.json").read_text())
+            assert set(emptied) <= set(cold["parts"]) and not cold["style"].get("detached"), i  # what cold says
+            assert set(warm["parts"]) == set(cold["parts"]), i
+            assert warm["style"] == cold["style"], i
+            assert _warm_bytes(project, reply, "a") == (p.panel_dir("fig-1", "a") / "panel.svg").read_bytes(), i
+    finally:
+        c.close()
+
+
 IDENTITY_SCRIPT = '''
 import idofig as idf
 from matplotlib.patches import Patch

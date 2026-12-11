@@ -93,7 +93,10 @@ def script_text(text: Any) -> str:
     """The text the script gave, under an override a save set on the live figure (styling's
     ``_idofig_base``: the script's value and the value set): a part named by its text keeps the
     name a cold run gives it. Until 0.26.1 a warm save after a ``text`` override named a legend
-    entry by the new text, and the entry's own override no longer resolved."""
+    entry by the new text, and the entry's own override no longer resolved. Whether a title, an
+    axis label, a legend title or a figure text is a part at all is asked of this too (0.26.2): a
+    ``text`` override of "" emptied the live text, the next warm save found no part there, and its
+    manifest called the override detached where a cold build applies it."""
     was = text.__dict__.get("_idofig_base", {}).get("text")
     return was[0] if was and was[1] == text.get_text() else text.get_text()
 
@@ -297,7 +300,7 @@ def assign_structural(fig: Figure) -> PartTable:
     t.add("figure.background", fig.patch, "background", "semantic")
     for attr, name in (("_suptitle", "suptitle"), ("_supxlabel", "supxlabel"), ("_supylabel", "supylabel")):
         text = getattr(fig, attr, None)
-        if text is not None and text.get_text():
+        if text is not None and script_text(text):  # not the live text: see script_text
             t.add(name, text, name, "semantic")
     arrows = [0]
     for text in fig.texts:
@@ -359,7 +362,7 @@ def _name_legend(t: PartTable, legend: Legend, name: str, parent: str | None) ->
         if script_text(text):
             t.add(f"{name}.{slug(script_text(text))}", text, "legend-entry", "semantic", name)
     title = legend.get_title()
-    if title is not None and title.get_text():
+    if title is not None and script_text(title):
         t.add(f"{name}.title", title, "legend-title", "semantic", name)
 
 
@@ -380,13 +383,13 @@ def _name_axes_contents(t: PartTable, ax: Axes, p: str) -> None:
     t.add(f"{p}.background", ax.patch, "background", "semantic", p)
     for text, suffix in ((ax.title, "title"), (getattr(ax, "_left_title", None), "title-left"),
                          (getattr(ax, "_right_title", None), "title-right")):
-        if text is not None and text.get_text():
+        if text is not None and script_text(text):
             t.add(f"{p}.{suffix}", text, "title", "semantic", p)
     # A 3D axis is its own role: it draws its tick marks from its own settings, so the tick
     # properties an axis takes are refused on it (props.REFUSED_BY_ROLE).
     axis_role = "axis3d" if getattr(ax, "name", None) == "3d" else "axis"
     for axis, letter in axis_letters(ax):
-        if axis.label.get_text():
+        if script_text(axis.label):
             t.add(f"{p}.{letter}label", axis.label, f"{letter}label", "semantic", p)
         t.add(f"{p}.{letter}axis", axis, axis_role, "semantic", p, kind="axis")
     for side, spine in ax.spines.items():

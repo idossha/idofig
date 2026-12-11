@@ -4,6 +4,15 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.26.2] — unreleased
+
+### Fixed
+
+- **Emptying a title or an axis label in the editor no longer loses it from the live preview's part list.**
+  Setting the text of a title, an axis label, a legend title or a figure title to nothing in style.json
+  drew correctly, but the next live preview reported that override as detached and dropped the part from
+  its manifest, where a full build keeps it. The drawing is unchanged.
+
 ## [0.26.1] — unreleased
 
 ### Fixed
