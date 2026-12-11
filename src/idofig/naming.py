@@ -21,6 +21,7 @@ spines, axis, background              ``main.spine.left``, ``main.xaxis``,      
                                       ``main.background``
 free text                             ``main.text.<text>``                             semantic
 colorbar (``idofig.colorbar``)        ``cbar.<name>`` (its axes), ``cbar.<name>.solids`` named
+                                      ``.dividers``, ``.extend.lower``/``.upper`` (0.27)
 unlabelled artists                    ``main.line0``, ``main.patch3`` …                 positional
 an annotation's arrow (0.14.0)        ``main.text.<text>.arrow``; without words,       semantic /
                                       ``main.arrow0`` …                                positional
@@ -351,6 +352,17 @@ def assign_structural(fig: Figure) -> PartTable:
     return t
 
 
+def colorbar_extends(cbar: Any) -> list[tuple[str, Any]]:
+    """A colorbar's extend triangles as ``(lower|upper, patch)``: matplotlib makes the lower one
+    first, each only when the colorbar extends that way."""
+    try:
+        sides = [s for s, on in (("lower", cbar._extend_lower()), ("upper", cbar._extend_upper())) if on]
+    except AttributeError:  # private API moved: they keep positional names
+        return []
+    patches = list(getattr(cbar, "_extend_patches", []))
+    return list(zip(sides, patches)) if len(sides) == len(patches) else []
+
+
 def _name_legend(t: PartTable, legend: Legend, name: str, parent: str | None) -> None:
     # Its frame, entries and title are named after the legend's name, its gid included: named
     # after "legend", a figure legend "key"'s entries had a parent that is no part.
@@ -400,6 +412,13 @@ def _name_axes_contents(t: PartTable, ax: Axes, p: str) -> None:
         solids = getattr(cbar, "solids", None)
         if solids is not None:
             t.add(f"{p}.solids", solids, "colorbar-solids", "semantic", p)
+        # Its other parts by what they are (0.27.0): until then `coll0` and `patch0`, positional names
+        # a canvas listed as data and a style.json entry lost when the colorbar gained an extend.
+        dividers = getattr(cbar, "dividers", None)
+        if dividers is not None:
+            t.add(f"{p}.dividers", dividers, "colorbar-dividers", "semantic", p)
+        for side, patch in colorbar_extends(cbar):
+            t.add(f"{p}.extend.{side}", patch, "colorbar-extend", "semantic", p)
 
     # A mesh (idofig.mesh, 0.11.0) is named by what it was given or its file, never by order.
     for coll in ax.collections:
@@ -516,7 +535,9 @@ def assign_ticks(fig: Figure, t: PartTable) -> None:
     after a draw, when ticks exist."""
     for ax in all_axes(fig):
         p = t.axes_names.get(id(ax))
-        if p is None:
+        # An axes drawn with axis("off") draws no tick label and no gridline (0.27.0): listed, they
+        # were parts a canvas offered that nothing could make visible.
+        if p is None or not getattr(ax, "_axis3don", ax.axison):  # a 3D axes keeps axison False, on or off
             continue
         flat = getattr(ax, "name", None) != "3d"  # a 3D axis draws its grid in one group of its own
         for axis, letter in axis_letters(ax):

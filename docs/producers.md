@@ -90,6 +90,8 @@ graphics, so it is what makes a figure reproducible.
    width, height, name="brain")` (mm, as `axes_mm`). It is fitted with its aspect kept, embedded
    with its own pixels, and a transparent background is cropped and loses its dark fringe; the
    part is `brain.image`. Do not resample a render to fit: render it at the resolution it prints.
+   Its colours are pixels, so no colormap change reaches them: when the colormap must stay editable,
+   draw the values instead (*Build for the canvas*, rule 6).
 
    Neuroscience panels come from `idofig.neuro` (`pip install "idofig[neuro]"`), each drawn on an
    axes you made and named, its parts named by what they are:
@@ -150,6 +152,62 @@ graphics, so it is what makes a figure reproducible.
    write it to `results/` in an analysis script and let the producer only read and plot.
    Mark genuinely slow producers `"cost": "expensive"`.
 
+## Build for the canvas
+
+A canvas (SUNA's style popup, an agent's `style.json` write) refines a panel through its parts: it
+recolours a *series*, picks a *colormap* on the artist that maps the data, and moves a *named axes*
+with everything on it. What the script draws decides what can be refined; build it so. The bundled
+templates (`idofig add-panel --template bar|line|scatter|heatmap|mesh|topomap|blank`) follow every
+rule below: start from one.
+
+1. **One artist per series or group.** One call draws a whole series, with arrays; never a loop of
+   single marks (each becomes a positional `main.patch7` that no one can recolour as a whole).
+
+   ```python
+   ax.bar(groups, means, color="#0072B2", label="control")     # not: for g, m in …: ax.bar(g, m)
+   ax.scatter(x, y, s=8, color="#D55E00", label="treated")      # one PathCollection, not 68 scatters
+   ax.broken_barh(spans, (y0, h), color="#999999", label="N2") # one collection per sleep stage
+   ```
+
+2. **A colour is one value per artist, or data through `cmap` + `norm`.** Never per-mark RGBA arrays,
+   never `imshow` of colours you mapped yourself:
+
+   ```python
+   ax.scatter(x, y, c=values, cmap="viridis", norm=Normalize(0, 1), label="trials")
+   im = ax.imshow(field, cmap="magma", vmin=0, vmax=3, label="field")   # not imshow(cmap(field))
+   ```
+
+3. **A colorbar comes from the drawn mappable**, so a colormap change reaches both:
+   `idf.colorbar(im, name="field", ax=ax)` — never `fig.colorbar(ScalarMappable(norm, cmap))`.
+
+4. **A legend comes from labelled series**: `label=` on each artist and `ax.legend()` with no handles.
+   No proxy `Patch`/`Line2D`, no handle tuples (`HandlerTuple`): such a key follows no series, so a
+   recolour leaves it behind. One artist per group (rule 1) is what makes one key per group.
+
+5. **What moves together lives on one named axes.** A hand-drawn key, a scale bar or a schematic gets
+   its own axes, so it moves, scales and hides as one part:
+
+   ```python
+   key = idf.name(idf.axes_mm(fig, 60, 4, 18, 10), "key")
+   key.axis("off")
+   ```
+
+6. **A colour-mapped surface that must stay editable is drawn from its values**: `neuro.surface` or
+   `idf.mesh(..., scalars=, cmap=)` keeps the colormap a part's property, and its colorbar
+   (`idf.colorbar(<that part>)`) follows it. `idf.image` places a render made elsewhere with its own
+   pixels: right for a photograph, a micrograph or a render whose colours are settled, and then it has
+   no colorbar of its own to keep in step — its colours cannot follow a colormap change.
+
+7. **Never draw a panel letter.** Letters are figure.json's (`letter`, `letters`, `letter_offset_mm`),
+   drawn when the figure is composed.
+
+8. **After the first build, read the editability advisory** (`idofig status` sums it per panel;
+   `idofig check` lists each finding with its fix; an app shows the status's `advisory`) **and fix it
+   in the script before refining.** It reads the manifest and finds only what the manifest states
+   exactly: data named by drawing order, one collection carrying per-mark colours, a colorbar following
+   nothing, legend keys from proxies, an RGB picture beside a colorbar (SPEC.md, *Checks*). It is
+   advisory: a build and `check` still pass.
+
 ## Verify
 
 ```sh
@@ -186,7 +244,7 @@ a plain file, not as a change to the script. Build it so:
    (a group of axes shares a dotted prefix: `row1.brain.view0` … `view3`, so `row1.brain.*`
    addresses them all), `label=` on every series, `gid=` on free text and anything else, and
    `idf.colorbar(..., name=)`. Unnamed parts get positional names that break when the drawing
-   changes.
+   changes. How to draw so each of these is one refinable part: *Build for the canvas*.
 4. **Prefer `layout="constrained"`** (the default) when the spacing between axes should stay
    adjustable: style.json `layout` spaces it in mm. Use `layout=None` with `idf.axes_mm` when
    the geometry must be exact (image montages, aligned rows); those axes are still movable

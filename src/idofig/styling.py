@@ -21,6 +21,7 @@ import matplotlib
 import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.collections import PathCollection
+from matplotlib.container import Container
 from matplotlib.colors import to_hex, to_rgba
 from matplotlib.legend import Legend
 from matplotlib.offsetbox import DrawingArea
@@ -28,7 +29,7 @@ from matplotlib.text import Annotation
 from matplotlib.transforms import Bbox, ScaledTranslation
 
 from . import props as P
-from .naming import AUTO, PartTable, _container_members, all_axes, axis_letters, host_axes, kind_of
+from .naming import AUTO, PartTable, _container_members, all_axes, axis_letters, colorbar_extends, host_axes, kind_of
 from .units import MM_PER_IN
 
 
@@ -75,6 +76,12 @@ def _hex(c: Any) -> str | None:
     except (ValueError, TypeError):
         return None
     return "none" if rgba[3] == 0 else to_hex(rgba, keep_alpha=False)
+
+
+def mapped_image(artist: Any) -> bool:
+    """Whether an image maps values through its colormap: a 2-D array does, RGB(A) pixels do not."""
+    a = artist.get_array()
+    return a is not None and np.ndim(a) == 2
 
 
 def _shared_color(colors: Any) -> str | None:
@@ -155,9 +162,13 @@ def _get_props(artist: Any, kind: str) -> dict:
                 out["vmin"], out["vmax"] = _num(vmin, 6), _num(vmax, 6)
             return out
         if kind == "image":
-            vmin, vmax = artist.get_clim()
-            return {"alpha": _alpha(artist), "visible": artist.get_visible(), "cmap": artist.get_cmap().name,
-                    "vmin": _num(vmin, 6), "vmax": _num(vmax, 6)}
+            out = {"alpha": _alpha(artist), "visible": artist.get_visible()}
+            # An RGB(A) picture maps nothing (0.27.0): until then it recorded matplotlib's default
+            # "viridis", so a canvas listed a brain render under Colormaps and a pick changed nothing.
+            if mapped_image(artist):
+                vmin, vmax = artist.get_clim()
+                out |= {"cmap": artist.get_cmap().name, "vmin": _num(vmin, 6), "vmax": _num(vmax, 6)}
+            return out
         if kind == "axes":
             return {"facecolor": _hex(artist.get_facecolor()), "visible": artist.get_visible(), **_offsets(artist),
                     **_transform(artist), **(_view(artist) if getattr(artist, "name", None) == "3d" else {})}
@@ -459,6 +470,25 @@ def record_legend_origins() -> None:
     Legend._init_legend_box = recording
 
 
+def legend_origins(legend: Any) -> list | None:
+    """The handle each entry of ``legend`` was made from, in its texts' order, or None when any is
+    unknown (``record_legend_origins`` recorded nothing for this matplotlib or this legend)."""
+    try:
+        entries = [e for column in legend._legend_handle_box.get_children() for e in column.get_children()]
+    except AttributeError:
+        return None
+    if len(entries) != len(legend.get_texts()) or any("_idofig_origin" not in vars(e) for e in entries):
+        return None
+    return [e._idofig_origin for e in entries]
+
+
+def is_drawn_handle(handle: Any, table: PartTable) -> bool:
+    """Whether a legend handle is a part the panel draws (a container: any of its members); a tuple
+    of handles (``HandlerTuple``) or a proxy artist added to no axes is not."""
+    members = _container_members(handle) if isinstance(handle, Container) else [handle]
+    return any(table.claimed(m) for m in members)
+
+
 def _series(artist: Any) -> tuple[list, list]:
     """The artists one series is, and what a legend entry made from it can have been made from. A
     bar, errorbar or stem series is its container (matplotlib labels the container and makes every
@@ -539,19 +569,26 @@ def _follow_colorbars(table: PartTable) -> None:
         if part.role != "colorbar-solids" or part.parent not in table.parts:
             continue
         cbar = getattr(table.parts[part.parent].artists[0], "_colorbar", None)
-        live, old = getattr(cbar, "solids", None), part.artists[0]
-        if live is None or live is old:
-            continue
-        table.by_artist.pop(id(old), None)
-        table.by_artist[id(live)] = name
-        part.artists[0] = live
-        live.set_gid(old.get_gid())
-        for attr in (AUTO, "_idofig_base", "_idofig_set"):
-            if attr in old.__dict__:
-                live.__dict__[attr] = old.__dict__[attr]
-        for key, value in live.__dict__.get("_idofig_set", {}).items():
-            if key not in _SOLIDS_AGAIN_SKIP:
-                _set(live, "collection", key, value)
+        # Its extend triangles are made anew with its solids (0.27.0, now that they are parts by name).
+        drawn = [(name, getattr(cbar, "solids", None), "collection")]
+        drawn += [(f"{part.parent}.extend.{side}", patch, "patch") for side, patch in colorbar_extends(cbar)]
+        for pname, live, kind in drawn:
+            if pname not in table.parts:
+                continue
+            q = table.parts[pname]
+            old = q.artists[0]
+            if live is None or live is old:
+                continue
+            table.by_artist.pop(id(old), None)
+            table.by_artist[id(live)] = pname
+            q.artists[0] = live
+            live.set_gid(old.get_gid())
+            for attr in (AUTO, "_idofig_base", "_idofig_set"):
+                if attr in old.__dict__:
+                    live.__dict__[attr] = old.__dict__[attr]
+            for key, value in live.__dict__.get("_idofig_set", {}).items():
+                if key not in _SOLIDS_AGAIN_SKIP:
+                    _set(live, kind, key, value)
 
 
 def _targets(table: PartTable, pattern: str) -> tuple[list[str], bool]:

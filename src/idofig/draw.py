@@ -667,6 +667,7 @@ def _save_one(ctx: Context, pid: str, fig, report: SaveReport) -> tuple[str, str
         build = marks.build_steps(fig, table, parts)
 
     warnings = list(table.warnings) + layout_warnings + limit_warnings + follow_warnings + _check_fonts(table)
+    warnings += _renamed_colorbar_parts(table, sreport.detached)
     warnings += [f"{table.axes_names.get(id(ax), 'an axes')}: w_mm × h_mm {asked[0]:.2f} × {asked[1]:.2f} drawn "
                  f"{got[0]:.2f} × {got[1]:.2f} mm: its aspect is fixed (an image, an equal aspect, polar or 3D), so "
                  "it fits inside the size asked, from its top-left corner" for ax, asked, got in fitted]
@@ -762,12 +763,31 @@ def _trim(parts: dict, axes: dict, width_pt: float, height_pt: float, margin_pt:
     return {"x_pt": x0, "y_pt": y0, "w_pt": r(x1 - x0), "h_pt": r(y1 - y0)}
 
 
+def _renamed_colorbar_parts(table, detached: list[str]) -> list[str]:
+    """A detached entry that named a colorbar's dividers or extend triangles by their positional
+    names before 0.27.0, with the name that part has now. The entry is never rewritten: it stays
+    detached until the author renames it."""
+    from .naming import colorbar_extends
+
+    now = {}
+    for name, part in table.parts.items():
+        cbar = getattr(part.artists[0], "_colorbar", None) if part.role == "colorbar" and not part.group else None
+        if cbar is None:
+            continue
+        if f"{name}.dividers" in table.parts:
+            now[f"{name}.coll0"] = f"{name}.dividers"
+        now |= {f"{name}.patch{i}": f"{name}.extend.{side}" for i, (side, _) in enumerate(colorbar_extends(cbar))}
+    return [f"style.json entry {old!r} names a part renamed in idofig 0.27.0; it is {now[old]!r} now: rename the entry"
+            for old in detached if old in now]
+
+
 def _measure(fig, table, sreport, height_pt: float, mats: dict, hosts: dict,
              script_lims: dict) -> tuple[dict, dict, dict]:
     """The manifest's parts and axes, measured on the figure the save just wrote (its offsets
     still applied), and the roles the SVG marks. A part drawn in a scaled or rotated axes is
     boxed around its turned box (``mats``, from ``styling.axes_transforms``), and records the
     scale it prints at (``effective_scale``), which the size and stroke checks multiply by."""
+    import matplotlib
     import numpy as np
 
     from . import props as P
@@ -825,6 +845,18 @@ def _measure(fig, table, sreport, height_pt: float, mats: dict, hosts: dict,
                 drawn = [w for w in np.atleast_1d(artist.get_linewidth()) if 0 < w < math.inf]  # NaN is neither
                 if drawn:
                     entry["thinnest_pt"] = round(float(min(drawn)), 3)
+            cmap = entry["props"].get("cmap")
+            if isinstance(cmap, str) and cmap not in matplotlib.colormaps:
+                # A colormap the script made and never registered (0.27.0): its colours as drawn, sampled as
+                # the `colormaps` query samples a registered one, so a canvas draws the map, not a name.
+                from matplotlib.colors import to_hex
+
+                from .colormaps import STOPS
+                entry["cmap_stops"] = [to_hex(artist.get_cmap()(i / (STOPS - 1))) for i in range(STOPS)]
+            if part.role == "colorbar" and getattr(artist, "_colorbar", None) is not None:
+                # The drawn part it takes its colours from (0.27.0); null: a ScalarMappable drawn nowhere,
+                # which no colormap change in this panel reaches.
+                entry["follows"] = table.by_artist.get(id(artist._colorbar.mappable))
             if part.role in {"background", "legend-frame"}:
                 roles[n] = part.role
             if part.series:
@@ -835,10 +867,14 @@ def _measure(fig, table, sreport, height_pt: float, mats: dict, hosts: dict,
             # The script's own entries, in its order, with its labels (0.24.0): what `order` indexes, so a
             # GUI reorders by label and sees that the script added or removed one since `order` was written.
             entries = []
-            for text in part.artists[0].get_texts():
+            origins = styling.legend_origins(part.artists[0])
+            for k, text in enumerate(part.artists[0].get_texts()):
                 en = table.by_artist.get(id(text))
                 label = sreport.base.get(en, {}).get("text", text.get_text()) if en else text.get_text()
-                entries.append({"label": label, **({"part": en} if en else {})})
+                # Made from a handle that is no drawn part (0.27.0): a proxy, or a tuple of handles; its
+                # key follows no series a canvas restyles. Absent when its origin is unknown.
+                proxy = origins is not None and not styling.is_drawn_handle(origins[k], table)
+                entries.append({"label": label, **({"part": en} if en else {}), **({"proxy": True} if proxy else {})})
             entry["script"] = {"entries": entries}
         parts[n] = entry
 

@@ -1458,8 +1458,10 @@ def test_parts_that_are_never_drawn_have_no_box_and_no_ink_finding(project):
     assert _ink(project) == []
     parts, root = _manifest(project)["parts"], _panel_svg(project)
     ids = {el.get("id") for el in root.iter()}
-    never = ["off.xlabel", "off.xtick.*", "off.spine.left", "hid.ylabel", "hid.xtick.*", "main.legend",
+    never = ["off.xlabel", "off.spine.left", "hid.ylabel", "hid.xtick.*", "main.legend",
              "main.legend.control"]
+    # An axis("off") axes lists no tick label at all (0.27.0): nothing could make one visible.
+    assert not [n for n in parts if n.startswith(("off.xtick", "off.ytick"))]
     for name in never:
         assert parts[name]["bbox"] is None, name
         assert parts[name].get("group") or name not in ids, f"{name} is not in the SVG"

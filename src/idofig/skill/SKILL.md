@@ -9,7 +9,7 @@ description: >-
   layout, move a panel letter, nudge a label or legend, restyle part of a plot,
   draw a brain, scalp or slice panel, check a figure against a journal, or works
   in a folder with figures/*/figure.json or suna.json — including inside a SUNA
-  project.
+  project. Before writing a producer, read producers.md "Build for the canvas".
 ---
 
 <!-- idofig:managed-skill — written by `idofig skill install`; replace this file with your own to opt out of updates -->
@@ -24,6 +24,8 @@ matches that version. This skill only says where they are.
 2. Run `idofig docs`: it prints that version and where its docs are. Read **`agents.md`**
    first (which file holds each adjustment, the rules, the neuroscience helpers, the loop),
    then `producers.md` for writing producers and `SPEC.md` for the exact contract.
+   **Before writing or changing a producer, read `producers.md` *Build for the canvas*;**
+   after its first build, fix what `idofig check` lists as `editability:` in the script.
 3. In a SUNA project also read SUNA's `FIGURES.md` (the `suna` skill says where).
 4. Work through the loop in `agents.md`: `idofig parts` → edit the right file →
    `idofig build` → look at `figure.svg` → `idofig check`.

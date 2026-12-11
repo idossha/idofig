@@ -39,6 +39,7 @@ from . import journals as J
 from . import pieces as PC
 from . import spec as S
 from ._version import __version__
+from .advise import editability
 from .compose import compose
 from .errors import IdofigError
 from .fsutil import dump_json, read_json, rel, sha256_file, sha256_json, write_atomic, write_json
@@ -85,7 +86,11 @@ LOCK_SCHEMA = 1
 # 15, 0.26.1: a legend key follows the series it was made from, never one sharing its label: a twin's or a
 # proxy's key that shared the label is no longer restyled, and a renamed entry's now is. A panel with a
 # whole-series override is drawn otherwise with no input changed; a panel with none is not.
-RENDER = 15
+# 16, 0.27.0: a colorbar's dividers and extend triangles are `<cbar>.dividers` and `<cbar>.extend.lower/upper`
+# (their groups' ids in panel.svg change), an RGB(A) image records no colormap, an axes drawn with axis("off")
+# lists no tick label or gridline, and the manifest records a colorbar's `follows`, a legend entry's `proxy` and
+# an unregistered colormap's `cmap_stops`: every panel's manifest changes with no input changed.
+RENDER = 16
 
 
 def drawn_under(manifest: dict) -> int:
@@ -235,6 +240,8 @@ class PanelStatus:
     detached_styles: list[str] = field(default_factory=list)
     invalid_styles: list[dict] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # What a canvas cannot refine by name, read from the manifest (0.27.0, advise.py): {code, part, text}
+    advisory: list[dict] = field(default_factory=list)
     error: str | None = None
 
     def to_json(self) -> dict:
@@ -447,6 +454,8 @@ def figure_status(project: Project, fid: str) -> FigureStatus:
             ps.detached_styles = list(man.get("style", {}).get("detached", []))
             ps.invalid_styles = list(man.get("style", {}).get("invalid", []))
             ps.warnings = list(man.get("warnings", []))
+            if drawn_under(man) == RENDER:  # advice on what this idofig drew; an older drawing is stale
+                ps.advisory = editability(man)
         except (FileNotFoundError, ValueError):
             pass
         if render_note:
@@ -967,6 +976,8 @@ def check(project: Project, figure_ids: list[str] | None = None, *, run: bool = 
                 rep.warnings.append(f"{fid}/{p.id}: ignored {inv['part']}.{inv['prop']}: {inv['reason']}")
             for w in p.warnings:
                 rep.warnings.append(f"{fid}/{p.id}: {w}")
+            for a in p.advisory:  # advisory: a warning, never an error (docs/producers.md, *Build for the canvas*)
+                rep.warnings.append(f"{fid}/{p.id}: editability: {a['text']}")
         if st.figure_svg != "fresh":
             rep.errors.append(f"{fid}: figure.svg is {st.figure_svg}; run `idofig build {fid}`")
         for d in st.detached_annotations:

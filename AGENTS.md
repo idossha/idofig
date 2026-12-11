@@ -69,6 +69,7 @@ All under `src/idofig/`.
 | `pieces.py` | a piece (0.17.0): what belongs to a part (one owner each, read from the drawing first, 0.21.0), the box a piece covers, the parts `explode` cuts, and the `<use>` of each part's group a piece draws (0.19.0; ancestors carried whole and once, 0.21.0) or a rectangle-cut copy — derived from a manifest and the drawing, stdlib only |
 | `images.py` | the natural size of an image panel's file, read from its header (no imaging library) |
 | `build.py` | producers, staging, lock, status, check, compliance |
+| `advise.py` | the editability advisory (0.27.0): what a canvas cannot refine by name, read from a manifest (stdlib); `status` carries it per panel, `check` warns |
 | `transfer.py` | a panel moved or copied to another figure or duplicated (0.16.0; a piece takes its source along, hidden, 0.17.0): what travels, what is refused, all-or-nothing `commit`, `restore_files` (one undo step across figures) |
 | `spec.py` | figure.json (schema 2–6: the highest its keys need, `figure_schema`) / style.json schemas and edit operations |
 | `project.py` | where a project is, where its figures live, and which journal it is written for |

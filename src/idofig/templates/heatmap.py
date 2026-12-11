@@ -15,7 +15,7 @@ idf.name(ax, "main")
 
 rng = np.random.default_rng(0)  # fixed seed: the panel must rebuild identically
 data = rng.normal(size=(8, 12)).cumsum(axis=1)
-image = ax.imshow(data, aspect="auto", cmap="viridis", interpolation="nearest")
+image = ax.imshow(data, aspect="auto", cmap="viridis", interpolation="nearest", label="value")
 ax.set_xlabel("time bin")
 ax.set_ylabel("channel")
 idf.colorbar(image, name="value", ax=ax, label="value (a.u.)")

@@ -7,6 +7,10 @@ so what an agent reads always matches the idofig a project runs. The contract it
 `SPEC.md` (file formats, edit ops, properties, checks); recipes are `producers.md`. In a SUNA
 project also read SUNA's `FIGURES.md` (the `suna` skill says where).
 
+**Before writing or changing a producer, read `producers.md` *Build for the canvas*** — how to draw so
+every series, colormap and key is one part a canvas or a `style.json` write can refine — and after its
+first build fix what the editability advisory (`idofig check`) finds, in the script, before refining.
+
 ## The model — one place for every adjustment
 
 | to change | edit | unit | cost |
@@ -56,8 +60,9 @@ axes (`idf.name`, dotted prefixes for groups: `row1.brain.view0…3`), every ser
 every free text (`gid=`), every inset axes (`idf.name(ins, "zoom")`) and any arrow that should keep its
 name (`arrowprops={"gid": …}`; unnamed, an `ax.annotate` arrow is `main.text.<text>.arrow` or the
 positional `main.arrow0`, and a line or arrow on the figure `line0`/`patch0`, ≥ 0.14); `layout="constrained"` when spacing should stay adjustable,
-`layout=None` + `idf.axes_mm` when geometry must be exact; geometry in named constants.
-Refinement ladder — first rung that works: style.json restyle/nudge → `layout` spacing →
+`layout=None` + `idf.axes_mm` when geometry must be exact; geometry in named constants; one
+artist per series, colours through `cmap`, colorbars and legends from what is drawn
+(`producers.md` *Build for the canvas*). Refinement ladder — first rung that works: style.json restyle/nudge → `layout` spacing →
 `trim` → axes/group move → figure.json placement → split into panels → (optional, settled
 only) bake into the script's constants and delete the entries. Full guide: `producers.md`.
 
@@ -93,9 +98,9 @@ list is reported invalid at the build and not applied. Recolour a series on its 
 a hist's `main.bars0`), never bar by bar: ≥ 0.26 only a whole-series write moves its legend key, and
 ≥ 0.26.1 exactly the key made from that series (a twin's or a proxy's key sharing the label stays; a renamed
 entry follows; a legend whose origins are unknown stays as drawn, with a manifest warning). A colorbar
-made from the image or collection (`idf.colorbar(im, …)`) follows that one's `cmap`, `vmin` and `vmax` (≥ 0.26): write the
-image's alone; a `cmap` on `<cbar>.solids` overrules it on the colorbar, and a colorbar of a separate
-`ScalarMappable` needs its own. Authors choose the figure's content and presentation;
+made from the image or collection follows that one's `cmap`, `vmin` and `vmax` (≥ 0.26; its manifest
+entry's `follows` names it, ≥ 0.27): write the image's alone; a `cmap` on `<cbar>.solids` overrules it on
+the colorbar. Authors choose the figure's content and presentation;
 use the same operations for canvas and AI edits so both rebuild from the same source files.
 
 `idofig parts <fig> <panel>` names what you can address → edit the right file (table) →

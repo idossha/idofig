@@ -86,3 +86,11 @@ def test_docs_and_skill_import_nothing_heavy():
              "print(sorted(m for m in ('matplotlib', 'numpy', 'mne', 'nibabel') if m in sys.modules))\n")
     out = subprocess.run([sys.executable, "-c", probe], check=True, capture_output=True, text=True).stdout
     assert out.splitlines()[0].endswith("SPEC.md") and out.splitlines()[-1] == "[]"
+
+
+def test_producers_teach_building_for_the_canvas_and_agents_and_the_skill_send_there_first():
+    # 0.27.0: the one place the construction rules live (docs/producers.md); agents.md and the skill point to it.
+    docs = guide.doc_paths()
+    assert "\n## Build for the canvas\n" in docs["producers"].read_text()
+    assert "*Build for the canvas*" in docs["agents"].read_text()
+    assert "Build for the canvas" in guide.skill_text()

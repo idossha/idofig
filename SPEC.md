@@ -1058,7 +1058,7 @@ one, like any part that is not drawn, has no id in the SVG.
 ## manifest.json — schema 1
 
 `{schema, figure, panel, render, size{w_pt,h_pt,w_mm,h_mm}, trim?{x_pt,y_pt,w_pt,h_pt}, parts{name: {kind, role,
-stability, parent?, group?, members?, bbox, drawn?, props?, thinnest_pt?, effective_scale?, base?, data?, series?, mesh?, vertex_count?, vertices?}},
+stability, parent?, group?, members?, bbox, drawn?, props?, thinnest_pt?, effective_scale?, base?, data?, series?, mesh?, vertex_count?, vertices?, follows?, cmap_stops?}},
 axes{name: {bbox, frame?, matrix?, xscale, yscale, xlim, ylim, anchors?, categories?, script}}, grid, build[{stage, parts, entrance}],
 style{applied, detached, invalid}, warnings}` (a legend part also carries `script`; `grid` and both `script`s
 0.24.0, render 13) — `render` is the `build.RENDER` of
@@ -1091,7 +1091,9 @@ collection's box to the axes' edge.
 all of them except a legend's `loc`, a patch's `color`, and a collection's `color`, its `size` unless its marks share one, and its `cmap`, `vmin` and `vmax` unless it
 maps values to colours — less technically unsupported setters (3D axis tick-mark settings). An
 editor cannot tell an override of one of those it does not read back from the script's
-value. A colour is `#rrggbb`, or `none` when nothing is drawn in it (a bar's or a pcolor's
+value. An image's `cmap`, `vmin` and `vmax` are read only when it maps values (a 2-D array): an RGB(A)
+picture has none (0.27.0; until then every one recorded matplotlib's default `viridis`, and an editor
+offered a colormap that changed nothing). A colour is `#rrggbb`, or `none` when nothing is drawn in it (a bar's or a pcolor's
 default edge, open markers); a collection's is `none` when it draws none, and `null` when its
 marks differ, and its edge is `face` when each mark's edge is drawn in its own face colour
 (`edgecolors="face"`, a scatter's default) and so merges into its fill. A scatter's '+', 'x',
@@ -1106,6 +1108,21 @@ pass (at `savefig.dpi`) left them. `base` holds the
 values the script drew before the overrides, for the properties overridden and read back
 (for an offset, 0; for `scale` 1 and `rotate` 0); a script that saves twice keeps its own values there, unless it set a
 value again between the saves.
+
+**What a canvas needs to refine colours (0.27.0, render 16).** A colorbar's axes part (role
+`colorbar`) has `follows`: the part it takes its colours from (`main.series.field`), or `null` when it
+was made from a `ScalarMappable` drawn nowhere — no colormap change in the panel reaches that one. A
+part whose `cmap` matplotlib's registry does not have (a colormap the script made, `from_list`) has
+`cmap_stops`: 16 `#rrggbb` stops sampled at i / 15, as the `colormaps` query gives a registered one,
+so an editor can draw the map the script made. A legend's `script.entries` mark an entry `proxy: true`
+when the handle it was made from is no part the panel draws (a proxy artist, a tuple of handles for
+`HandlerTuple`); absent when its origin is unknown. An axes drawn with `axis("off")` lists no tick label
+and no gridline (they are never drawn). A colorbar's dividers are `<cbar>.dividers` (role
+`colorbar-dividers`) and its extend triangles `<cbar>.extend.lower` / `.upper` (role `colorbar-extend`),
+named when they are redrawn too; until 0.27.0 they were the positional `<cbar>.coll0` and `<cbar>.patch0`,
+`patch1`. A style.json entry on an old name is detached like any other, never moved, and the manifest's
+`warnings` name the part it is now (`style.json entry 'cbar.v.patch0' names a part renamed in idofig
+0.27.0; it is 'cbar.v.extend.lower' now: rename the entry`). The editability advisory reads these (*Checks*).
 
 **A scaled or rotated axes (0.7.0).** An axes' `props` carry its `scale` and `rotate`. Every
 part drawn in an axes that is scaled or turned (the axes itself, its twins' parts, an inset's) has
@@ -1868,6 +1885,26 @@ they are clipped to their axes, and matplotlib reports their box unclipped (a co
 idofig measures is clipped; one matplotlib gives is not). Letters are not
 checked against `maxFontPt`: no preset states a panel-label size, and labels are set larger
 than the text they label; a journal that states no floor is silent about letters (D4).
+
+### The editability advisory (0.27.0)
+
+What a canvas cannot refine by name, read from a panel's manifest alone (`advise.editability`, stdlib),
+for a manifest drawn under the current render. Advisory: never an error, never a failed build. `status`
+returns it per panel as `advisory: [{code, part, text}]` (so the server's `status` and `figure` answers
+carry it; `idofig status` prints one summary line a panel); `check` reports each as a warning,
+`<figure>/<panel>: editability: <text>`. `part` is a part (or, for `positional-marks`, the axes) an editor
+selects; `text` ends with the fix in the producer (docs/producers.md, *Build for the canvas*).
+
+| code | found when | text (example) |
+|---|---|---|
+| `positional-marks` | drawn line, patch, collection or image parts whose role is their kind and whose name is positional, one finding per axes and kind | `5 patches in bars named by drawing order (bars.patch0 … bars.patch4): draw each series as one artist with label= (or gid=), never one mark at a time` |
+| `per-mark-colours` | a drawn collection (not a mesh or a colorbar's) whose `facecolor` or `edgecolor` is null (one per mark) and that has no `cmap` | `dots.series.trials gives each mark its own colour, so no colour of it can be changed: …` |
+| `colorbar-follows-nothing` | a colorbar whose `follows` is null | `cbar.trials is made from a ScalarMappable, so a colormap change to the data never reaches it: …` |
+| `legend-proxies` | a legend with `script.entries` marked `proxy` | `bars.legend: keys made from a proxy or a handle tuple (stage) follow no series a restyle reaches: …` |
+| `picture-with-colorbar` | a drawn image with no `cmap` (RGB(A) pixels) in a panel that has a colorbar | `render.series.brain is a picture (RGB pixels) beside cbar.trials: its colours cannot follow a colormap change; …` |
+
+Only what the manifest states exactly is found: a legend made from one of several series, or a key
+drawn by hand on a data axes, looks like a good construction there and is left to the guide.
 
 ## The server (`idofig serve`)
 

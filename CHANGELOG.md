@@ -4,6 +4,46 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.27.0] — unreleased
+
+### Added
+
+- **`idofig check` and `idofig status` now say what in a panel an editor cannot refine, and how to fix
+  it in the script.** The editability advisory reads each panel's manifest and reports data drawn one
+  mark at a time (named by drawing order), a collection that carries one colour per mark, a colorbar made
+  from a `ScalarMappable` that no colormap change reaches, legend keys made from proxies or handle
+  tuples, and an RGB picture beside a colorbar. Each finding names the part and gives a one-line fix.
+  It is advisory: builds and `check` still pass. `idofig status` prints one summary line per panel,
+  `idofig check` one warning per finding, and the server's `status` and `figure` answers carry each
+  panel's `advisory`. See docs/producers.md, *Build for the canvas*, the new guide to drawing a figure
+  so every series, colormap and key is one part an editor can refine; the bundled templates follow it.
+- **A colormap your script defines is drawn by an editor.** A part drawn in a colormap matplotlib's
+  registry does not have (one made with `LinearSegmentedColormap.from_list`, say) now carries its 16
+  colours in the manifest (`cmap_stops`), so SUNA's style popup shows its gradient instead of a name.
+- **The manifest says which part a colorbar follows** (`follows`, `null` for a `ScalarMappable`) and
+  which legend keys were made from proxies (`proxy`).
+
+### Changed
+
+- **A colorbar's dividers and extend triangles have names:** `<cbar>.dividers`, `<cbar>.extend.lower`
+  and `<cbar>.extend.upper`, where they were `<cbar>.coll0`, `<cbar>.patch0` and `<cbar>.patch1`.
+  **If a figure's style.json restyles one of those by its old name, that entry is now reported as
+  detached** (in `idofig status`, `check` and the editor) **and is no longer applied; nothing is deleted**,
+  and the panel's warnings name the new part: rename the entry to apply it again.
+- **Every panel is redrawn once.** The render number is 16: panels built by an older idofig read stale
+  (`drawn by idofig 0.26.x; idofig 0.27.0 may draw it differently`) until rebuilt. A drawing changes
+  only where a colorbar has dividers or extends (their ids in panel.svg); every manifest changes.
+- **The heatmap template labels its image** (`main.series.value`, was the positional `main.image0`).
+
+### Fixed
+
+- **A brain render or any RGB picture is no longer listed as colour-mapped.** Every image recorded
+  matplotlib's default colormap, so an editor offered a colormap for a picture and a pick changed
+  nothing. Only an image drawn from values records `cmap`, `vmin` and `vmax` now.
+- **An axes turned off with `axis("off")` no longer lists tick labels and gridlines** that are never
+  drawn, so an editor no longer offers parts nothing can make visible. A style.json entry on one of
+  them is reported detached.
+
 ## [0.26.3] — unreleased
 
 ### Fixed

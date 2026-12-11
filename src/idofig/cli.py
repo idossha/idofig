@@ -89,6 +89,10 @@ def cmd_status(args) -> int:
                 print(f"      ! ignored {inv['part']}.{inv['prop']}: {inv['reason']}")
             for w in p.warnings:  # e.g. a producer's own idofig that cannot read this figure.json
                 print(f"      ! {w}")
+            if p.advisory:
+                codes = sorted({a["code"] for a in p.advisory})
+                print(f"      editability: {len(p.advisory)} advisory finding(s) ({', '.join(codes)}): "
+                      f"`idofig check` lists each with its fix")
         for d in s.detached_annotations:
             print(f"  ! annotation {d['id']}: {d['reason']}")
         for w in s.warnings:
