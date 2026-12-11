@@ -86,10 +86,11 @@ def mapped_image(artist: Any) -> bool:
 
 def _shared_color(colors: Any) -> str | None:
     """A collection's colour: ``none`` when it draws none, its one colour, or None when its
-    marks have several."""
+    marks have several. Rows all alike are one colour (0.28.1: a violinplot's extrema lines, one row per
+    violin in one colour, read as per-mark colours, and the advisory asked for a fix already made)."""
     if len(colors) == 0 or not colors[:, 3].any():
         return "none"
-    return _hex(colors[0]) if len(colors) == 1 else None
+    return _hex(colors[0]) if (colors == colors[0]).all() else None
 
 
 def _offsets(artist: Any) -> dict:
@@ -615,6 +616,9 @@ def _set_key(handle: Any, wanted: dict) -> None:
 # The colorbar's own overrides set again on solids drawn anew: all but its range, which is the
 # mappable's norm (shared), and set on new solids it makes matplotlib draw them anew once more.
 _SOLIDS_AGAIN_SKIP = {"vmin", "vmax"}
+# What a colorbar makes anew with its solids; each keeps its own overrides to be set again (0.28.1: an extend
+# triangle's were never recorded, so a cmap override drew it in the new colormap while the manifest said applied).
+_DRAWN_ANEW = {"colorbar-solids", "colorbar-extend"}
 
 
 def _follow_colorbars(table: PartTable) -> None:
@@ -746,7 +750,7 @@ def apply(table: PartTable, style: dict, report: StyleReport, *, final: bool) ->
                             report.invalid.append(entry)
                         continue
                     _set(artist, kind, key, value)
-                    if part.role == "colorbar-solids":  # set again if the colorbar draws new solids
+                    if part.role in _DRAWN_ANEW:  # set again if the colorbar draws new solids
                         artist.__dict__.setdefault("_idofig_set", {})[key] = value
                 after = get_props(artist, kind) if good else {}
                 for key in good:

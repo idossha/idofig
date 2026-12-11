@@ -4,6 +4,38 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.28.1] — unreleased
+
+### Fixed
+
+- **A colour set on a colorbar's extend triangle now stays when the image's colormap changes.**
+  Before, the triangle took the new colormap's end colour, while `idofig status` still listed the
+  override as applied. This is fixed in a build and in an editor's live preview alike.
+- **A histogram drawn with `label=` is one series.** `ax.hist(x, label="control")` is now the part
+  `main.series.control` and holds all its bars. Before, that name held only the first bar, the other
+  bars were named by drawing order, and the editability advisory asked for a `label=` the script
+  already had. **A style.json entry on the old `main.bars0` of a labelled histogram is now reported as
+  detached and names the new part; nothing is deleted.** An entry on `main.series.control` now restyles
+  every bar, where it restyled only the first. Unlabelled bar containers keep their names.
+- **An editor draws a script's colormap as the script drew it.** A colormap the script registered,
+  or one it named like a matplotlib colormap (`from_list("viridis", …)`), now carries its colours in the
+  manifest too. Before, an editor showed nothing for the first and matplotlib's colours for the second.
+  A translucent colormap's colours keep their alpha.
+- **The editability advisory gives advice that can be followed.** A boxplot or violinplot is one
+  finding per axes, and the fix it names (a gid on each artist, restyled together by a pattern) clears
+  it. An unlabelled errorbar is one finding, not two. A violinplot's lines, all drawn in one colour,
+  are no longer reported as one colour per mark. docs/producers.md, *Build for the canvas*, shows the
+  hist, boxplot and violinplot ways, and says that `legend(handles=[a, b])` with drawn series (from twin
+  axes, say) is fine.
+- **An override that cannot apply says why.** An entry on a tick label of an axes drawn with
+  `axis("off")`, or on the dividers of a colorbar drawn without edges, is detached with a warning
+  saying it is not drawn. A colorbar without edges no longer lists a `.dividers` part.
+
+### Changed
+
+- **Panels built by 0.28.0 read stale** (render 17): a rebuild gives the names and colours above.
+  A panel with none of them draws the same bytes.
+
 ## [0.28.0] — unreleased
 
 ### Added

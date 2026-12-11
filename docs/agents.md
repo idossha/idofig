@@ -96,7 +96,8 @@ Discover the running engine's properties with `idofig rpc props '{}'`; its role 
 validation determines which edits work. Pick a `cmap` from `idofig colormaps` (≥ 0.25: every
 palette and colormap the project's matplotlib has, with its colours and family); a name it does not
 list is reported invalid at the build and not applied. Recolour a series on its group (`main.series.before`,
-a hist's `main.bars0`), never bar by bar: ≥ 0.26 only a whole-series write moves its legend key, and
+a labelled hist's `main.series.<label>` (≥ 0.28.1; `main.bars0` before), an unlabelled one's
+`main.bars0`), never bar by bar: ≥ 0.26 only a whole-series write moves its legend key, and
 ≥ 0.26.1 exactly the key made from that series (a twin's or a proxy's key sharing the label stays; a renamed
 entry follows; a legend whose origins are unknown stays as drawn, with a manifest warning). A colorbar
 made from the image or collection follows that one's `cmap`, `vmin` and `vmax` (≥ 0.26; its manifest

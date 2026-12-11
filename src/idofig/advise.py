@@ -31,17 +31,23 @@ def editability(manifest: dict) -> list[dict]:
     parts: dict = manifest.get("parts", {})
     out: list[dict] = []
 
-    # E1: data drawn as unnamed single artists, by axes and kind, so 23 bars are one finding.
-    positional: dict[tuple[str, str], list[str]] = {}
+    # E1: data drawn as unnamed single artists, by axes, so 23 bars are one finding, and an unlabelled
+    # errorbar (a line and a collection) one too, not one per kind with the same part and code.
+    positional: dict[str, list[str]] = {}
     for name, p in parts.items():
         if (p.get("kind") in DATA_KINDS and p.get("role") == p.get("kind") and p.get("stability") == "positional"
                 and not p.get("group") and _drawn(p)):
-            positional.setdefault((p.get("parent") or "the figure", p["kind"]), []).append(name)
-    for (where, kind), names in positional.items():
+            positional.setdefault(p.get("parent") or "the figure", []).append(name)
+    for where, names in positional.items():
+        kinds: dict[str, int] = {}
+        for n in names:
+            kinds[parts[n]["kind"]] = kinds.get(parts[n]["kind"], 0) + 1
+        what = " and ".join(_plural(c, k) for k, c in kinds.items())
         out.append({"code": "positional-marks", "part": names[0] if where == "the figure" else where,
-                    "text": f"{_plural(len(names), kind)} in {where} named by drawing order ({names[0]}"
+                    "text": f"{what} in {where} named by drawing order ({names[0]}"
                             f"{f' … {names[-1]}' if len(names) > 1 else ''}): draw each series as one artist with "
-                            "label= (or gid=), never one mark at a time"})
+                            "label= (or gid=), never one mark at a time; a boxplot's or violinplot's artists: "
+                            "a gid on each (a.set_gid(f\"ctrl-{key}-{i}\")), restyled together by \"ctrl-*\""})
 
     # E2: one collection carrying many colours, none of them a colormap's.
     for name, p in parts.items():

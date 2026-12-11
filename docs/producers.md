@@ -167,7 +167,20 @@ rule below: start from one.
    ax.bar(groups, means, color="#0072B2", label="control")     # not: for g, m in …: ax.bar(g, m)
    ax.scatter(x, y, s=8, color="#D55E00", label="treated")      # one PathCollection, not 68 scatters
    ax.broken_barh(spans, (y0, h), color="#999999", label="N2") # one collection per sleep stage
+   ax.hist(values, bins=20, color="#0072B2", label="control")  # its bars are one series, main.series.control
    ```
+
+   A boxplot or a violinplot draws many artists no label reaches (`boxplot(label=)` labels its boxes
+   only). Give each a gid with one prefix, and restyle them together by the pattern:
+
+   ```python
+   bp = ax.boxplot([ctrl, treated])                  # or ax.violinplot(...)
+   for key, arts in bp.items():
+       for i, a in enumerate(arts if isinstance(arts, list) else [arts]):
+           a.set_gid(f"ctrl-{key}-{i}")              # style.json: "ctrl-*", "ctrl-medians-*"
+   ```
+
+   A gid names its part for the whole panel: give each axes' plot its own prefix.
 
 2. **A colour is one value per artist, or data through `cmap` + `norm`.** Never per-mark RGBA arrays,
    never `imshow` of colours you mapped yourself:
@@ -182,7 +195,11 @@ rule below: start from one.
 
 4. **A legend comes from labelled series**: `label=` on each artist and `ax.legend()` with no handles.
    No proxy `Patch`/`Line2D`, no handle tuples (`HandlerTuple`): such a key follows no series, so a
-   recolour leaves it behind. One artist per group (rule 1) is what makes one key per group.
+   recolour leaves it behind. One artist per group (rule 1) is what makes one key per group. Handles
+   that are drawn series are fine: `ax.legend(handles=[a, b])` with `a` and `b` returned by the plot
+   calls is how one legend lists series from twin axes (`a, = ax.plot(…, label="power")`,
+   `b, = ax.twinx().plot(…, label="phase")`), and each key follows its series. Only a handle the
+   script made and never drew, or a tuple of handles, is the fault.
 
 5. **What moves together lives on one named axes.** A hand-drawn key, a scale bar or a schematic gets
    its own axes, so it moves, scales and hides as one part:

@@ -75,9 +75,9 @@ SERIES = {
             ["fill: url(#", "stroke: #e76f51", "stroke-width: 1.5", "opacity: 0.5"]),
     "barh": ('ax.barh([0, 1, 2], [1, 2, 3], label="Before", color="#1f77b4")\nax.legend()',
              "main.series.before", {"facecolor": "#2a9d8f"}, ["fill: #2a9d8f"]),
-    # hist puts its label on the first bar only; its bars are the positional group bars0
+    # hist puts its label on the first bar only; its bars are the series all the same (0.28.1; `bars0` before)
     "hist": ('ax.hist([1, 2, 2, 3], bins=3, label="H", color="#1f77b4")\nax.legend()',
-             "main.bars0", {"facecolor": "#2a9d8f"}, ["fill: #2a9d8f"]),
+             "main.series.h", {"facecolor": "#2a9d8f"}, ["fill: #2a9d8f"]),
     "hist-step": ('ax.hist([1, 2, 2, 3], bins=3, histtype="step", label="H", color="#1f77b4")\nax.legend()',
                   "main.series.h", {"edgecolor": "#2a9d8f"}, ["stroke: #2a9d8f"]),
     "errorbar": ('ax.errorbar([0, 1], [1, 2], yerr=0.2, capsize=2, label="E", color="#1f77b4")\nax.legend()',
@@ -209,9 +209,11 @@ def test_a_key_whose_origin_is_unknown_stays_as_drawn_and_is_reported_once(proje
     assert len(said) == 1 and "as the script drew" in said[0], manifest["warnings"]
 
 
-def test_a_hist_bar_carrying_the_label_is_one_bar_and_leaves_the_key(project):
+def test_the_hist_bar_carrying_the_label_is_one_member_and_leaves_the_key(project):
+    """0.28.1: the bar matplotlib gives a hist's label is a member of the series (until then it alone was
+    `main.series.h`); an override on that one bar leaves the key alone, as one member's does."""
     root, _ = _draw(project, 'ax.hist([1, 2, 2, 3], bins=3, label="H", color="#1f77b4")\nax.legend()',
-                    {"main.series.h": {"facecolor": "#2a9d8f"}})
+                    {"main.series.h.0": {"facecolor": "#2a9d8f"}})
     assert "#2a9d8f" not in _styles(root, "main.legend")
 
 

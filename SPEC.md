@@ -679,8 +679,9 @@ artist of its key, each property its kind takes (a patch key takes `facecolor`, 
 `marker`, `markersize`, `markerfacecolor`, `markeredgecolor`); one its key's kind lacks is skipped, never
 an error. An entry on one member of a series (one bar, one cap) leaves the key alone; a member's own
 override still outranks its group's on that member, and the key shows the group's. By kind, as matplotlib
-3.11 draws the key: `bar`/`barh`, `hist` (its bars are the group `<axes>.bars<n>`, because matplotlib puts
-its label on the first bar alone, which is therefore one bar, `<axes>.series.<label>`), `fill_between`,
+3.11 draws the key: `bar`/`barh`, `hist` (its bars are the group `<axes>.series.<label>` from 0.28.1:
+matplotlib puts its label on the first bar alone, and until then that bar alone was `<axes>.series.<label>`
+and the bars the group `<axes>.bars<n>`), `fill_between`,
 `stackplot` and a `histtype="step"` outline have a patch key; `plot` and `step` a line; `scatter` a
 collection; `errorbar` a line, its caps and its bars (a cap's marker edge, which `errorbar` sets itself,
 follows `color` neither in the plot nor in the key); `stem` its marker line, stems and baseline as lines.
@@ -1003,7 +1004,11 @@ group `main.xgrid.*` (role `grid`), and takes a line's properties. One that is n
 grid) is not named, so its panel keeps its bytes; a 3D axis' grid is not named. An unlabelled
 bar container (`ax.bar(x, h)`, `ax.hist(v)`) is the group `main.bars0`, `main.bars1`, … in the
 order the axes holds them (role `series`, `positional`) over its bars, which keep their names
-(`main.patch3`); a labelled one was already the group `main.series.<label>`. A pattern such as
+(`main.patch3`); a labelled one was already the group `main.series.<label>`. A histogram labelled
+with `hist(x, label=…)` is labelled (0.28.1): matplotlib labels its first bar and gives the others
+`_nolegend_`, so idofig reads the container's label from that bar. It still takes its `bars<n>` index,
+so the unlabelled containers after it keep their names, and a style.json entry on its old `bars<n>` is
+detached with a warning naming `main.series.<label>`. A pattern such as
 `main.*` matches the gridlines, as it matches the tick labels. A scatter's or a marker line's
 marks are not parts: in panel.svg the mark of data index *i* is `<part>.<i>` (manifest.json,
 *Data*), `positional` — an index names it, so a new point before it renumbers it — and no
@@ -1114,15 +1119,25 @@ value again between the saves.
 was made from a `ScalarMappable` drawn nowhere — no colormap change in the panel reaches that one. A
 part whose `cmap` matplotlib's registry does not have (a colormap the script made, `from_list`) has
 `cmap_stops`: 16 `#rrggbb` stops sampled at i / 15, as the `colormaps` query gives a registered one,
-so an editor can draw the map the script made. A legend's `script.entries` mark an entry `proxy: true`
+so an editor can draw the map the script made. From 0.28.1 (render 17) "matplotlib's registry" is its
+builtin maps, compared by their sampled stops: a map the script registered, or one that reuses a builtin's
+name with other colours, carries its stops too (the producer's registry held the first, and the second
+looked like the builtin), and a translucent map's stops keep their alpha (`#rrggbbaa`, every stop, when any
+stop's alpha is below 1); an opaque one's stay `#rrggbb`, as the query's. A legend's `script.entries` mark an entry `proxy: true`
 when the handle it was made from is no part the panel draws (a proxy artist, a tuple of handles for
 `HandlerTuple`); absent when its origin is unknown. An axes drawn with `axis("off")` lists no tick label
 and no gridline (they are never drawn). A colorbar's dividers are `<cbar>.dividers` (role
-`colorbar-dividers`) and its extend triangles `<cbar>.extend.lower` / `.upper` (role `colorbar-extend`),
-named when they are redrawn too; until 0.27.0 they were the positional `<cbar>.coll0` and `<cbar>.patch0`,
+`colorbar-dividers`; listed only when the colorbar draws edges, `drawedges=True`, from 0.28.1 — an entry
+on it otherwise is detached with the warning `not drawn: its colorbar draws no dividers`) and its extend
+triangles `<cbar>.extend.lower` / `.upper` (role `colorbar-extend`), named when they are redrawn too, each
+keeping its own overrides through the redraw (until 0.28.1 a triangle's was lost to a `cmap` override's
+colours while `style.applied` listed it); until 0.27.0 they were the positional `<cbar>.coll0` and `<cbar>.patch0`,
 `patch1`. A style.json entry on an old name is detached like any other, never moved, and the manifest's
 `warnings` name the part it is now (`style.json entry 'cbar.v.patch0' names a part renamed in idofig
-0.27.0; it is 'cbar.v.extend.lower' now: rename the entry`). The editability advisory reads these (*Checks*).
+0.27.0; it is 'cbar.v.extend.lower' now: rename the entry`). An entry on a tick label or gridline of an
+axes drawn with `axis("off")` is detached and said too (0.28.1): `style.json entry 'main.xtick.0-5': not
+drawn: the axes 'main' is off …`. A collection whose marks are all one colour has that colour as its
+`facecolor`/`edgecolor` (0.28.1; it was null, one per mark, as for marks of several colours). The editability advisory reads these (*Checks*).
 
 **A scaled or rotated axes (0.7.0).** An axes' `props` carry its `scale` and `rotate`. Every
 part drawn in an axes that is scaled or turned (the axes itself, its twins' parts, an inset's) has
@@ -1911,7 +1926,7 @@ selects; `text` ends with the fix in the producer (docs/producers.md, *Build for
 
 | code | found when | text (example) |
 |---|---|---|
-| `positional-marks` | drawn line, patch, collection or image parts whose role is their kind and whose name is positional, one finding per axes and kind | `5 patches in bars named by drawing order (bars.patch0 … bars.patch4): draw each series as one artist with label= (or gid=), never one mark at a time` |
+| `positional-marks` | drawn line, patch, collection or image parts whose role is their kind and whose name is positional, one finding per axes (0.28.1; per axes and kind before, so an unlabelled errorbar was two findings of one part) | `5 patches in bars named by drawing order (bars.patch0 … bars.patch4): draw each series as one artist with label= (or gid=), never one mark at a time; a boxplot's or violinplot's artists: a gid on each …` |
 | `per-mark-colours` | a drawn collection (not a mesh or a colorbar's) whose `facecolor` or `edgecolor` is null (one per mark) and that has no `cmap` | `dots.series.trials gives each mark its own colour, so no colour of it can be changed: …` |
 | `colorbar-follows-nothing` | a colorbar whose `follows` is null | `cbar.trials is made from a ScalarMappable, so a colormap change to the data never reaches it: …` |
 | `legend-proxies` | a legend with `script.entries` marked `proxy` | `bars.legend: keys made from a proxy or a handle tuple (stage) follow no series a restyle reaches: …` |

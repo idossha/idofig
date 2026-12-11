@@ -146,6 +146,8 @@ class PartTable:
         self.by_artist: dict[int, str] = {}
         self.warnings: list[str] = []
         self.axes_names: dict[int, str] = {}
+        # An old name → the part it is now, said when a style.json entry on the old name is detached.
+        self.renamed: dict[str, str] = {}
 
     def __contains__(self, name: str) -> bool:
         return name in self.parts
@@ -207,6 +209,18 @@ def _label(artist: Any) -> str | None:
     if isinstance(lab, str) and lab and not lab.startswith("_"):
         return lab
     return None
+
+
+def _container_label(c: Container) -> str | None:
+    """A container's label; a histogram's is its first bar's (0.28.1). ``ax.hist(x, label=…)`` labels no
+    container: it gives the label to the first bar and ``_nolegend_`` to the rest, so the series was one
+    bar named by its label and the others by drawing order, which no override of the series reached."""
+    lab = _label(c)
+    if lab is None and isinstance(c, BarContainer) and c.patches:
+        first, *rest = c.patches
+        if all(r.get_label() == "_nolegend_" for r in rest):
+            return _label(first)
+    return lab
 
 
 def _is_colorbar_axes(ax: Axes) -> bool:
@@ -415,7 +429,8 @@ def _name_axes_contents(t: PartTable, ax: Axes, p: str) -> None:
         # Its other parts by what they are (0.27.0): until then `coll0` and `patch0`, positional names
         # a canvas listed as data and a style.json entry lost when the colorbar gained an extend.
         dividers = getattr(cbar, "dividers", None)
-        if dividers is not None:
+        # Only when drawn (0.28.1): with drawedges off it is an empty collection, a part nothing shows.
+        if dividers is not None and getattr(cbar, "drawedges", True):
             t.add(f"{p}.dividers", dividers, "colorbar-dividers", "semantic", p)
         for side, patch in colorbar_extends(cbar):
             t.add(f"{p}.extend.{side}", patch, "colorbar-extend", "semantic", p)
@@ -436,7 +451,7 @@ def _name_axes_contents(t: PartTable, ax: Axes, p: str) -> None:
     series: dict[str, list] = {}
     order: list[str] = []
     for c in ax.containers:
-        lab = _label(c)
+        lab = _container_label(c)
         members = [m for m in _container_members(c) if not t.claimed(m)]
         if lab and members:
             key = slug(lab)
@@ -494,6 +509,12 @@ def _name_axes_contents(t: PartTable, ax: Axes, p: str) -> None:
     # named one by one above, and grouped here so its values and its build step have a part.
     bars = 0
     for c in ax.containers:
+        if isinstance(c, BarContainer) and not _label(c) and (lab := _container_label(c)):
+            # A labelled histogram was `bars<n>` until 0.28.1: its index stays taken, so the next unlabelled
+            # container keeps its name and an entry on the old one is detached, never applied to another.
+            t.renamed[f"{p}.bars{bars}"] = f"{p}.series.{slug(lab)}"
+            bars += 1
+            continue
         if isinstance(c, BarContainer) and not _label(c):
             names = [t.by_artist[id(a)] for a in c.patches if id(a) in t.by_artist]
             name = f"{p}.bars{bars}"

@@ -90,7 +90,12 @@ LOCK_SCHEMA = 1
 # (their groups' ids in panel.svg change), an RGB(A) image records no colormap, an axes drawn with axis("off")
 # lists no tick label or gridline, and the manifest records a colorbar's `follows`, a legend entry's `proxy` and
 # an unregistered colormap's `cmap_stops`: every panel's manifest changes with no input changed.
-RENDER = 16
+# 17, 0.28.1: a colorbar's extend triangle keeps its own override through a `cmap` override that redraws it, a
+# labelled hist is the group `<axes>.series.<label>` (was `bars<n>` plus its first bar), a colorbar without edges
+# lists no `.dividers`, a collection whose marks are all one colour has that colour, and a registered,
+# builtin-named or translucent script colormap carries its `cmap_stops`: such a panel is drawn, or described,
+# otherwise with no input changed; a panel with none of them is not (its manifest's `render` alone changes).
+RENDER = 17
 
 
 def drawn_under(manifest: dict) -> int:

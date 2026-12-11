@@ -8,6 +8,12 @@ RGB(A) picture records no colormap, a colorbar's dividers and extend triangles h
 entry on the old positional name is detached and said, never moved), an axes drawn with axis("off") lists
 no tick label, a colormap the script made carries its drawn stops.
 
+Added 0.28.1 (review of 0eedc1c, 2026-12-11; each failed on 0.28.0): an extend triangle's override survives
+a cmap redraw; a registered, builtin-named or translucent script colormap carries its stops; a labelled
+hist is one series and its old `bars<n>` entry is detached and said; a box/violin plot is one finding its
+advice clears; an unlabelled errorbar one finding; a legend of drawn twin series no proxy; entries on parts
+not drawn (an axis("off") tick label, a colorbar's dividers without edges) detached and said.
+
 Where the expected values come from: the scripts below are the inputs; a stop's colour is the colour the
 script itself gave its colormap's ends. Reproduce: `.venv/bin/python -m pytest tests/test_advise.py`.
 """
@@ -134,7 +140,8 @@ def test_an_rgb_picture_records_no_colormap_and_a_mapped_image_does(project):
 
 
 def test_a_colorbars_dividers_and_extends_are_named_and_follow_a_redraw(project):
-    body = 'im = ax.imshow(rng.random((4, 4)), label="v")\nidf.colorbar(im, name="v", ax=ax, extend="both")'
+    body = ('im = ax.imshow(rng.random((4, 4)), label="v")\n'
+            'idf.colorbar(im, name="v", ax=ax, extend="both", drawedges=True)')
     manifest, _ = _draw(project, body, {"main.series.v": {"cmap": "magma"}})
     parts = manifest["parts"]
     assert {"cbar.v.dividers", "cbar.v.extend.lower", "cbar.v.extend.upper"} <= set(parts)
@@ -169,3 +176,125 @@ def test_a_script_colormap_carries_its_drawn_stops_and_a_registered_one_none(pro
     assert manifest["parts"]["cbar.v.solids"]["cmap_stops"] == stops
     manifest, _ = _draw(project, body, {"main.series.v": {"cmap": "viridis"}})
     assert "cmap_stops" not in manifest["parts"]["main.series.v"]
+
+
+def test_an_extend_triangles_override_survives_the_cmap_override_that_redraws_it(project):
+    """Review of 0.27.0: an override on an extend triangle was listed as applied, yet the triangle the
+    colorbar drew anew for a ``cmap`` override took the new colormap's end colour (the override was never
+    recorded to be set again)."""
+    body = 'im = ax.imshow(rng.random((4, 4)), label="v")\nidf.colorbar(im, name="v", ax=ax, extend="both")'
+    manifest, _ = _draw(project, body, {"cbar.v.extend.lower": {"facecolor": "#ff0000"},
+                                        "main.series.v": {"cmap": "magma"}})
+    assert "cbar.v.extend.lower" in manifest["style"]["applied"]
+    assert manifest["parts"]["cbar.v.extend.lower"]["props"]["facecolor"] == "#ff0000"
+    root = ET.fromstring(read(project.panel_dir("fig-1", "a") / "panel.svg"))
+    lower = next(e for e in root.iter() if e.get("id") == "cbar.v.extend.lower")
+    assert "fill: #ff0000" in ET.tostring(lower, encoding="unicode"), "drawn red, not magma's low end"
+
+
+@pytest.mark.parametrize("make", [
+    # registered by the script: in the producer's registry, still not matplotlib's own
+    'mine = LinearSegmentedColormap.from_list("lab_heat", ["#000000", "#ff0000", "#ffff00"])\n'
+    'mpl.colormaps.register(mine)\nim = ax.imshow(rng.random((4, 4)), cmap="lab_heat", label="v")',
+    # a builtin's name on the script's own colours
+    'mine = LinearSegmentedColormap.from_list("viridis", ["#000000", "#ff0000", "#ffff00"])\n'
+    'im = ax.imshow(rng.random((4, 4)), cmap=mine, label="v")',
+])
+def test_a_registered_or_builtin_named_script_colormap_carries_its_stops(project, make):
+    """Review of 0.27.0: both were listed without stops (the check was `name in matplotlib.colormaps`, run in
+    the producer), and a canvas drew the builtin — or nothing — for a map drawn black → red → yellow."""
+    body = 'from matplotlib.colors import LinearSegmentedColormap\n' + make + '\nidf.colorbar(im, name="v", ax=ax)'
+    manifest, _ = _draw(project, body)
+    stops = manifest["parts"]["main.series.v"]["cmap_stops"]
+    assert len(stops) == 16 and stops[0] == "#000000" and stops[-1] == "#ffff00", stops
+
+
+def test_a_builtin_colormap_drawn_by_name_or_object_carries_no_stops(project):
+    manifest, _ = _draw(project, 'ax.imshow(rng.random((4, 4)), cmap=mpl.colormaps["magma_r"], label="v")')
+    assert manifest["parts"]["main.series.v"]["props"]["cmap"] == "magma_r"
+    assert "cmap_stops" not in manifest["parts"]["main.series.v"]
+
+
+def test_a_translucent_script_colormap_keeps_its_alpha_in_its_stops(project):
+    body = ('from matplotlib.colors import LinearSegmentedColormap\n'
+            'mine = LinearSegmentedColormap.from_list("fade", [(1, 0, 0, 0), (1, 0, 0, 1)])\n'
+            'ax.imshow(rng.random((4, 4)), cmap=mine, label="v")')
+    stops = _draw(project, body)[0]["parts"]["main.series.v"]["cmap_stops"]
+    assert stops[0] == "#ff000000" and stops[-1] == "#ff0000ff", stops
+
+
+def test_a_labelled_histogram_is_one_series_and_its_override_reaches_every_bar(project):
+    """Review of 0.27.0: `ax.hist(x, label=…)` labels its first bar only (matplotlib gives the rest
+    `_nolegend_`), so the series was that bar and the others were named by drawing order — E1 fired, and
+    its advice (label=) was already followed. The histogram's bars are one series named by its label."""
+    body = 'ax.hist(rng.normal(size=200), bins=6, label="ctrl", color="#0072B2")\nax.legend()'
+    manifest, advisory = _draw(project, body, {"main.series.ctrl": {"facecolor": "#ff0000"}})
+    assert advisory == [], advisory
+    parts = manifest["parts"]
+    assert parts["main.series.ctrl"]["group"] and len(parts["main.series.ctrl"]["members"]) == 6
+    assert manifest["style"]["applied"] == ["main.series.ctrl"]
+    svg = read(project.panel_dir("fig-1", "a") / "panel.svg")
+    assert svg.count("fill: #ff0000") == 7, "six bars and the key"
+
+
+BOX = 'bp = ax.boxplot([rng.normal(size=20), rng.normal(size=20)])\n'
+VIOLIN = 'bp = ax.violinplot([rng.normal(size=20), rng.normal(size=20)])\n'
+GIDS = ('for key, arts in bp.items():\n'
+        '    for i, a in enumerate(arts if isinstance(arts, list) else [arts]):\n'
+        '        a.set_gid(f"ctrl-{key}-{i}")\n')
+
+
+@pytest.mark.parametrize("draw", [BOX, VIOLIN])
+def test_a_box_or_violin_plot_is_one_finding_and_its_advice_silences_it(project, draw):
+    _, advisory = _draw(project, draw)
+    assert _codes(advisory) == ["positional-marks"], advisory
+    assert "set_gid" in advisory[0]["text"]
+    manifest, advisory = _draw(project, draw + GIDS, {"ctrl-*": {"color": "#ff0000"}})
+    assert advisory == [], advisory
+    assert manifest["style"]["applied"] == ["ctrl-*"]
+
+
+def test_an_unlabelled_errorbar_is_one_finding(project):
+    _, advisory = _draw(project, 'ax.errorbar([0, 1, 2], [1, 2, 3], yerr=[0.1, 0.2, 0.1])')
+    assert _codes(advisory) == ["positional-marks"], advisory
+    assert advisory[0]["part"] == "main" and "1 line and 1 collection" in advisory[0]["text"], advisory
+
+
+def test_a_legend_of_drawn_series_from_twin_axes_is_no_proxy(project):
+    """docs/producers.md rule 4: `legend(handles=[a, b])` with drawn artists is the way to one legend over
+    twin axes; only a handle never drawn, or a tuple, is a proxy."""
+    body = ('a, = ax.plot([0, 1], [0, 1], color="#0072B2", label="power")\n'
+            'tw = idf.name(ax.twinx(), "right")\nb, = tw.plot([0, 1], [1, 0], color="#D55E00", label="phase")\n'
+            'ax.legend(handles=[a, b])')
+    manifest, advisory = _draw(project, body)
+    assert advisory == [], advisory
+    assert not [e for e in manifest["parts"]["main.legend"]["script"]["entries"] if e.get("proxy")]
+
+
+def test_an_entry_on_a_tick_label_of_an_axes_turned_off_is_detached_and_said(project):
+    manifest, _ = _draw(project, 'ax.plot([0, 1], [0, 1], label="l")\nax.axis("off")',
+                        {"main.xtick.0-5": {"color": "#ff0000"}, "main.xtick.*": {"fontsize": 9}})
+    assert sorted(manifest["style"]["detached"]) == ["main.xtick.*", "main.xtick.0-5"]
+    said = [w for w in manifest["warnings"] if "the axes 'main' is off" in w]
+    assert len(said) == 2 and any("'main.xtick.0-5'" in w for w in said), manifest["warnings"]
+
+
+def test_a_colorbar_without_edges_lists_no_dividers_and_an_entry_on_them_is_said(project):
+    body = 'im = ax.imshow(rng.random((4, 4)), label="v")\nidf.colorbar(im, name="v", ax=ax)'
+    manifest, _ = _draw(project, body, {"cbar.v.dividers": {"color": "#ff0000"}})
+    assert "cbar.v.dividers" not in manifest["parts"]
+    assert manifest["style"]["detached"] == ["cbar.v.dividers"]
+    assert any("'cbar.v.dividers': not drawn" in w for w in manifest["warnings"]), manifest["warnings"]
+
+
+def test_an_entry_on_a_labelled_histograms_old_name_is_detached_said_and_never_moved(project):
+    """0.28.1 renames a labelled hist from `main.bars0` to `main.series.<label>`; the bars<n> index stays taken,
+    so the unlabelled bar container after it is still `main.bars1` and an entry on `bars0` lands nowhere."""
+    body = ('ax.hist(rng.normal(size=50), bins=4, label="h", color="#0072B2")\n'
+            'ax.bar([5, 6], [3, 4], color="#009E73")')
+    manifest, _ = _draw(project, body, {"main.bars0": {"facecolor": "#ff0000"}, "main.bars1": {"facecolor": "#000000"}})
+    assert "main.bars0" not in manifest["parts"] and manifest["parts"]["main.bars1"]["group"]
+    assert manifest["style"]["detached"] == ["main.bars0"] and "main.bars1" in manifest["style"]["applied"]
+    assert any("'main.bars0' names a part renamed in idofig 0.28.1; it is 'main.series.h' now" in w
+               for w in manifest["warnings"]), manifest["warnings"]
+    assert "fill: #ff0000" not in read(project.panel_dir("fig-1", "a") / "panel.svg")

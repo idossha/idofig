@@ -624,6 +624,45 @@ def test_a_key_follows_its_series_warm_as_cold_whatever_its_entry_text_reads(pro
         c.close()
 
 
+EXTEND_SCRIPT = '''
+import numpy as np
+import idofig as idf
+
+p = idf.panels("a")
+ax = p["a"].subplots()
+idf.name(ax, "main")
+im = ax.imshow(np.arange(16.0).reshape(4, 4), label="v")
+idf.colorbar(im, ax=ax, name="v", extend="both")
+idf.save(p)
+'''
+
+
+def test_an_extend_triangles_override_holds_through_a_cmap_redraw_warm_as_cold(project, monkeypatch, tmp_path):
+    """0.28.1: the colorbar draws its extend triangles anew on a cmap override; the triangle's own override
+    is set again on the new one, warm (twice, and after the override is removed) as cold."""
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 30)
+    c, style = _warm_panel(project, EXTEND_SCRIPT)
+    try:
+        S.update_style(style, "cbar.v.extend.lower", {"facecolor": "#ff0000"})
+        S.update_style(style, "main.series.v", {"cmap": "magma"})
+        for i in range(2):
+            if i:
+                style.write_text(style.read_text() + " ")
+            reply = c.call("warm_save", figure="fig-1", panels=["a"])
+            assert reply["result"]["panels"]["a"]["state"] == "warm", reply
+            warm = _warm_bytes(project, reply, "a")
+            assert b"fill: #ff0000" in warm, i
+            assert warm == _cold_one(project, tmp_path, f"c{i}"), i
+        S.update_style(style, "cbar.v.extend.lower", None)
+        reply = c.call("warm_save", figure="fig-1", panels=["a"])
+        if reply["result"]["panels"]["a"]["state"] == "warm":
+            warm = _warm_bytes(project, reply, "a")
+            assert b"fill: #ff0000" not in warm
+            assert warm == _cold_one(project, tmp_path, "c-removed")
+    finally:
+        c.close()
+
+
 EMPTIED_TEXTS_SCRIPT = '''
 import idofig as idf
 

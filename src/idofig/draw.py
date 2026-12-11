@@ -682,7 +682,7 @@ def _save_one(ctx: Context, pid: str, fig, report: SaveReport) -> tuple[str, str
         build = marks.build_steps(fig, table, parts)
 
     warnings = list(table.warnings) + layout_warnings + limit_warnings + follow_warnings + _check_fonts(table)
-    warnings += _renamed_colorbar_parts(table, sreport.detached)
+    warnings += _renamed_colorbar_parts(table, sreport.detached) + _off_axes_entries(table, sreport.detached)
     warnings += [f"{table.axes_names.get(id(ax), 'an axes')}: w_mm × h_mm {asked[0]:.2f} × {asked[1]:.2f} drawn "
                  f"{got[0]:.2f} × {got[1]:.2f} mm: its aspect is fixed (an image, an equal aspect, polar or 3D), so "
                  "it fits inside the size asked, from its top-left corner" for ax, asked, got in fitted]
@@ -780,20 +780,57 @@ def _trim(parts: dict, axes: dict, width_pt: float, height_pt: float, margin_pt:
 
 def _renamed_colorbar_parts(table, detached: list[str]) -> list[str]:
     """A detached entry that named a colorbar's dividers or extend triangles by their positional
-    names before 0.27.0, with the name that part has now. The entry is never rewritten: it stays
+    names before 0.27.0, or a labelled histogram as ``bars<n>`` before 0.28.1, with the name that part has now. The entry is never rewritten: it stays
     detached until the author renames it."""
     from .naming import colorbar_extends
 
-    now = {}
+    now, undrawn = dict(table.renamed), set()
     for name, part in table.parts.items():
         cbar = getattr(part.artists[0], "_colorbar", None) if part.role == "colorbar" and not part.group else None
         if cbar is None:
             continue
         if f"{name}.dividers" in table.parts:
             now[f"{name}.coll0"] = f"{name}.dividers"
+        else:  # drawedges off: listed until 0.28.1, drawn never
+            undrawn |= {f"{name}.coll0", f"{name}.dividers"}
         now |= {f"{name}.patch{i}": f"{name}.extend.{side}" for i, (side, _) in enumerate(colorbar_extends(cbar))}
-    return [f"style.json entry {old!r} names a part renamed in idofig 0.27.0; it is {now[old]!r} now: rename the entry"
-            for old in detached if old in now]
+    return ([f"style.json entry {old!r} names a part renamed in idofig {'0.28.1' if old in table.renamed else '0.27.0'}; "
+             f"it is {now[old]!r} now: rename the entry"
+             for old in detached if old in now]
+            + [f"style.json entry {old!r}: not drawn: its colorbar draws no dividers (drawedges=False)"
+               for old in detached if old in undrawn])
+
+
+def _off_axes_entries(table, detached: list[str]) -> list[str]:
+    """A detached entry on a tick label or gridline of an axes drawn with axis("off"), which lists none
+    (0.27.0): said, so the entry is not taken for a renamed part. Never rewritten or removed."""
+    import re
+
+    off = [name for name in table.axes_names.values()
+           if (ax := table.parts[name].artists[0]) is not None and not getattr(ax, "_axis3don", ax.axison)]
+    return [f"style.json entry {old!r}: not drawn: the axes {name!r} is off (axis(\"off\")), so it draws no tick "
+            "label or gridline" for old in detached for name in off
+            if re.match(rf"{re.escape(name)}\.[xyz](tick2?|grid)\.", old)]
+
+
+def _script_cmap_stops(name: str, drawn) -> list[str] | None:
+    """A colormap the script made, as drawn: 16 stops sampled as the `colormaps` query samples a builtin
+    one, so a canvas draws the map, not a name (0.27.0). None for matplotlib's own builtin of that name.
+    Decided against the builtin registry, not ``name in matplotlib.colormaps`` (0.28.1): the producer
+    process also holds maps the script registered, and a script map may reuse a builtin's name; either
+    was listed without stops and a canvas drew the builtin. A stop keeps its alpha (``#rrggbbaa``) when
+    any stop of the map is translucent; an opaque map keeps the query's ``#rrggbb``."""
+    import matplotlib
+    from matplotlib.colors import to_hex
+
+    from .colormaps import STOPS
+    at = [i / (STOPS - 1) for i in range(STOPS)]
+    rgba = [tuple(float(v) for v in drawn(x)) for x in at]
+    registry = matplotlib.colormaps
+    if name in getattr(registry, "_builtin_cmaps", ()) and [tuple(float(v) for v in registry[name](x)) for x in at] == rgba:
+        return None
+    alpha = any(c[3] < 1 for c in rgba)
+    return [to_hex(c, keep_alpha=alpha) for c in rgba]
 
 
 def _measure(fig, table, sreport, height_pt: float, mats: dict, hosts: dict,
@@ -802,7 +839,6 @@ def _measure(fig, table, sreport, height_pt: float, mats: dict, hosts: dict,
     still applied), and the roles the SVG marks. A part drawn in a scaled or rotated axes is
     boxed around its turned box (``mats``, from ``styling.axes_transforms``), and records the
     scale it prints at (``effective_scale``), which the size and stroke checks multiply by."""
-    import matplotlib
     import numpy as np
 
     from . import props as P
@@ -861,13 +897,8 @@ def _measure(fig, table, sreport, height_pt: float, mats: dict, hosts: dict,
                 if drawn:
                     entry["thinnest_pt"] = round(float(min(drawn)), 3)
             cmap = entry["props"].get("cmap")
-            if isinstance(cmap, str) and cmap not in matplotlib.colormaps:
-                # A colormap the script made and never registered (0.27.0): its colours as drawn, sampled as
-                # the `colormaps` query samples a registered one, so a canvas draws the map, not a name.
-                from matplotlib.colors import to_hex
-
-                from .colormaps import STOPS
-                entry["cmap_stops"] = [to_hex(artist.get_cmap()(i / (STOPS - 1))) for i in range(STOPS)]
+            if isinstance(cmap, str) and (stops := _script_cmap_stops(cmap, artist.get_cmap())):
+                entry["cmap_stops"] = stops
             if part.role == "colorbar" and getattr(artist, "_colorbar", None) is not None:
                 # The drawn part it takes its colours from (0.27.0); null: a ScalarMappable drawn nowhere,
                 # which no colormap change in this panel reaches.
