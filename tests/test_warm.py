@@ -817,6 +817,44 @@ def test_an_override_undone_while_the_confirming_build_runs_is_dropped_never_div
         c.close()
 
 
+SAVED_ONE_BY_ONE_SCRIPT = UNDONE_MID_RUN_SCRIPT.replace('p = idf.panels("a")', 'p = idf.panels("a", "b")').replace(
+    'ax = p["a"].subplots()\nidf.name(ax, "main")\nax.bar([0, 1, 2], [1, 3, 2], color="#1f77b4", edgecolor="white")\nax.set_title("t")',
+    'for k in "ab":\n    ax = p[k].subplots()\n    idf.name(ax, "main")\n    ax.bar([0, 1, 2], [1, 3, 2], color="#1f77b4", edgecolor="white")\n    ax.set_title("t")',
+).replace("idf.save(p)", 'idf.save(p["a"])\nidf.save(p["b"])')
+
+
+def test_a_script_that_saves_panel_by_panel_records_what_every_save_read(project, monkeypatch, tmp_path):
+    """0.26.3 (its review): each `idf.save` call wrote the run's report anew, so a script saving its panels
+    one call at a time reported only the LAST panel's style; every earlier panel fell back to the fingerprint
+    taken before the run, and the undo-during-the-build race still remembered a divergence for it."""
+    assert 'idf.save(p["a"])\nidf.save(p["b"])' in SAVED_ONE_BY_ONE_SCRIPT and 'for k in "ab":' in SAVED_ONE_BY_ONE_SCRIPT
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 0.3)
+    undo = tmp_path / "undo.json"
+    monkeypatch.setenv("UNDO_MID_RUN", str(undo))
+    write(project.root / "figures/fig-1/make.py", SAVED_ONE_BY_ONE_SCRIPT)
+    build(project)
+    c = Client(project)
+    c.call("warm_start", figure="fig-1")
+    c.event("warm.ready")
+    style = project.panel_dir("fig-1", "a") / "style.json"
+    try:
+        c.srv.warm.schedule_confirm = lambda fid: None  # the build below is the confirming one
+        before = style.read_text() if style.is_file() else None
+        S.update_style(style, "main.title", {"color": "#cc0000"})
+        reply = c.call("warm_save", figure="fig-1", panels=["a"])
+        seq = reply["result"]["panels"]["a"]["seq"]
+        undo.write_text(json.dumps({"style": before}))
+        build(project)
+        assert not undo.exists(), "the script did not undo mid-run"
+        c.srv.warm.after_build("fig-1")
+        ev = c.event("warm.dropped")
+        assert ev["seq"] == {"a": seq} and ev["code"] == "superseded"
+        assert not c.events("warm.diverged") and W._read_record(project)["diverged"] == {}
+        assert {p.id: p.state for p in figure_status(project, "fig-1").panels} == {"a": "fresh", "b": "fresh"}
+    finally:
+        c.close()
+
+
 def test_what_is_remembered_holds_for_its_versions_survives_a_corrupt_file_and_is_bounded(project):
     build(project)
     fp = "f" * 64

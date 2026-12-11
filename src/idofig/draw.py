@@ -17,6 +17,7 @@ produce the same bytes. A direct run publishes the panels and recomposes the fig
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import sys
@@ -935,9 +936,22 @@ def save(*objs, figure: str | None = None) -> SaveReport:
             write_atomic(d / "manifest.json", manifest)
         from .build import current_versions
 
-        write_atomic(ctx.output_dir / "_run.json",
+        # A script may save panel by panel (`for f in p.values(): idf.save(f)`): each call writes this
+        # report, so what an earlier call of THIS run drew is carried along (the staging directory is
+        # one run's). The last call's alone left every earlier panel to the fingerprint taken before
+        # the run — the very race `drew` closes (0.26.3 review: a spurious warm.diverged for panel a
+        # of `save(p["a"]); save(p["b"])`).
+        run_file = ctx.output_dir / "_run.json"
+        earlier: dict = {}
+        if run_file.is_file():
+            try:
+                got = json.loads(run_file.read_text(encoding="utf-8")).get("drew")
+                earlier = got if isinstance(got, dict) else {}
+            except (OSError, ValueError):
+                earlier = {}
+        write_atomic(run_file,
                      dump_json({"discovered": _discovered(ctx.project.root), "versions": current_versions(),
-                                "drew": report.drew}))
+                                "drew": {**earlier, **report.drew}}))
     else:
         for pid, svg, manifest in outputs:
             d = ctx.project.panel_dir(ctx.figure_id, pid)
