@@ -222,7 +222,7 @@ def worker(argv: list[str]) -> int:
             try:
                 fig._idofig["size_in"] = size
                 _restore(where)
-                svg, manifest = draw._save_one(ctx, pid, fig, draw.SaveReport())
+                svg, manifest = draw._save_one(ctx, pid, fig, rep := draw.SaveReport())
             except Exception as exc:  # noqa: BLE001
                 refused[pid] = {"code": "error", "reason": f"the warm save failed ({type(exc).__name__}: {exc})"}
                 continue
@@ -236,7 +236,7 @@ def worker(argv: list[str]) -> int:
             applied[pid] |= _keys(style)
             saved[pid] = {"seconds": round(time.perf_counter() - t, 3), "svg_sha": _sha(svg.encode("utf-8")),
                           # which style and size it drew: a run of the script is compared with it only for these
-                          "style": None if before is None else _sha(before), "size": [
+                          "style": rep.drew[pid]["style"], "size": [  # the bytes it applied (0.26.3)
                               round(float(entry["place"]["w"]), 3), round(float(entry["place"]["h"]), 3)],
                           "raced": before != after}
         send({"saved": saved, "refused": refused})

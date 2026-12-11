@@ -4,6 +4,20 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.26.3] — unreleased
+
+### Fixed
+
+- **Undoing a style edit while its preview was being confirmed no longer switches that panel's live previews
+  off.** If the undo (or another edit of the panel) landed while the build that confirms a preview was
+  running its script, the build drew the new file but recorded the old one, compared that drawing with the
+  preview, and declared that the preview "differed from the script's own run"; from then on the panel's
+  style edits waited for the script. The build now records the style and size each panel was actually drawn
+  from, so the preview is simply superseded and the next edit is previewed as before. A panel whose edit
+  the run drew is now fresh after that build, where it used to be rebuilt once more. Drawings are unchanged:
+  no panel goes stale. A divergence remembered before this release is forgotten once the figure is built
+  with 0.26.3, as every remembered divergence is when the idofig or matplotlib that builds it changes.
+
 ## [0.26.2] — unreleased
 
 ### Fixed

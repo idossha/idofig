@@ -54,23 +54,32 @@ def test_published_files_survive_a_failed_build(project):
 
 
 def test_an_edit_made_while_the_producer_runs_leaves_the_panel_stale(project):
-    """The lock must record what the run saw, not what is on disk when it finishes."""
+    """The lock must record what the run saw, not what is on disk when it finishes: a style edit landing after
+    the script's save read style.json leaves the panel stale; one landing before it was drawn, and (0.26.3) the
+    lock says so — it held the file as fingerprinted before the run, so a warm result of that file was compared
+    with a drawing of the edit and a divergence was remembered."""
     build(project)
     path = project.root / "figures/fig-1/make.py"
-    path.write_text(read(path).replace("import idofig as idf", "import time, idofig as idf\ntime.sleep(1.5)"),
-                    encoding="utf-8")
+    good = read(path)
     style = project.panel_dir("fig-1", "a") / "style.json"
 
-    def edit_midway():
+    def edit_midway(size):
         time.sleep(0.6)
-        S.update_style(style, "main.xlabel", {"fontsize": 9})
+        S.update_style(style, "main.xlabel", {"fontsize": size})
 
-    t = threading.Thread(target=edit_midway)
-    t.start()
-    assert build(project).ok
-    t.join()
-    st = _state(project)
-    assert st.state == "stale" and "style.json changed" in st.reasons
+    for script, size, drawn in ((good + "\nimport time\ntime.sleep(1.5)\n", 9.5, False),
+                                (good.replace("import idofig as idf", "import time, idofig as idf\ntime.sleep(1.5)"),
+                                 10.5, True)):
+        path.write_text(script, encoding="utf-8")
+        t = threading.Thread(target=edit_midway, args=(size,))
+        t.start()
+        assert build(project).ok  # the changed script makes it stale: this build runs it
+        t.join()
+        st = _state(project)
+        assert (st.state == "fresh") is drawn, (size, st.reasons)
+        assert drawn or "style.json changed" in st.reasons
+        svg = (project.panel_dir("fig-1", "a") / "panel.svg").read_bytes()
+        assert (f"font-size: {size}px".encode() in svg) is drawn
 
 
 def test_journal_follows_suna_json_when_the_project_does_not_set_one(tmp_path, monkeypatch):

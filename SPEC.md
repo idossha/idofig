@@ -1226,7 +1226,12 @@ style or `draws` changed, its `panel.svg` differs from what the build wrote, or 
 another `render` number by a build this idofig would draw differently. `built_with` (the
 Python, idofig, matplotlib and numpy versions of the process that drew the panels, and mne's
 and nibabel's when the producer imported them, 0.13.0) is
-recorded, never compared: a new version alone makes nothing stale. `render`
+recorded, never compared: a new version alone makes nothing stale. A panel's `style` and `size` are what its
+save read (0.26.3: the producer's idofig writes them to the run's `_run.json` as `drew`; a producer whose
+idofig does not falls back to the fingerprint taken before the run, as `files` and `journal` always do): an
+edit landing after the save read style.json leaves the panel stale, one landing before it was drawn and the
+panel is fresh — 0.26.2 recorded style.json as fingerprinted before the script ran, so a drawing of an undo
+landing mid-run was recorded as the override's. `render`
 (`build.RENDER`) changes only in a release that draws an unchanged panel differently. The
 lock records two: `render` is copied from the panel's manifest, so it is the render of the
 idofig that drew the panel (a producer's `run` may name an interpreter with an idofig of its
@@ -1707,7 +1712,10 @@ every server at 0, so a GUI holding an old seq read a new server's events as old
 JavaScript number); the result then ends in one of `warm.confirmed {figure, panels, seq}`,
 `warm.diverged {figure, producer, panels, seq, kind, reason}` or `warm.dropped {figure, panels, seq, code,
 reason}`, where `seq` is `{panel: n}`. A build decides only the results it drew **from the same files** —
-the panel's style.json, size and the producer's fingerprint as the warm save read them; a result the build
+the panel's style.json, size and the producer's fingerprint as the warm save read them, against the style and
+size the build's own save read (the lock's, 0.26.3: 0.26.2's lock held style.json as fingerprinted before the
+script ran, so an undo landing while the confirming build ran was drawn, compared with the preview of the
+override and remembered as `warm.diverged` — switching the panel's previews off — where it is `superseded`); a result the build
 did not draw (another panel's build, a cancelled one) keeps waiting and its timer is armed again (0.22
 dropped every result of the figure on any build, unsaid). `warm.dropped` codes: `superseded` (a newer warm
 save of the panel replaced it, or the build drew the panel from files changed since), `raced` (its files

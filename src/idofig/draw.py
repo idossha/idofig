@@ -28,7 +28,7 @@ from pathlib import Path
 from . import journals as J
 from . import spec as S
 from .errors import ContextError, IdofigError
-from .fsutil import dump_json, rel, write_atomic
+from .fsutil import dump_json, rel, sha256_bytes, write_atomic
 from .project import Project, find_project
 from .units import PT_PER_IN, PT_PER_MM, mm_to_in, pt_to_mm
 
@@ -207,7 +207,8 @@ def panels(*ids: str, figure: str | None = None, layout: str | None = "constrain
             raise ContextError(f"panel {pid!r} is an image panel; it is placed, not drawn")
         size = (mm_to_in(entry["place"]["w"]), mm_to_in(entry["place"]["h"]))
         f = plt.figure(figsize=size, dpi=72, layout=layout)
-        f._idofig = {"panel": pid, "figure": ctx.figure_id, "size_in": size}  # what each save draws it at
+        f._idofig = {"panel": pid, "figure": ctx.figure_id, "size_in": size,  # what each save draws it at
+                     "size_mm": [round(float(entry["place"][k]), 3) for k in ("w", "h")]}  # as the lock says sizes
         out.append((name, f))
     return Panels(ctx, out)
 
@@ -281,6 +282,9 @@ class SaveReport:
     invalid: dict[str, list[dict]] = field(default_factory=dict)
     warnings: dict[str, list[str]] = field(default_factory=dict)
     figure_svg: str | None = None
+    # pid → {style: sha256 of the style.json bytes applied (None: none), size: [w, h] mm drawn at} (0.26.3): what
+    # a build records it drew from, so an edit landing between its fingerprint and this save is never taken as drawn
+    drew: dict[str, dict] = field(default_factory=dict)
 
 
 def _finite(box) -> bool:
@@ -589,7 +593,10 @@ def _save_one(ctx: Context, pid: str, fig, report: SaveReport) -> tuple[str, str
     from .svgpost import finish_panel_svg
 
     style_path = ctx.project.panel_dir(ctx.figure_id, pid) / "style.json"
-    style = S.load_style(style_path)
+    raw = style_path.read_bytes() if style_path.is_file() else None  # read once: what is applied is what is hashed
+    style = S.parse_style(style_path, raw)
+    report.drew[pid] = {"style": None if raw is None else sha256_bytes(raw),
+                        "size": getattr(fig, "_idofig", {}).get("size_mm")}
     sreport = styling.StyleReport()
 
     table = naming.assign_structural(fig)
@@ -929,7 +936,8 @@ def save(*objs, figure: str | None = None) -> SaveReport:
         from .build import current_versions
 
         write_atomic(ctx.output_dir / "_run.json",
-                     dump_json({"discovered": _discovered(ctx.project.root), "versions": current_versions()}))
+                     dump_json({"discovered": _discovered(ctx.project.root), "versions": current_versions(),
+                                "drew": report.drew}))
     else:
         for pid, svg, manifest in outputs:
             d = ctx.project.panel_dir(ctx.figure_id, pid)

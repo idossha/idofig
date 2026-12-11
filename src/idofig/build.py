@@ -609,21 +609,25 @@ def run_producer(project: Project, fid: str, doc: dict, producer: dict, panels: 
     return RunResult(producer["id"], panels, True, seconds, output)
 
 
-def _versions_from(staging: Path) -> tuple[list[str], dict]:
+def _versions_from(staging: Path) -> tuple[list[str], dict, dict]:
     try:
         run = read_json(staging / "_run.json")
-        return list(run.get("discovered", [])), dict(run.get("versions", {}))
+        return list(run.get("discovered", [])), dict(run.get("versions", {})), dict(run.get("drew") or {})
     except (FileNotFoundError, ValueError):
-        return [], {}
+        return [], {}, {}
 
 
 def _record_build(project: Project, fid: str, doc: dict, producer: dict, panels: list[str], discovered: list[str],
-                  versions: dict, lock: dict, *, before: dict | None = None) -> None:
+                  versions: dict, lock: dict, *, before: dict | None = None, drew: dict | None = None) -> None:
     """Record what ``panels`` were built from.
 
     ``before`` holds the fingerprints taken *before* the producer ran (``files``, ``own``,
     ``journal``). An input edited while the producer was running must leave the panel stale,
     so the lock records what the run saw, never what is on disk after it.
+
+    ``drew`` (0.26.3, ``_run.json``; absent from an older producer's idofig): each panel's style and size as its
+    save read them — an edit landing between ``before`` and the save was drawn, and a warm result of the
+    fingerprinted file, compared with that drawing, was remembered as a divergence.
     """
     journal_sha = before["journal"] if before else _journal_sha(project, doc)
     files = _producer_files(project, producer, discovered)
@@ -641,6 +645,9 @@ def _record_build(project: Project, fid: str, doc: dict, producer: dict, panels:
     for pid in panels:
         pdir = project.panel_dir(fid, pid)
         own = before["own"][pid] if before else _panel_own(project, fid, doc, pid)
+        d = (drew or {}).get(pid) or {}
+        own = {**own, **({"style": d["style"]} if "style" in d else {}),  # None: drawn with no style.json
+               **({"size": d["size"]} if d.get("size") is not None else {})}
         try:  # just written, by the producer's own idofig maybe: 0.2.2 wrote a NaN into some
             drawn = drawn_under(read_json(pdir / "manifest.json"))
         except ValueError:
@@ -758,8 +765,9 @@ def build(project: Project, figure_ids: list[str] | None = None, *, only: list[s
                             dest.mkdir(parents=True, exist_ok=True)
                             os.replace(staging / pid / "panel.svg", dest / "panel.svg")
                             os.replace(staging / pid / "manifest.json", dest / "manifest.json")
-                        discovered, versions = _versions_from(staging)
-                        _record_build(project, fid, doc, producer, wanted, discovered, versions, lock, before=before)
+                        discovered, versions, drew = _versions_from(staging)
+                        _record_build(project, fid, doc, producer, wanted, discovered, versions, lock, before=before,
+                                      drew=drew)
                         _record_failure(project, fid, producer["id"], None)
                     elif result.error != "cancelled":
                         shared = _shared(producer, before["files"], journal_sha)

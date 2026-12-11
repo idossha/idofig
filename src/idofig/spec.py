@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 from . import pieces as PC
 from .errors import NotJSONError, SpecError
-from .fsutil import read_json, write_json
+from .fsutil import loads, read_json, write_json
 from .project import ID_RE
 from .props import _num as _num_check
 from .props import SCHEMA_3_PROPS, VERTICES, is_color, is_finite_number, ratios_problem, vertices_problem
@@ -1126,9 +1126,18 @@ def update_panel_style(path: Path | str, props: dict) -> tuple[dict, dict]:
 def load_style(path: Path | str) -> dict:
     """The style file, or an empty one when it does not exist."""
     path = Path(path)
-    if not path.exists():
+    return parse_style(path, path.read_bytes() if path.exists() else None)
+
+
+def parse_style(path: Path | str, data: bytes | None) -> dict:
+    """The style file ``path`` from ``data``, its bytes as a caller read them once (None: absent): a save hashes
+    what it applies (0.26.3), and a second read could see another edit."""
+    if data is None:
         return {"schema": STYLE_SCHEMA, "parts": {}}
-    doc = read_json(path)  # not JSON: a SpecError naming the file
+    try:
+        doc = loads(data.decode("utf-8"))
+    except ValueError as exc:  # UnicodeDecodeError too: a SpecError naming the file, as read_json says it
+        raise NotJSONError(path, [f"not valid JSON: {exc}"]) from None
     problems = validate_style(doc)
     if problems:
         raise SpecError(path, problems)

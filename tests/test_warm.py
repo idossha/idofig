@@ -764,6 +764,59 @@ def test_a_build_decides_only_the_results_it_drew_from_their_files(client, proje
     assert not client.events("warm.confirmed") and not client.events("warm.diverged")
 
 
+UNDONE_MID_RUN_SCRIPT = '''
+import json, os
+from pathlib import Path
+import idofig as idf
+
+p = idf.panels("a")
+ax = p["a"].subplots()
+idf.name(ax, "main")
+ax.bar([0, 1, 2], [1, 3, 2], color="#1f77b4", edgecolor="white")
+ax.set_title("t")
+# The undo landing while a build runs this script: after the build fingerprinted style.json, before this save reads it.
+undo = Path(os.environ.get("UNDO_MID_RUN", "/nonexistent"))
+if undo.is_file():
+    style = Path(__file__).parent / "panels" / "a" / "style.json"
+    text = json.loads(undo.read_text())["style"]
+    style.unlink(missing_ok=True) if text is None else style.write_text(text)
+    undo.unlink()
+idf.save(p)
+'''
+
+
+def test_an_override_undone_while_the_confirming_build_runs_is_dropped_never_diverged(project, monkeypatch, tmp_path):
+    """0.26.3: a build fingerprinted style.json before running the script, and the script read it at its save.
+    An undo between the two drew the panel without the override while the lock said with it — equal to the
+    warm result's — so the confirmation compared a preview of the override with a drawing of its undo and
+    remembered a divergence that switched the panel's previews off. The lock records what the run read."""
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 0.3)
+    undo = tmp_path / "undo.json"
+    monkeypatch.setenv("UNDO_MID_RUN", str(undo))
+    c, style = _warm_panel(project, UNDONE_MID_RUN_SCRIPT)
+    try:
+        c.srv.warm.schedule_confirm = lambda fid: None  # the build below is the confirming one
+        before = style.read_text() if style.is_file() else None
+        S.update_style(style, "main.title", {"color": "#cc0000"})
+        reply = c.call("warm_save", figure="fig-1", panels=["a"])
+        seq = reply["result"]["panels"]["a"]["seq"]
+        undo.write_text(json.dumps({"style": before}))
+        build(project)
+        assert not undo.exists(), "the script did not undo mid-run"
+        c.srv.warm.after_build("fig-1")
+        ev = c.event("warm.dropped")
+        assert ev["seq"] == {"a": seq} and ev["code"] == "superseded"
+        assert not c.events("warm.diverged") and not c.events("warm.confirmed")
+        assert W._read_record(project)["diverged"] == {}
+        # the build drew the undone file and says so: fresh, and the next edit is previewed warm
+        assert figure_status(project, "fig-1").panels[0].state == "fresh"
+        assert b"#cc0000" not in (project.panel_dir("fig-1", "a") / "panel.svg").read_bytes()
+        S.update_style(style, "main.title", {"color": "#00aa00"})
+        assert c.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]["state"] == "warm"
+    finally:
+        c.close()
+
+
 def test_what_is_remembered_holds_for_its_versions_survives_a_corrupt_file_and_is_bounded(project):
     build(project)
     fp = "f" * 64
