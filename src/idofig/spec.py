@@ -1168,11 +1168,10 @@ def move_style(path: Path | str, old: str, new: str) -> tuple[dict, dict]:
     return before, after
 
 
-def update_style(path: Path | str, part: str, props: dict | None) -> tuple[dict, dict]:
-    """Merge ``props`` into one part's overrides (a ``None`` value removes that property;
-    ``props=None`` removes the part's overrides). Read fresh, validate, write atomically."""
-    path = Path(path)
-    before = load_style(path)
+def merge_style(before: dict, part: str, props: dict | None) -> dict:
+    """``before`` with ``props`` merged into one part's overrides (a ``None`` value removes that
+    property; ``props=None`` removes the part's overrides), its schema set; not validated. What
+    :func:`update_style` writes, and each edit of a batch (``update_styles``, 0.28.0) applies in turn."""
     after = copy.deepcopy(before)
     parts = after.setdefault("parts", {})
     if props is None:
@@ -1199,12 +1198,24 @@ def update_style(path: Path | str, part: str, props: dict | None) -> tuple[dict,
         else:
             parts.pop(part, None)
     after["schema"] = style_schema(after)
+    return after
+
+
+def style_changed(path: Path, before: dict, after: dict) -> bool:
+    """Whether :func:`update_style` writes ``after`` over ``before``: when it differs — an edit that
+    removes the last override still writes, so the file says so — never to make a file that held nothing."""
+    return after != before and (bool(after.get("parts")) or path.exists())
+
+
+def update_style(path: Path | str, part: str, props: dict | None) -> tuple[dict, dict]:
+    """Merge ``props`` into one part's overrides (a ``None`` value removes that property;
+    ``props=None`` removes the part's overrides). Read fresh, validate, write atomically."""
+    path = Path(path)
+    before = load_style(path)
+    after = merge_style(before, part, props)
     problems = validate_style(after)
     if problems:
         raise SpecError(path, problems)
-    if after != before:
-        if parts:
-            write_json(path, after)
-        elif path.exists():
-            write_json(path, after)
+    if style_changed(path, before, after):
+        write_json(path, after)
     return before, after

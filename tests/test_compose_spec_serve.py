@@ -164,6 +164,64 @@ def test_an_edit_waits_for_another_writer_instead_of_dropping_its_entry(project)
     assert parts["main.ylabel"] == {"fontsize": 7} and parts["main.xlabel"] == {"fontsize": 9}
 
 
+def test_update_styles_writes_many_parts_over_panels_as_one_edit_and_one_undo(project):
+    # 0.28.0: a style popup's recolour wrote 182 parts over 8 panels one update_style at a time (2.3 s,
+    # files through partial states). Expectations are the props asked, read back as JSON.
+    build(project)
+    srv = Server(project, out=io.StringIO())
+    a, b = (project.panel_dir("fig-1", p) / "style.json" for p in ("a", "b"))
+    S.update_style(b, "main.ylabel", {"fontsize": 7})
+    b_before = read(b)
+    edits = [{"panel": "a", "part": "main.xlabel", "props": {"fontsize": 9}},
+             {"panel": "a", "part": "main.ylabel", "props": {"color": "#2a9d8f"}},
+             {"panel": "b", "part": "main.xlabel", "props": {"fontsize": 8}},
+             {"panel": "b", "part": "main.ylabel", "props": {"fontsize": None}}]
+    reply, _ = _rpc(srv, "update_styles", figure="fig-1", edits=edits, origin="canvas")
+    res = reply["result"]
+    assert res["panels"] == ["a", "b"] and [f["panel"] for f in res["files"]] == ["a", "b"]
+    assert json.loads(read(a))["parts"] == {"main.xlabel": {"fontsize": 9}, "main.ylabel": {"color": "#2a9d8f"}}
+    assert json.loads(read(b))["parts"] == {"main.xlabel": {"fontsize": 8}}
+    assert [f["after_sha"] for f in res["files"]] == [sha256_file(a), sha256_file(b)]
+    # one engine undo over both files: a did not exist, b held its one override
+    assert {u["path"]: u["text"] for u in res["undo"]} == {"figures/fig-1/panels/a/style.json": None,
+                                                          "figures/fig-1/panels/b/style.json": b_before}
+    reply, _ = _rpc(srv, "undo_list", figure="fig-1")
+    assert [(r["kind"], r["origin"]) for r in reply["result"]["undos"]][:1] == [("styles", "canvas")]
+    reply, _ = _rpc(srv, "restore", files=res["undo"])
+    assert "result" in reply, reply
+    assert not a.exists() and read(b) == b_before
+
+
+def test_update_styles_refuses_whole_naming_every_part_and_writes_nothing(project):
+    build(project)
+    srv = Server(project, out=io.StringIO())
+    a, b = (project.panel_dir("fig-1", p) / "style.json" for p in ("a", "b"))
+    S.update_style(a, "main.ylabel", {"fontsize": 7})
+    before = (read(a), b.exists())
+    reply, _ = _rpc(srv, "update_styles", figure="fig-1", edits=[
+        {"panel": "a", "part": "main.xlabel", "props": {"fontsize": 9}},
+        {"panel": "b", "part": "main.nope", "props": {"fontsize": 9}},
+        {"panel": "a", "part": "main.ylabel", "props": {"fontsize": "big"}}])
+    problems = reply["error"]["data"]["problems"]
+    assert any(p.startswith("b/main.nope:") for p in problems) and any(p.startswith("a/main.ylabel:") for p in problems)
+    assert (read(a), b.exists()) == before
+    reply, _ = _rpc(srv, "undo_list", figure="fig-1")
+    assert not any(r["kind"] == "styles" for r in reply["result"]["undos"])
+
+
+def test_update_styles_that_change_nothing_write_nothing_and_issue_no_undo(project):
+    build(project)
+    srv = Server(project, out=io.StringIO())
+    a = project.panel_dir("fig-1", "a") / "style.json"
+    S.update_style(a, "main.xlabel", {"fontsize": 9})
+    mtime = a.stat().st_mtime_ns
+    reply, _ = _rpc(srv, "update_styles", figure="fig-1", edits=[
+        {"panel": "a", "part": "main.xlabel", "props": {"fontsize": 9}},
+        {"panel": "b", "part": "main.xlabel", "props": None}])
+    assert reply["result"] == {"panels": [], "files": [], "undo": []}
+    assert a.stat().st_mtime_ns == mtime and not (project.panel_dir("fig-1", "b") / "style.json").exists()
+
+
 def test_locate_finds_the_line_that_makes_a_part(project):
     from idofig.locate import locate
 

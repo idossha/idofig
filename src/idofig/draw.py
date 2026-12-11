@@ -348,18 +348,33 @@ def _collection_extent(coll):
     transform, offset_trf, offsets, paths = coll._prepare_points()
     transforms = coll.get_transforms()
     offsets = np.asarray(offsets, dtype=float)
+    # The same paths through the same transforms box the same (0.28.0): a save measures a collection
+    # more than once, and a cortex's 82k triangles took 0.2–0.4 s each time. Only affine transforms are
+    # compared by their matrix; anything else is measured again.
+    key = None
+    if transform.is_affine and offset_trf.is_affine:
+        key = (transform.frozen().get_matrix().tobytes(), offset_trf.frozen().get_matrix().tobytes(),
+               np.asarray(transforms).tobytes(), offsets.tobytes())
+        hit = coll.__dict__.get("_idofig_extent")
+        if hit is not None and hit[0] == key and hit[1] is paths:
+            return hit[2]
     # A mark at NaN or inf is not drawn, but the extents count it at display (0, 0): a scatter
     # with one NaN point was boxed to its axes' corner. Its size and path go with it.
     keep = np.isfinite(offsets).all(axis=1)
-    if not keep.all():
-        if not keep.any():
-            return None
-        if len(transforms) == len(offsets):
-            transforms = transforms[keep]
-        if len(paths) == len(offsets):
-            paths = [p for p, k in zip(paths, keep) if k]
-        offsets = offsets[keep]
-    return get_path_collection_extents(transform.frozen(), paths, transforms, offsets, offset_trf.frozen())
+    box = None
+    if keep.any():
+        kept_paths, kept_transforms, kept_offsets = paths, transforms, offsets
+        if not keep.all():
+            if len(transforms) == len(offsets):
+                kept_transforms = transforms[keep]
+            if len(paths) == len(offsets):
+                kept_paths = [p for p, k in zip(paths, keep) if k]
+            kept_offsets = offsets[keep]
+        box = get_path_collection_extents(transform.frozen(), kept_paths, kept_transforms, kept_offsets,
+                                          offset_trf.frozen())
+    if key is not None:
+        coll.__dict__["_idofig_extent"] = (key, paths, box)
+    return box
 
 
 def _extent(artist, renderer):

@@ -328,20 +328,152 @@ def test_rapid_edits_are_batched_and_the_latest_wins(client, project, tmp_path):
 
 
 def test_removing_a_sticky_override_is_not_previewed_and_the_worker_runs_its_script_again(client, project, tmp_path):
+    # rotation is not one a worker puts back (styling.REVERSIBLE; a 3D axis label's turn goes with it)
     style = project.panel_dir("fig-1", "a") / "style.json"
-    S.update_style(style, "main.xlabel", {"color": "#cc0000"})
+    S.update_style(style, "main.xlabel", {"rotation": 10})
     build(project)
     client.call("warm_start", figure="fig-1")
     client.event("warm.ready")
-    S.update_style(style, "main.xlabel", {"color": None})
+    S.update_style(style, "main.xlabel", {"rotation": None})
     r = client.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]
-    assert r["state"] == "refused" and r["code"] == "removed-override" and "main.xlabel.color" in r["reason"]
+    assert r["state"] == "refused" and r["code"] == "removed-override" and "main.xlabel.rotation" in r["reason"]
     # 0.22 refused every later edit of the panel until its script changed: the worker now restarts
     client.wait(lambda m: len(client.events("warm.ready")) == 2)
     S.update_style(style, "main.xlabel", {"fontsize": 9})
     reply = client.call("warm_save", figure="fig-1", panels=["a"])
     assert reply["result"]["panels"]["a"]["state"] == "warm"
     assert _warm_bytes(project, reply, "a") == _cold(project, tmp_path, "cold")["a"]
+
+
+REVERSIBLE_SCRIPT = '''
+import numpy as np
+import idofig as idf
+
+p = idf.panels("a")
+f = p["a"]
+ax = f.subplots()
+idf.name(ax, "main")
+ax.plot([0, 1, 2], [1, 3, 2], marker="o", label="one")
+ax.bar([0, 1, 2], [1, 2, 1.5], color="#1f77b4", label="bars")
+sc = ax.scatter([0.2, 1.2, 1.8], [2, 1, 2.5], c=[0, 1, 2], cmap="viridis")
+ax.scatter([0.5, 1.5], [0.5, 2.5], facecolor="#888888", edgecolor="#222222")
+im = ax.imshow([[0, 1], [2, 3]], cmap="viridis", extent=(0, 2, 0, 3), alpha=0.9)
+cb = idf.colorbar(sc, ax=ax, name="level")
+cb.set_ticks([0, 1, 2], labels=["0", "1", "2"])
+ax.set_title("title")
+ax.set_xlabel("x")
+ax.legend()
+idf.save(p)
+'''
+
+
+def test_an_override_removed_is_previewed_warm_as_its_script_draws_it(project, monkeypatch, tmp_path):
+    """0.28.0: removing an override of a property a worker puts back (styling.REVERSIBLE) is previewed, equal
+    to a cold build, not refused (`removed-override` made the worker run its script again, ~30 s for a heavy
+    one, after every undo); and set again afterwards it still equals cold. The expected bytes are a fresh
+    build of a copy of the same files (`_cold_one`)."""
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 30)  # never confirmed here: each save is compared cold
+    write(project.root / "figures/fig-1/make.py", REVERSIBLE_SCRIPT)
+    doc = json.loads(read(project.figure_json("fig-1")))
+    doc["producers"][0]["panels"] = ["a"]
+    doc["panels"] = [p for p in doc["panels"] if p["id"] == "a"]
+    project.figure_json("fig-1").write_text(json.dumps(doc))
+    build(project)
+    parts = json.loads(read(project.panel_dir("fig-1", "a") / "manifest.json"))["parts"]
+    of = lambda kind, role=None: next(n for n, p in parts.items()  # noqa: E731
+                                      if p.get("kind") == kind and not p.get("group") and (role is None or p.get("role") == role))
+    line, patch, image = of("line", "series"), of("patch"), of("image")
+    colls = [n for n, p in parts.items() if p.get("kind") == "collection" and "level" not in n and not p.get("group")]
+    coll = next(n for n in colls if parts[n].get("props", {}).get("cmap"))
+    plain = next(n for n in colls if not parts[n].get("props", {}).get("cmap"))
+    edits = {"main.title": {"color": "#cc0000", "fontsize": 9, "fontweight": "bold", "fontstyle": "italic",
+                            "alpha": 0.5, "text": "edited"},
+             "main.xlabel": {"visible": False},
+             line: {"color": "#2a9d8f", "linewidth": 2.5, "markersize": 7, "alpha": 0.6, "markerfacecolor": "#e9c46a",
+                    "markeredgecolor": "#264653"},
+             plain: {"facecolor": "#f4a261", "edgecolor": "#e76f51", "alpha": 0.5},
+             patch: {"facecolor": "#e76f51", "edgecolor": "#264653", "linewidth": 1.5, "hatch": "//", "alpha": 0.7},
+             image: {"cmap": "gray_r", "alpha": 0.8},
+             "main.yaxis": {"visible": False}}
+    style = project.panel_dir("fig-1", "a") / "style.json"
+    c = Client(project)
+    try:
+        c.call("warm_start", figure="fig-1")
+        c.event("warm.ready")
+        for i, todo in enumerate([edits, None, {line: {"color": "#111111"}, image: {"cmap": "magma"}}]):
+            style.unlink(missing_ok=True)
+            for part, props in (todo or {}).items():
+                S.update_style(style, part, props)
+            if todo is None:
+                write(style, json.dumps({"schema": 2, "parts": {}}))
+            reply = c.call("warm_save", figure="fig-1", panels=["a"])
+            assert reply["result"]["panels"]["a"]["state"] == "warm", (i, reply)
+            assert _warm_bytes(project, reply, "a") == _cold_one(project, tmp_path, f"r{i}"), i
+        # a mappable a colorbar follows is not put back: set again, its colorbar redraws its ticks and drops
+        # the labels the script set by hand ("0" drawn "0.00") — its removal waits for the script
+        S.update_style(style, coll, {"cmap": "magma"})
+        assert c.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]["state"] == "warm"
+        S.update_style(style, coll, {"cmap": None})
+        r = c.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]
+        assert r["state"] == "refused" and r["code"] == "removed-override" and f"{coll}.cmap" in r["reason"], r
+    finally:
+        c.close()
+
+
+def test_an_override_the_worker_was_born_with_is_previewed_when_removed(client, project, tmp_path):
+    """The first edit of a panel is often cold (its worker `starting`); the worker then boots on a style.json
+    that holds the edit, and its undo removes an override no warm save of this worker set. Measured 2026-12-11:
+    refused `removed-override` because the part's kind was read from a save not made yet."""
+    style = project.panel_dir("fig-1", "a") / "style.json"
+    S.update_style(style, "main.xlabel", {"color": "#cc0000"})
+    build(project)
+    client.call("warm_start", figure="fig-1")
+    client.event("warm.ready")
+    S.update_style(style, "main.xlabel", {"color": None})
+    reply = client.call("warm_save", figure="fig-1", panels=["a"])
+    assert reply["result"]["panels"]["a"]["state"] == "warm", reply
+    assert _warm_bytes(project, reply, "a") == _cold(project, tmp_path, "cold")["a"]
+
+
+SURFACE_SCRIPT = '''
+import numpy as np
+import idofig as idf
+
+p = idf.panels("a")
+f = p["a"]
+ax = f.add_subplot(projection="3d")
+idf.name(ax, "main")
+t = np.linspace(0, 2 * np.pi, 24)
+x, y = np.meshgrid(t, t)
+surf = ax.plot_trisurf(x.ravel(), y.ravel(), (np.sin(x) * np.cos(y)).ravel(), cmap="viridis")
+idf.save(p)
+'''
+
+
+def test_a_shaded_surfaces_colormap_removed_is_previewed_as_drawn(project, monkeypatch, tmp_path):
+    """Only what an override set is put back (measured 2026-12-11: a cortex panel's colormap undo diverged,
+    because putting back a face colour nobody set recomputes a 3D collection's shaded colours flat)."""
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 30)
+    write(project.root / "figures/fig-1/make.py", SURFACE_SCRIPT)
+    doc = json.loads(read(project.figure_json("fig-1")))
+    doc["producers"][0]["panels"] = ["a"]
+    doc["panels"] = [p for p in doc["panels"] if p["id"] == "a"]
+    project.figure_json("fig-1").write_text(json.dumps(doc))
+    build(project)
+    parts = json.loads(read(project.panel_dir("fig-1", "a") / "manifest.json"))["parts"]
+    surf = next(n for n, p in parts.items() if p.get("kind") == "collection" and p.get("props", {}).get("cmap"))
+    style = project.panel_dir("fig-1", "a") / "style.json"
+    c = Client(project)
+    try:
+        c.call("warm_start", figure="fig-1")
+        c.event("warm.ready")
+        for i, props in enumerate([{"cmap": "magma", "alpha": 0.6}, {"cmap": None, "alpha": None}]):
+            S.update_style(style, surf, props)
+            reply = c.call("warm_save", figure="fig-1", panels=["a"])
+            assert reply["result"]["panels"]["a"]["state"] == "warm", (i, reply)
+            assert _warm_bytes(project, reply, "a") == _cold_one(project, tmp_path, f"s{i}"), i
+    finally:
+        c.close()
 
 
 PER_SAVE_SCRIPT = '''

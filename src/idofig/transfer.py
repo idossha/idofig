@@ -801,7 +801,7 @@ def transfer_panel(project: Project, fid: str, pid: str, *, mode: str, to: str |
 # The record's own `expect_sha` is what a restore compares (0.20.0): 0.18–0.19 keyed the record by
 # path and text and compared the caller's sha, so an old undo re-sent with each file's current sha
 # rolled figure.json back past every later edit, silently.
-UNDO_KEPT = 64  # the newest records; an older undo is not a step an editor still offers
+UNDO_KEPT = 256  # the newest records (0.28.0: 64; every popup write is one now, update_styles); an older undo is not a step an editor still offers
 UNDO_MAX_AGE_S = 7 * 24 * 3600  # nor one a week old: its files have moved on, and nothing would say so
 
 

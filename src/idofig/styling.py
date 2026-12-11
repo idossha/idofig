@@ -262,7 +262,66 @@ def _all_stroke(coll: Any) -> bool:
     return all(len(line) <= 2 for path in coll.get_paths() for line in path.to_polygons(closed_only=False))
 
 
+# What a warm worker can put back of an artist as the script left it (0.28.0, SPEC.md *Edits land warm*):
+# per kind, the properties whose setter takes back exactly what its getter (or the attribute named) gave.
+# A removed override of one of these is previewed warm; any other stays set on a live figure, and its
+# removal waits for the script (`removed-override`). Measured warm == cold in tests/test_warm.py for each.
+REVERSIBLE = {
+    "text": ("visible", "alpha", "color", "fontsize", "fontweight", "fontstyle", "fontfamily", "text"),
+    "line": ("visible", "alpha", "color", "linewidth", "markersize", "markerfacecolor", "markeredgecolor"),
+    "patch": ("visible", "alpha", "facecolor", "edgecolor", "color", "linewidth", "hatch"),
+    "collection": ("visible", "alpha", "cmap", "facecolor", "edgecolor"),
+    "image": ("visible", "alpha", "cmap"),
+    "axes": ("visible",),
+    "axis": ("visible",),
+}
+# Read as the setter takes it back, where the getter answers something else: a patch's or collection's
+# colours as given (before its alpha), a patch's width as stored, a marker's colour as given ("auto"
+# follows the line's colour; what the getter resolves it to would not).
+_STATE = {("patch", "facecolor"): "_original_facecolor", ("patch", "edgecolor"): "_original_edgecolor",
+          ("patch", "linewidth"): "_linewidth", ("collection", "facecolor"): "_original_facecolor",
+          ("collection", "edgecolor"): "_original_edgecolor", ("line", "markerfacecolor"): "_markerfacecolor",
+          ("line", "markeredgecolor"): "_markeredgecolor"}
+# Put back in this order: a patch's or collection's alpha recolours from the colours it was given.
+_PUT_ORDER = ("alpha", "facecolor", "edgecolor", "color", "markerfacecolor", "markeredgecolor", "linewidth",
+              "markersize", "hatch", "cmap", "fontsize", "fontweight", "fontstyle", "fontfamily", "text", "visible")
+# Set only in a warm worker (idofig.warm): {id(artist): (artist, kind, {prop: what the script left})}, each prop
+# read the first time an override sets it, so every value is the script's; None in every other run (a build).
+# Only what was set is put back: a 3D collection's setters also recompute its shaded colours, so putting
+# back a face colour nobody set redrew a lit surface flat (measured 2026-12-11, a cortex panel diverged).
+ORIGINALS: dict | None = None
+
+
+def _was(artist: Any, kind: str, key: str) -> Any:
+    """What ``key`` of ``artist`` is now, read as its setter takes it back."""
+    attr = _STATE.get((kind, key))
+    return getattr(artist, attr) if attr else getattr(artist, f"get_{key}")()
+
+
+def revert_overrides() -> None:
+    """Every artist a warm worker's saves restyled put back as its script left it, for the properties
+    ``REVERSIBLE`` names (0.28.0): a save then applies style.json from there, so an override removed
+    since the last save is drawn as the script drew it — as a run of the script draws it."""
+    for artist, kind, was in (ORIGINALS or {}).values():
+        for key in sorted(was, key=_PUT_ORDER.index):
+            getattr(artist, f"set_{key}")(was[key])
+            solids_again = artist.__dict__.get("_idofig_set")
+            if solids_again:
+                solids_again.pop(key, None)  # a colorbar's own override, set again on new solids: gone with it
+
+
+def reversible(kind: str | None, key: str) -> bool:
+    """Whether a warm worker previews the removal of ``key`` on a part of ``kind`` (None: a pattern, which
+    may match any kind)."""
+    return key in REVERSIBLE.get(kind, ()) if kind else all(key in keys for keys in REVERSIBLE.values())
+
+
 def _set(artist: Any, kind: str, key: str, value: Any) -> None:
+    if ORIGINALS is not None and key in REVERSIBLE.get(kind, ()):
+        was = ORIGINALS.setdefault(id(artist), (artist, kind, {}))[2]
+        for k in ("facecolor", "edgecolor") if (kind, key) == ("patch", "color") else (key,):  # a patch's colour is both
+            if k not in was:
+                was[k] = _was(artist, kind, k)
     if key in _MOVES:  # recorded now, applied once the layout is frozen (apply_offsets, axes_transforms)
         setattr(artist, f"_idofig_{key}", float(value))
     elif key == P.VERTICES:  # recorded now, applied once the layout is frozen (apply_vertices)

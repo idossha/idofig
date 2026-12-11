@@ -97,15 +97,25 @@ class MeshCollection(Poly3DCollection):
         corners), furthest first, colours in that order, and the same returned zorder (the
         nearest corner's depth)."""
         n = len(self._idofig_normals)
-        vecw = np.dot(self.axes.M, self._idofig_vec)
-        corners = (vecw[:3] / vecw[3]).T.reshape(n, 3, 3)
-        depth = self._zsortfunc(corners[..., 2], axis=-1)
-        order = np.argsort(-depth, kind="stable")  # stable: a tie keeps the file's order
-        PolyCollection.set_verts(self, corners[order, :, :2], self._closed)
+        # A save draws a figure several times (layout, measuring, the SVG) from one view: the same M
+        # projects to the same paths, so the ~80k Paths `set_verts` makes are made once per view (0.28.0;
+        # 40% of a cortex producer's run was this and _collection_extent). Same inputs, same paths: no byte changes.
+        key = (self.axes.M.tobytes(), self._zsortfunc, self._closed)
+        hit = getattr(self, "_idofig_projected", None)
+        if hit is not None and hit[0] == key and self._paths is hit[1]:
+            order, zmin = hit[2], hit[3]
+        else:
+            vecw = np.dot(self.axes.M, self._idofig_vec)
+            corners = (vecw[:3] / vecw[3]).T.reshape(n, 3, 3)
+            depth = self._zsortfunc(corners[..., 2], axis=-1)
+            order = np.argsort(-depth, kind="stable")  # stable: a tie keeps the file's order
+            PolyCollection.set_verts(self, corners[order, :, :2], self._closed)
+            zmin = np.min(corners[..., 2])
+            self._idofig_projected = (key, self._paths, order, zmin)
         self._facecolors2d = self._facecolor3d[order]
         edge = self._edgecolor3d
         self._edgecolors2d = edge[order] if len(edge) == n else edge
-        return np.min(corners[..., 2])
+        return zmin
 
     def _light(self) -> np.ndarray:
         """AMBIENT + DIFFUSE·|n·v| per face: v is the direction to the viewer (``_view_w``, set by

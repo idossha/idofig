@@ -42,7 +42,7 @@ from pathlib import Path
 # Measured on five real figures (SPEC.md, *Edits land warm*).
 CONFIRM_AFTER_S = 1.5  # a run of the script confirms the warm results once a figure's edits pause this long
 IDLE_S = 600  # a worker no edit has used for ten minutes exits
-MAX_WORKERS = 3  # live producers per server; the least recently used one is stopped beyond
+MAX_WORKERS = 8  # live producers per server (0.28.0: 3 — one three-producer figure evicted every other); memory is the bound that matters (budget_mb)
 # A script that has not saved its panels by then is given up on (a producer's `timeout_s` wins, as for a
 # cold run): the slowest real producer measured booted in 35 s.
 BOOT_TIMEOUT_S = 300
@@ -148,7 +148,28 @@ def worker(argv: list[str]) -> int:
     from ._version import __version__
     from .units import mm_to_in
 
+    from . import styling
+
     kept: dict[str, tuple] = {}
+    # Each restyled artist as its script left it (0.28.0): a save puts the reversible properties back first,
+    # so an override removed since is previewed, not refused (styling.REVERSIBLE).
+    styling.ORIGINALS = {}
+    kinds: dict[str, dict] = {}  # panel → {part: kind}, from the manifest its last save wrote, else its build's
+
+    def kinds_of(pid: str, ctx, manifest: str | None = None) -> dict:
+        if manifest is None and pid in kinds:
+            return kinds[pid]
+        try:
+            # before its first warm save, the build's manifest: a part's kind is the script's, whatever its style
+            text = manifest if manifest is not None else (ctx.project.panel_dir(ctx.figure_id, pid) / "manifest.json").read_text(encoding="utf-8")
+            parts = json.loads(text).get("parts", {})
+            # A mappable a colorbar follows is not put back: its colormap set again redraws the colorbar,
+            # whose ticks then lose labels the script set by hand ("0" drawn "0.00", measured 2026-12-11).
+            followed = {p.get("follows") for p in parts.values() if p.get("follows")}
+            kinds[pid] = {n: (None if n in followed else p.get("kind")) for n, p in parts.items()}
+        except (OSError, ValueError, AttributeError, TypeError):
+            kinds[pid] = {}
+        return kinds[pid]
 
     def hook(ctx, figs):
         for pid, fig in figs:
@@ -210,7 +231,9 @@ def worker(argv: list[str]) -> int:
             except Exception as exc:  # noqa: BLE001 — an invalid file: the run of the script says so
                 refused[pid] = {"code": "unreadable", "reason": f"cannot read its files ({exc})"}
                 continue
-            gone = sorted(f"{a}.{b}" for a, b in applied[pid] - _keys(style))
+            known = kinds_of(pid, ctx)
+            gone = sorted(f"{a}.{b}" for a, b in applied[pid] - _keys(style)
+                          if not styling.reversible(None if "*" in a or known.get(a, "") is None else known.get(a, ""), b))
             if gone:
                 # The live figure still draws what a removed override set: previewing it would be wrong.
                 refused[pid] = {"code": "removed-override", "reason": (
@@ -222,7 +245,9 @@ def worker(argv: list[str]) -> int:
             try:
                 fig._idofig["size_in"] = size
                 _restore(where)
+                styling.revert_overrides()
                 svg, manifest = draw._save_one(ctx, pid, fig, rep := draw.SaveReport())
+                kinds_of(pid, ctx, manifest)
             except Exception as exc:  # noqa: BLE001
                 refused[pid] = {"code": "error", "reason": f"the warm save failed ({type(exc).__name__}: {exc})"}
                 continue

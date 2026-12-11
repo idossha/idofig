@@ -394,11 +394,11 @@ refused. **The engine notices a later edit (0.20.0):** each file must still hold
 `data.changed`), unless the request says `overwrite: true` — the caller's explicit choice to lose those
 edits, reported in the answer's `overwritten`. 0.18–0.19 keyed the record by path and text and compared
 the caller's sha, so an old undo re-sent with each file's current sha rolled figure.json back past
-every later edit, silently. A record lives until it is used, until 64 newer ones are issued, or for a
+every later edit, silently. A record lives until it is used, until 256 newer ones are issued (0.28.0; 64 before, when a GUI's every style edit became one — `update_styles`), or for a
 week (pruned whenever the store is read or written, safely while another server prunes it too — 0.22.0;
 0.21 raised when a record vanished between listing and reading it): an undo older than that is no step an
 editor still offers, and its files have moved on. **Why an undo is refused is machine-readable (0.22.0):**
-the error's `data.reason` is `used` (taken already), `expired` (past the 64 newest or a week) or `unknown`
+the error's `data.reason` is `used` (taken already), `expired` (past the 256 newest or a week) or `unknown`
 (never issued here, or forgotten); a used or expired record leaves an empty mark (`<key>.used`,
 `<key>.expired`) for a month (at most 1024), so a GUI whose history still holds the step can say which —
 0.21 answered one error for all three. An `overwrite: true` that replaced later work is also recorded in
@@ -1713,8 +1713,22 @@ re-saving a live figure is deterministic in matplotlib; each axes' boxes are put
 before the script's own save (the layout engine starts from the boxes it finds: re-laid out from an 88 mm
 save, a 70 mm one put its clip rectangle 1e-13 elsewhere — the same drawing under another clip-path id);
 the per-save keys (`dx_mm`, `dy_mm`, `scale`, `rotate`, `w_mm`, `h_mm`, `ncols`, `order`, `vertices`) are
-re-applied from scratch by every save; every other style key is set with matplotlib's setter and stays set,
-so **removing** one cannot be previewed (`refused`: `style overrides were removed (…)`). A worker is born
+re-applied from scratch by every save; every other style key is set with matplotlib's setter and stays set.
+**Removing an override is previewed when the worker can put the property back (0.28.0):** the first time a
+save sets an override on an artist, the worker records what the script left of every property
+`styling.REVERSIBLE` lists for its kind — text: visible, alpha, color, fontsize, fontweight, fontstyle,
+fontfamily, text; line: visible, alpha, color, linewidth, markersize; patch: visible, alpha, facecolor,
+edgecolor, color, linewidth, hatch; collection and image: visible, alpha, cmap; axes and axis: visible — and
+every save puts those back before it applies style.json, so a removed one is drawn as the script drew it
+(`test_warm`, each property set, removed and set again, equal to a cold build). Only a property an
+override set is recorded and put back (a 3D collection's setters recompute its shaded colours), and a
+part's kind is read from its last warm save's manifest, else its build's (a worker born on a style.json
+that already holds the override). **Not put back:** a mappable a colorbar `follows` — its colormap set
+again redraws the colorbar, whose ticks lose labels the script set by hand (`"0"` drawn `"0.00"`,
+measured on a real figure; only its `visible` is put back). Removing any other key cannot
+be previewed (`refused`: `style overrides were removed (…)`, code `removed-override`). 0.22–0.27 refused every
+removal, and the worker then ran its script again — 33 s for a cortex producer — so an undo of a colour
+waited for a cold build. A worker is born
 only if its own run draws every fresh panel byte for byte as the build did; otherwise it is refused and the
 divergence recorded as `run`.
 
@@ -1749,8 +1763,8 @@ pending results as `warm.dropped {failed}` (0.23 answered `build.done ok: false`
 words, and a `refused` panel of `warm_save` carries `code`; `warm.failed` carries `code` and `log` (the
 worker's log under the server's warm directory). The codes (`warm.CODES`): `no-producer`, `not-a-script`
 (its run is not an interpreter and a script), `version` (its interpreter runs another idofig), `failed` (its
-script failed or the worker ended), `timeout`, `memory`, `diverged` (remembered), `removed-override` (the
-worker runs its script again at once, so the next edit is warm — 0.22 refused every later edit of the panel),
+script failed or the worker ended), `timeout`, `memory`, `diverged` (remembered), `removed-override` (an override
+no worker puts back was removed, `REVERSIBLE`; the worker runs its script again at once, so the next edit is warm — 0.22 refused every later edit of the panel),
 `stopped` (warm_stop or an eviction while it was asked: not a failure, the next `warm_start` starts it),
 `unreadable` (style.json or figure.json is invalid), `not-saved` (its script saved no such panel), `error` (also:
 anything that goes wrong starting a worker — 0.24.0 ends it in `warm.failed` with the worker stopped; 0.23 left it
@@ -1769,7 +1783,7 @@ matplotlib nor numpy): a script that lists `sys.modules` sees `idofig.warm` and 
 the build only for panels that are **fresh**: a stale panel's first warm save is checked by its confirming
 build instead, which replaces it if it differs.
 
-**Bounds.** At most `MAX_WORKERS` (3) live producers per server, the least recently used stopped beyond.
+**Bounds.** At most `MAX_WORKERS` (8; 3 before 0.28.0, when one figure of three producers evicted every other figure's) live producers per server, the least recently used stopped beyond.
 **Memory (0.23.0)** is one budget for all of a server's workers together: `IDOFIG_WARM_MB`, else a quarter of
 the machine's physical memory (8192 MB on a 32 GB machine; 2048 when it cannot be read). A worker's
 resident memory (`ps`, once its script has drawn and after each save; its peak `ru_maxrss` when `ps`
@@ -1927,12 +1941,13 @@ once, through the same code, and prints `{result}` or `{error}`. Every method
 | `cancel` | | stops the running build and drops the queued ones |
 | `update_figure` | `figure, ops` | applies [edit operations](#edit-operations) and recomposes |
 | `update_style` | `figure, panel, part, props` | merges `props` into a part's overrides (a `null` value removes one; `props: null` resets the part) |
+| `update_styles` | `figure, edits: [{panel, part, props}], origin?` | 0.28.0: many `update_style` edits over a figure's panels as one: every edit validated (its part known to the panel's manifest, its props, the merged style.json) before any file is written, refused whole naming each problem (`panel/part: …`); each style.json changed is written once, atomically, after an undo record is issued (`undo_list` kind `styles`); answers `{panels, files: [{panel, path, after_sha}], undo}` — `undo` is what `restore {files}` takes; an edit that changes nothing writes nothing and issues no undo (`undo: []`). A piece's edit lands in its source's style.json. A GUI's multi-part write was one `update_style` per part: 182 parts over 8 panels took 2.3 s and as many undo steps |
 | `update_panel_style` | `figure, panel, props` | sets style.json's panel-wide keys — `layout` {hspace_mm, wspace_mm, pad_mm, width_ratios, height_ratios} (merged key by key; `null` removes; a ratio list is replaced whole), `trim`, `trim_mm`; answers like `update_style` |
 | `move_style` | `figure, panel, from, to` | re-attaches a detached override to a part's new name |
 | `restore` | `path, text, expect_sha` | undo: puts a figure.json or style.json back, only if unchanged since; answers the text it replaced (for redo). A style.json's undo reads figure.json only to learn whether the panel exists, without validating it (0.22.0: an invalid figure.json blocked undoing a style edit; unreadable, the panel counts as unknown — its style.json is put back if there, never made or deleted). Only `figures/<id>/figure.json` of a figure that exists, or `figures/<id>/panels/<id>/style.json` of one, valid ids both (0.18.0: with figures at the project root, any such name in the project was in reach; 0.20.0: 0.19 made `figures/Zz/panels/!!/style.json`, directories and all). A style.json is written for a panel the figure has, or put back where a removed panel's kept one is; it is deleted (undoing a panel's first style edit) only for a panel the figure has — a removed panel's kept style is never deleted, and a piece or image panel has none. A figure.json is never made or deleted |
 | `restore` | `files: [{path, text, expect_sha}], overwrite?` | undo of a step that wrote several files (a transfer's `undo`, sent whole), all or nothing; only an undo the engine issued and has not used, refused whole — `data.changed` naming the files — if any changed since, unless `overwrite: true` (0.20.0; see Moving and copying panels); answers `{restored, overwritten, warnings, compose: {figure: …}}` (0.23.0: `warnings`, what failed after the files were restored; a figure that fails to compose is `{error}`) |
 | `transfer_panel` | `figure, panel, mode: move\|copy, to?, id?, place?, origin?` | moves or copies a panel to another figure, or duplicates it (`to` omitted); a piece takes its source along, hidden; see Moving and copying panels. `origin` (0.23.0): who asked, free text (`"canvas"`, `"agent"`), kept in the undo record — made one line, at most 80 characters |
-| `undo_list` | `figure?` | 0.23.0: the engine's still-usable undo records, newest first — `{undos: [{undo, kind: "transfer", mode: "move"\|"copy"\|"duplicate", figures, files, at, origin?}]}`: `undo` is what `restore {files}` takes, `files` its paths, `figures` the figures it writes (with `figure`, only those that touch it). A record is written **before** the first figure file changes (and taken back if the write fails), so a watcher that sees a figure file change finds its undo listed already. A GUI never reads `.idofig/undo/` itself. `interrupted: true` (0.24.0): a restore of it was killed half way — sending it again completes it (*An undo killed while it writes*) |
+| `undo_list` | `figure?` | 0.23.0: the engine's still-usable undo records, newest first — `{undos: [{undo, kind: "transfer"\|"styles", mode?: "move"\|"copy"\|"duplicate", figures, files, at, origin?}]}` — `mode` for a transfer only: `undo` is what `restore {files}` takes, `files` its paths, `figures` the figures it writes (with `figure`, only those that touch it). A record is written **before** the first figure file changes (and taken back if the write fails), so a watcher that sees a figure file change finds its undo listed already. A GUI never reads `.idofig/undo/` itself. `interrupted: true` (0.24.0): a restore of it was killed half way — sending it again completes it (*An undo killed while it writes*) |
 | `new_figure` | `figure, width?, extra?` | creates a figure (`extra`: application keys) |
 | `add_panel` | `figure, panel, template?, script?, image?, place?, letter?, mesh?` | adds a drawn panel (and a producer), or an image panel; `mesh` (a project mesh file) writes the `mesh` template's producer with the file in its `inputs` |
 | `check` | `figures?, run?` | CI's verdict: fresh, reproducible, within the journal's rules; builds any figure with unconfirmed warm results first (0.22.0) |
@@ -2030,7 +2045,7 @@ reworded. Nothing is restored on any of them.
 | `invalid-content` | the text is not valid JSON, not a valid figure.json/style.json (`data.problems`), or text for a file only a deletion may touch |
 | `changed` | a file changed since the step it undoes; `data.changed` lists them (`overwrite: true` takes a transfer's undo anyway) |
 | `used` | taken already (or being taken by another server) |
-| `expired` | past the 64 newest or a week old |
+| `expired` | past the 256 newest or a week old |
 | `unknown` | never issued here, altered, or forgotten |
 | `error` | anything else (a disk error): the write is all or nothing, so nothing was restored |
 

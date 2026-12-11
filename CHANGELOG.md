@@ -4,6 +4,34 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.28.0] — unreleased
+
+### Added
+
+- **Many style edits at once, as one edit: `update_styles`.** An editor that recolours a whole figure
+  sends every part's change in one request. Every edit is checked before any file is written, and one
+  bad edit refuses them all, naming each problem; each panel's style.json is written once, and the
+  whole change is one undo (`undo_list` lists it as kind `styles`). Where an editor sent one request per
+  part, 182 parts over 8 panels took 2.3 s and as many undo steps.
+
+### Changed
+
+- **Undoing a colour, a size or a hidden part is previewed at once.** A warm preview used to refuse
+  any removed override, and then ran the panel's script again, which took 33 s for a large surface
+  figure. The worker now puts back what the script drew for the common properties before every save:
+  visibility, alpha, colours, line widths, marker sizes, fonts, text, hatches and colormaps. Each
+  preview is still checked against a cold build. Removing any other override (a rotation, say), or
+  the colormap of a plot a colorbar follows, works as before.
+- **Up to 8 producers stay warm** (was 3), within the same memory budget: a figure with three
+  producers no longer stopped every other figure's.
+- **An undo lasts for 256 later steps** (was 64), because each style edit is now one.
+
+### Fixed
+
+- **Surface panels build about a fifth faster.** A cortex producer of 82k faces took 33 s and now
+  takes 27 s, with the same bytes drawn. A save projects each mesh once per view, and measures each
+  collection once per position, where it did both again for every draw of the same figure.
+
 ## [0.27.0] — unreleased
 
 ### Added

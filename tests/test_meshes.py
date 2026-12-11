@@ -247,6 +247,30 @@ def test_the_projection_draws_what_matplotlibs_own_draws(tmp_path, view):
         assert np.array_equal(mine, matplotlib_s)
 
 
+def test_a_view_is_projected_once_and_a_new_view_or_new_paths_project_again(tmp_path, monkeypatch):
+    """0.28.0: a save draws a figure several times from one view, so the projection is kept per view (a
+    cortex's 82k faces were projected afresh each time). Kept or not, it draws what a fresh projection
+    draws; a turned view, or paths set by anything else, is projected again."""
+    ax = _ax3d()
+    coll = idf.mesh(ax, _bumpy_sphere(tmp_path / "s.ply"), color="#3070b0")
+    ax.figure.canvas.draw()
+    first = coll.get_paths()
+    ax.figure.canvas.draw()
+    assert coll.get_paths() is first  # the same view: not projected again
+    monkeypatch.setitem(matplotlib.rcParams, "svg.hashsalt", "t")  # ids from a fixed salt, else every save names its clips anew
+    svg = lambda: (ax.figure.savefig(b := io.BytesIO(), format="svg", metadata={"Date": None}), b.getvalue())[1]  # noqa: E731
+    kept = svg()
+    del coll._idofig_projected
+    assert svg() == kept  # projected afresh: the same bytes
+    ax.view_init(elev=-40, azim=120)
+    ax.figure.canvas.draw()
+    turned = _drawn(coll)
+    assert coll.get_paths() is not first
+    Poly3DCollection.do_3d_projection(coll)  # matplotlib's own sets other paths
+    coll.do_3d_projection()
+    assert np.array_equal(_drawn(coll)[0], turned[0])
+
+
 def test_faces_of_equal_depth_are_drawn_in_the_files_order(tmp_path):
     """Seen square-on in an orthographic view every face of a flat mesh is at one depth;
     matplotlib 3.11 sorted them with an unstable argsort, whose order for a tie may differ by CPU."""
@@ -595,3 +619,30 @@ def test_add_panel_mesh_through_the_cli_and_the_server_and_its_refusals(project)
                             ({"mesh": "../outside.ply"}, "outside the project")):
         with pytest.raises(IdofigError, match=message):
             add_panel(project, "fig-1", "m3", **kwargs)
+
+
+def test_a_collection_is_measured_once_per_transform_and_again_when_it_moves():
+    """0.28.0: draw._collection_extent keeps its box while the paths and every transform are the same
+    (a save measures a collection several times); moved, resized or with new offsets it is measured again,
+    and every box equals one measured afresh."""
+    from idofig import draw
+
+    fig, ax = plt.subplots(figsize=(3, 3), dpi=72)
+    sc = ax.scatter([0, 1, 2], [1, 0.5, 1.5], s=[40, 20, 80])
+    fig.canvas.draw()
+    first = draw._collection_extent(sc)
+    assert draw._collection_extent(sc) is first  # kept
+
+    def fresh():
+        sc.__dict__.pop("_idofig_extent", None)
+        return draw._collection_extent(sc)
+
+    assert fresh().bounds == first.bounds
+    sc.set_offsets([[0, 1], [1, 0.5], [3, 2]])
+    moved = draw._collection_extent(sc)
+    assert moved.bounds != first.bounds and moved.bounds == fresh().bounds
+    ax.set_xlim(-5, 5)
+    zoomed = draw._collection_extent(sc)
+    assert zoomed.bounds != moved.bounds and zoomed.bounds == fresh().bounds
+    sc.set_sizes([400, 400, 400])
+    assert draw._collection_extent(sc).bounds == fresh().bounds != zoomed.bounds

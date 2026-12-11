@@ -40,8 +40,9 @@ first build fix what the editability advisory (`idofig check`) finds, in the scr
    changes: glyphs, data, layout of the axes, or default wording). A named text's wording
    can also be overridden with `style.json` `text`; use the producer when changing its default.
 2. **Edit through the ops when you can** — `python -m idofig rpc update_figure '{…}'` /
-   `update_style '{…}'` (params are one JSON object; SPEC "Edit operations") validate,
-   re-read and write atomically; a misspelt field is an error, never ignored. Hand edits are
+   `update_style '{…}'` — or `update_styles '{"figure": …, "edits": [{panel, part, props}, …]}'`
+   for many parts at once, all or nothing and one undo (0.28.0) — (params are one JSON object;
+   SPEC "Edit operations") validate, re-read and write atomically; a misspelt field is an error, never ignored. Hand edits are
    fine if a build validates them — but a hand-added `letter_offset_mm` or `letters.color`
    needs `"schema": 3` with it (the ops set it), so an older idofig refuses the file
    instead of drawing it wrong.

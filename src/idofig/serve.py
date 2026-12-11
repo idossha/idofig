@@ -21,6 +21,12 @@ build         {figures?, only?, force?, include_expensive?, retry_failed?, timeo
 cancel                                  → {cancelled, dropped}: stops the running build, drops queued ones
 update_figure {figure, ops}             → {before, after_sha, doc, compose, notes}
 update_style  {figure, panel, part, props}  → {before, after_sha, path}   (props null → reset the part)
+update_styles {figure, edits: [{panel, part, props}], origin?}
+                                        → {panels, files: [{panel, path, after_sha}], undo} (0.28.0): many
+                                          parts over many panels as one edit — every edit checked first,
+                                          each style.json read fresh and written once, all or nothing; undo
+                                          is what `restore {files}` takes (an engine record, kind "styles");
+                                          a file the edits leave as it was is not written nor in undo
 move_style    {figure, panel, from, to}     → {before, after_sha, path}   (re-attach a detached override)
 restore       {path, text, expect_sha}  → restores a file for undo, only if unchanged since;
                                           {restored, sha, previous, compose}: previous is the
@@ -393,6 +399,67 @@ class Server:
         S.update_style(path, part, props)
         return {"before": before_text, "after_sha": sha256_file(path), "path": rel(path, self.project.root)}
 
+    def m_update_styles(self, rid, figure, edits, origin=None):
+        """Several parts' overrides over several panels as ONE edit (0.28.0): a style popup's recolour or
+        palette swap touched up to 182 parts over 8 panels, one `update_style` each (2.3 s, files passing
+        through partial states, one undo per file). Every edit is checked as `update_style` checks one —
+        the part known to the panel's manifest, its props valid for its kind — and every problem is said
+        at once, naming its panel and part; then each style.json, read fresh under the edit lock, takes its
+        edits in order and is written once, all or nothing (`transfer.commit`). The undo is an engine
+        record (`restore {files}`), issued before the first write as a transfer's is."""
+        from .fsutil import dump_json, sha256_bytes
+        from .transfer import _issue, _origin, commit
+
+        check_id("figure", figure)
+        if not isinstance(edits, list) or not edits:
+            raise IdofigError("edits must be a non-empty list of {panel, part, props}")
+        by_panel: dict[str, list[tuple[str, dict | None]]] = {}
+        for e in edits:
+            if (not isinstance(e, dict) or not set(e) <= {"panel", "part", "props"} or not isinstance(e.get("panel"), str)
+                    or not isinstance(e.get("part"), str) or not (e.get("props") is None or isinstance(e["props"], dict))):
+                raise IdofigError("each edit is {panel, part, props} (props an object, or null to reset the part)")
+            check_id("panel", e["panel"])
+            by_panel.setdefault(self._drawing(figure, e["panel"]), []).append((e["part"], e.get("props")))
+        problems: list[str] = []
+        changes: list[tuple] = []  # (panel, path, text)
+        for panel, items in by_panel.items():
+            pdir = self.project.panel_dir(figure, panel)
+            try:
+                parts = read_json(pdir / "manifest.json").get("parts", {})
+            except (FileNotFoundError, ValueError):
+                parts = None  # never built: what `update_style` takes then, unchecked against a manifest
+            path = pdir / "style.json"
+            before = S.load_style(path)
+            after = before
+            for part, props in items:
+                if props is not None and parts is not None:
+                    if part not in parts and "*" not in part:
+                        problems.append(f"{panel}/{part}: panel {panel!r} has no part {part!r}")
+                        continue
+                    if (info := parts.get(part)) is not None:
+                        problems += [f"{panel}/{part}: {p}" for p in P.validate(
+                            info["kind"], {k: v for k, v in props.items() if v is not None},
+                            group=bool(info.get("group")), role=info.get("role"))]
+                after = S.merge_style(after, part, props)
+            problems += [f"{panel}: {p}" for p in S.validate_style(after)]
+            if S.style_changed(path, before, after):
+                changes.append((panel, path, dump_json(after)))
+        if problems:
+            raise SpecError(figure, problems)
+        undo = [{"path": rel(path, self.project.root),
+                 "text": path.read_text(encoding="utf-8") if path.exists() else None,
+                 "expect_sha": sha256_bytes(text.encode("utf-8"))} for _, path, text in changes]
+        record = _issue(self.project, undo, kind="styles", figures=[figure], origin=_origin(origin)) if undo else None
+        try:
+            commit([(path, text) for _, path, text in changes])
+        except BaseException:
+            if record is not None:
+                record.unlink(missing_ok=True)
+            raise
+        return {"panels": sorted({panel for panel, _, _ in changes}),
+                "files": [{"panel": panel, "path": rel(path, self.project.root), "after_sha": u["expect_sha"]}
+                          for (panel, path, _), u in zip(changes, undo)], "undo": undo}
+
     def m_update_panel_style(self, rid, figure, panel, props):
         """style.json's panel-wide keys (``layout``: spacing and, 0.18.0, a grid's ratios; ``trim``,
         ``trim_mm``); undone with ``restore``."""
@@ -647,7 +714,7 @@ class _Deferred:
 _DEFERRED = _Deferred()
 
 # Methods that write figure.json or style.json: run under `edit_lock` (see there).
-_EDITS = frozenset({"update_figure", "update_style", "update_panel_style", "move_style", "restore",
+_EDITS = frozenset({"update_figure", "update_style", "update_styles", "update_panel_style", "move_style", "restore",
                     "new_figure", "add_panel", "transfer_panel"})
 
 
