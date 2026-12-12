@@ -1817,8 +1817,8 @@ def test_a_legend_with_a_gid_names_its_entries_after_it(project):
     parts = _manifest(project)["parts"]
     for gid in ("key", "axkey"):
         assert parts[gid]["role"] == "legend", gid
-        assert {n for n, p in parts.items() if p.get("parent") == gid} == {f"{gid}.{s}" for s in
-                                                                           ("frame", "control", "trend")}
+        assert {n for n, p in parts.items() if p.get("parent") == gid} == {f"{gid}.{s}" for s in (
+            "frame", "control", "trend", "control.key", "trend.key")}  # an entry's key is a part (0.31.0)
     assert [n for n, p in parts.items() if p.get("parent") and p["parent"] not in parts] == []
     small = "is 4 pt{}; Nature requires at least 5 pt"
     assert f"fig-1/a: key {small.format(' (2 parts)')}" in _findings(project)[0]

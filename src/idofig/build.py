@@ -906,7 +906,7 @@ def compliance(project: Project, fid: str, doc: dict) -> tuple[list[str], list[s
         # before a figure legend's gid named its entries gives them a parent that is none).
         group_of = {m: g for g, part in parts.items() if part.get("group") for m in part.get("members", [])}
         group_of |= {n: part["parent"] for n, part in parts.items()
-                     if part.get("role") == "legend-entry" and part.get("parent") in parts}
+                     if part.get("role") in ("legend-entry", "legend-key") and part.get("parent") in parts}
         found: dict[tuple[str, str, str], list[tuple[str, float]]] = {}  # (rule, part or group, panel) → [(part, value)]
 
         def breaks(rule: str, name: str, value: float) -> None:
@@ -949,7 +949,9 @@ def compliance(project: Project, fid: str, doc: dict) -> tuple[list[str], list[s
             # in no colour (pcolor's default) or in its face colour (a scatter's, which merges into
             # its fill; an all-stroke '+' reads the colour it is drawn in). A manifest another
             # render wrote gets 0.2.x's line and spine check: it wrote "#000000" for no colour.
+            # A legend key (0.31.0) draws its series' stroke again: the series is the finding.
             if (part.get("kind") in ({"line", "spine", "patch", "collection"} if current else {"line", "spine"})
+                    and part.get("role") != "legend-key"
                     and props.get("linestyle") not in {"None", "none", "", " "}
                     and props.get("edgecolor", props.get("color")) not in {"none", "face"}):
                 thin(name, eff(part.get("thinnest_pt", props.get("linewidth"))))

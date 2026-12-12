@@ -100,8 +100,9 @@ list is reported invalid at the build and not applied. Recolour a series on its 
 a labelled hist's `main.series.<label>` (≥ 0.28.1; `main.bars0` before), an unlabelled one's
 `main.bars0`, an errorbar series' `main.series.<label>` — kind `mixed`, it takes `color`, `alpha`, `visible`,
 `linewidth`, caps included, ≥ 0.30 — and a `bar(yerr=…)`'s error bars `main.series.<label>.errorbar`, ≥ 0.30;
-a bar's `color` does not reach them, as in matplotlib), never bar by bar; a legend key is not a part — restyle
-its series, and the legend part for its box, font and place: ≥ 0.26 only a whole-series write moves its legend key, and
+a bar's `color` does not reach them, as in matplotlib), never bar by bar; restyle a series to recolour its legend
+key with it (≥ 0.31 the key is also a part, `main.legend.<entry>.key`, role `legend-key`, carrying `series`: write
+it only to restyle the key alone), and the legend part for its box, font and place: ≥ 0.26 only a whole-series write moves its legend key, and
 ≥ 0.26.1 exactly the key made from that series (a twin's or a proxy's key sharing the label stays; a renamed
 entry follows; a legend whose origins are unknown stays as drawn, with a manifest warning). A colorbar
 made from the image or collection follows that one's `cmap`, `vmin` and `vmax` (≥ 0.26; its manifest

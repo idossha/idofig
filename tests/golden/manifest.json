@@ -726,6 +726,102 @@
       },
       "series": "main.series.control"
     },
+    "main.legend.trend.key": {
+      "kind": "line",
+      "role": "legend-key",
+      "stability": "semantic",
+      "parent": "main.legend",
+      "bbox": [
+        206.241,
+        21.765,
+        218.241,
+        21.765
+      ],
+      "frame": [
+        206.241,
+        21.765,
+        218.241,
+        21.765
+      ],
+      "offset_in_matrix": true,
+      "vertex_count": 3,
+      "vertices": [
+        {
+          "key": "0",
+          "at": [
+            206.241,
+            21.765
+          ]
+        },
+        {
+          "key": "1",
+          "at": [
+            212.241,
+            21.765
+          ]
+        },
+        {
+          "key": "-1",
+          "at": [
+            218.241,
+            21.765
+          ]
+        }
+      ],
+      "props": {
+        "color": "#d55e00",
+        "linewidth": 1.0,
+        "linestyle": "-",
+        "alpha": null,
+        "visible": true,
+        "marker": "None",
+        "markersize": 3.0,
+        "markerfacecolor": "#d55e00",
+        "markeredgecolor": "#d55e00",
+        "dx_mm": 0.0,
+        "dy_mm": 0.0,
+        "scale": 1.0,
+        "rotate": 0.0
+      },
+      "undrawn": [
+        "markerfacecolor",
+        "markeredgecolor"
+      ],
+      "series": "main.series.trend"
+    },
+    "main.legend.control.key": {
+      "kind": "patch",
+      "role": "legend-key",
+      "stability": "semantic",
+      "parent": "main.legend",
+      "bbox": [
+        206.241,
+        28.295,
+        218.241,
+        32.495
+      ],
+      "frame": [
+        206.241,
+        28.295,
+        218.241,
+        32.495
+      ],
+      "offset_in_matrix": true,
+      "props": {
+        "facecolor": "#0072b2",
+        "edgecolor": "none",
+        "linewidth": 0.6,
+        "linestyle": "solid",
+        "alpha": null,
+        "visible": true,
+        "hatch": null,
+        "dx_mm": 0.0,
+        "dy_mm": 0.0,
+        "scale": 1.0,
+        "rotate": 0.0
+      },
+      "series": "main.series.control"
+    },
     "main.xtick.a": {
       "kind": "text",
       "role": "tick",

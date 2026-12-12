@@ -26,8 +26,12 @@ Releases before 0.7.0 are described in their commit messages (`git log`) and in 
   colormap of a mapped part a colorbar follows, or a 3D view (`elev`, `azim`, `roll`, `zoom`, `proj`) is now shown
   at once from the live figure, as a build draws it, instead of waiting for the script. A colorbar's own solids
   still wait for the script when their range override is removed.
-- **Saves are faster.** The draw that lays a panel out no longer paints pixels nobody reads; every saved byte is
-  the same.
+- **Saves are faster.** The draw that lays a panel out no longer paints pixels nobody reads; a rasterized mesh that
+  did not change is not drawn again (a six-mesh panel's live save 1.7 → 0.5 s); a simplified surface is kept under
+  `.idofig/cache/simplify/` and read back (0.9 s → 15 ms for a 330k-face surface); a live save is answered before
+  its worker's memory is measured. Every saved byte is the same.
+- **A legend's keys are parts** (`main.legend.<entry>.key`, role `legend-key`, with the entry's `series`): a canvas
+  selects and recolours a key on its own. The SVG id of a key changes from matplotlib's (`line2d_13`) to its name.
 - **Panels built by 0.30.0 read stale** (render 19): a rebuild keeps a colorbar's script ticks under a colormap
   override. A panel without one draws the same bytes.
 

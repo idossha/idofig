@@ -903,6 +903,8 @@ class Warm:
                         self._done_reading(w)
                 self._deliver(w.fid, batch, done, extra)
                 self._drop(w.fid, dropped)
+                if live and w.state == "ready":
+                    self._account(w)
         finally:
             w.lock.release()
         if idle:
@@ -954,8 +956,6 @@ class Warm:
                 self._failed(w, "the worker ended (it may have run out of memory)", "failed")
             code = w.code if deliberate else "failed"
             return {p: _refused(code or "stopped", f"not warm: {w.reason}") for p in pids}, {}, []
-        rss = _rss_of(w.proc.pid) if w.proc is not None else 0.0
-        w.rss_mb = rss or w.rss_mb
         done, dropped = self._results(w, msg)
         if any(r.get("code") == "removed-override" for r in done.values()):
             w.restart = True
@@ -963,13 +963,18 @@ class Warm:
                 if r.get("code") == "removed-override":
                     r["reason"] = _line(r["reason"] + "; its worker runs the script again, so the next edit is warm")
         extra = {**self._preview(w.fid), "confirm_after_s": CONFIRM_AFTER_S}
+        return done, extra, dropped
+
+    def _account(self, w: _Worker) -> None:
+        """Its memory after a save, read once the save is answered (0.31.0): `ps` took ~30 ms of every edit."""
+        rss = _rss_of(w.proc.pid) if w.proc is not None else 0.0
+        w.rss_mb = rss or w.rss_mb
         if w.rss_mb > (budget := budget_mb()):
             self._remember_cost(w, None, w.rss_mb)
             self._failed(w, f"its live figures grew to {w.rss_mb:.0f} MB, past the {budget:.0f} MB warm workers may "
                             "hold", "memory")
         else:
             self._fit_budget(keep=w)
-        return done, extra, dropped
 
     def _deliver(self, fid: str, batch: list, done: dict, extra: dict) -> None:
         """Answer each request of ``batch`` once every worker it waits on has answered its panels."""

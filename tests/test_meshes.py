@@ -646,3 +646,88 @@ def test_a_collection_is_measured_once_per_transform_and_again_when_it_moves():
     assert zoomed.bounds != moved.bounds and zoomed.bounds == fresh().bounds
     sc.set_sizes([400, 400, 400])
     assert draw._collection_extent(sc).bounds == fresh().bounds != zoomed.bounds
+
+
+# ---------------------------------------------------------------------------- raster reuse (0.31.0)
+
+
+def _two_meshes(tmp_path):
+    ax = _ax3d()
+    path = _bumpy_sphere(tmp_path / "s.ply")
+    vals = trimesh.load(path, process=False).vertices[:, 2]
+    a = idf.mesh(ax, path, scalars=vals, cmap="viridis", rasterized=True, name="a")
+    b = idf.mesh(ax, path, color="#3070b0", rasterized=True, name="b")
+    ax.set_axis_off()
+    return ax, a, b
+
+
+def _svg_bytes(fig):
+    with matplotlib.rc_context({"svg.hashsalt": "t"}):
+        fig.savefig(buf := io.BytesIO(), format="svg", dpi=150, metadata={"Date": None})
+    return buf.getvalue()
+
+
+CHANGES = {  # every input the raster key holds, changed one at a time (a missed one is a wrong picture)
+    "view": lambda ax, a, b: ax.view_init(elev=50, azim=10),
+    "roll": lambda ax, a, b: setattr(ax, "roll", 30.0),
+    "zoom": lambda ax, a, b: ax.set_box_aspect(None, zoom=0.7),
+    "proj": lambda ax, a, b: ax.set_proj_type("persp", focal_length=0.5),
+    "cmap": lambda ax, a, b: a.set_cmap("magma"),
+    "clim": lambda ax, a, b: a.set_clim(-0.5, 0.5),
+    "alpha": lambda ax, a, b: b.set_alpha(0.5),
+    "colour": lambda ax, a, b: b.set_facecolor("#aa3300"),
+    "edge": lambda ax, a, b: (b.set_edgecolor("#000000"), b.set_linewidth(0.5)),
+    "antialias": lambda ax, a, b: b.set_antialiased(True),
+    "hidden": lambda ax, a, b: a.set_visible(False),
+    "size": lambda ax, a, b: ax.figure.set_size_inches(4, 3),
+    "moved": lambda ax, a, b: ax.set_position([0.2, 0.1, 0.6, 0.7]),
+    "clipped": lambda ax, a, b: (b.set_clip_on(True), b.set_clip_box(  # its left half, in display units
+        __import__("matplotlib.transforms").transforms.Bbox.from_bounds(ax.bbox.x0, ax.bbox.y0, ax.bbox.width / 2,
+                                                                         ax.bbox.height))),
+}
+
+
+@pytest.mark.parametrize("change", list(CHANGES))
+def test_a_kept_raster_is_reused_only_while_everything_it_was_drawn_from_is_the_same(tmp_path, change, monkeypatch):
+    """0.31.0: a rasterized mesh's pixels are kept from one save to the next and put back instead of drawn when
+    every input of its draw is the same. The expected bytes are a save with nothing kept (the cache removed),
+    never the cache's own; each change must be drawn anew, and an unchanged mesh must not be."""
+    from matplotlib.collections import Collection
+
+    ax, a, b = _two_meshes(tmp_path)
+    _svg_bytes(ax.figure)
+    assert a._idofig_raster is not None and b._idofig_raster is not None  # kept
+    drawn = []
+    plain = Collection.draw
+    monkeypatch.setattr(Collection, "draw", lambda self, r: (drawn.append(self), plain(self, r))[1])
+    again = _svg_bytes(ax.figure)
+    assert a not in drawn and b not in drawn  # nothing changed: both put back
+    CHANGES[change](ax, a, b)
+    drawn.clear()
+    kept = _svg_bytes(ax.figure)
+    for coll in (a, b):
+        vars(coll).pop("_idofig_raster", None)
+    fresh = _svg_bytes(ax.figure)
+    assert kept == fresh
+    assert kept != again or change == "antialias"  # the change shows (antialiasing off → on may draw alike)
+
+
+def test_a_simplified_surface_is_kept_under_dot_idofig_and_read_back_exactly(tmp_path, monkeypatch):
+    """0.31.0: simplifying a surface (~0.6 s each, at every boot and build) is kept per input and max_faces under
+    .idofig/cache/simplify; a second run reads the arrays back, equal to a fresh simplification's."""
+    monkeypatch.setenv("IDOFIG_ROOT", str(tmp_path))
+    s = trimesh.creation.icosphere(subdivisions=4)
+    verts, faces = np.asarray(s.vertices, dtype=float), np.asarray(s.faces)
+    first = meshes.simplified(verts, faces, 1000)
+    files = list((tmp_path / ".idofig" / "cache" / "simplify").glob("*.npz"))
+    assert len(files) == 1
+    calls = []
+    monkeypatch.setattr(meshes, "simplify", lambda *a: calls.append(a))
+    second = meshes.simplified(verts, faces, 1000)
+    assert not calls and all(np.array_equal(x, y) and x.dtype == y.dtype for x, y in zip(first, second))
+    monkeypatch.undo()
+    monkeypatch.setenv("IDOFIG_ROOT", str(tmp_path))
+    fresh = meshes.simplify(verts, faces, 1000)
+    assert all(np.array_equal(x, y) for x, y in zip(first, fresh))
+    other = meshes.simplified(verts, faces, 500)  # another max_faces is another entry
+    assert len(other[1]) != len(first[1]) and len(list(files[0].parent.glob("*.npz"))) == 2

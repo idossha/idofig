@@ -329,3 +329,19 @@ def test_a_colormap_or_bound_override_keeps_the_colorbars_script_ticks(project, 
     assert sorted(ticks_after) == sorted(ticks)
     assert sorted(p["props"].get("text") for p in ticks_after.values() if p.get("kind") == "text") == texts
     assert not after["style"]["detached"] and not after["style"]["invalid"]
+
+
+def test_a_legend_key_is_a_part_linked_to_its_series(project):
+    """0.31.0: each entry's key is `<legend>.<entry>.key`, role legend-key, carrying the entry's `series`; a
+    style on it restyles that key alone."""
+    body = ('ax.plot([0, 1], [0, 1], label="before")\nax.plot([0, 1], [1, 0], label="after")\n'
+            'ax.legend()')
+    root, manifest = _draw(project, body, {"main.legend.after.key": {"color": "#e76f51"}})
+    parts = manifest["parts"]
+    for label in ("before", "after"):
+        key = parts[f"main.legend.{label}.key"]
+        assert key["role"] == "legend-key" and key["parent"] == "main.legend"
+        assert key["series"] == parts[f"main.legend.{label}"]["series"] == f"main.series.{label}"
+    assert "#e76f51" in _styles(root, "main.legend.after.key")
+    assert "#e76f51" not in _styles(root, "main.series.after"), "the key alone"
+    assert manifest["style"]["invalid"] == [] and manifest["style"]["detached"] == []

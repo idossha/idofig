@@ -215,7 +215,7 @@ L 246.448579 14.096431
     <text style="font-size: 7px; font-family: Arial, 'Liberation Sans', Helvetica, sans-serif; text-anchor: middle" x="138.847359" y="8.096431" transform="rotate(-0 138.847359 8.096431)">panel a</text>
    </g>
    <g id="main.legend">
-    <g id="line2d_13">
+    <g id="main.legend.trend.key">
      <path d="M 206.241079 21.764595 
 L 212.241079 21.764595 
 L 218.241079 21.764595 
@@ -224,7 +224,7 @@ L 218.241079 21.764595
     <g id="main.legend.trend">
      <text style="font-size: 6px; font-family: Arial, 'Liberation Sans', Helvetica, sans-serif; text-anchor: start" x="223.041079" y="23.864595" transform="rotate(-0 223.041079 23.864595)">trend</text>
     </g>
-    <g id="patch_1">
+    <g id="main.legend.control.key">
      <path d="M 206.241079 32.495455 
 L 218.241079 32.495455 
 L 218.241079 28.295455 

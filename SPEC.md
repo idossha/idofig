@@ -700,7 +700,12 @@ collection; `errorbar` a line, its caps and its bars (a cap's marker edge follow
 0.30.0, and in the key where it was the line's colour; before, neither); `stem` its marker line, stems and baseline as lines.
 An axes' legend and a figure's (`fig.legend`) both follow. Until 0.26.0 a bar, errorbar or stem series'
 key did not follow (matplotlib labels the container, and each bar `_nolegend_`), and one hist bar moved it.
-What a legend's key draws is not in the manifest (its entries are its texts and their `script`).
+Each entry's key is a part too (0.31.0, render 19): `<legend>.<entry>.key`, role `legend-key`, a member
+of the legend like its entries (`main.legend.control.key`), carrying the entry's `series` when it has one.
+Restyled by name, it changes that key alone, never the series; a canvas selects it to recolour the key or
+to reach its series through `series`. Before, the key had a positional SVG id (`line2d_13`) and no part. A
+key of several artists (an errorbar's) is named by its handle; a key draws its series' stroke again, so it
+raises no stroke-width finding of its own, and a finding on several keys names the legend.
 
 **A key follows the series it was made from** (0.26.1). When the script builds a legend, idofig records,
 for each entry, the handle matplotlib built it from (a line, a bar or errorbar or stem container, a
@@ -1455,7 +1460,12 @@ producer's `inputs`, or editing it leaves the panel fresh.
   a process (a rebuild differed; `test_a_simplified_mesh_panel_rebuilds_byte_for_byte` fails
   under 0.1.7), and 0.1.9 and 0.1.10 require numpy 2. trimesh's own
   `simplify_quadric_decimation` calls the same library but cannot say which triangle each one
-  came from, so idofig calls it directly. A 152 096-face surface
+  came from, so idofig calls it directly. Inside a project (`IDOFIG_ROOT` set, as in every build and warm
+  worker) the result is kept in `.idofig/cache/simplify/<sha256>.npz` (0.31.0), keyed on the vertices' and
+  faces' bytes, dtypes and shapes, `max_faces` and fast-simplification's version, and read back as stored
+  (no pickle): the same arrays, so the same bytes. A 327 680-face surface took 0.89 s to simplify and
+  0.015 s to read back; a cortex producer simplifying 15 surfaces paid that at every boot and build. An
+  unreadable or unwritable cache simplifies. A 152 096-face surface
   built in 2.1 s whole, 1.7 s at 100 000 and 1.2 s at 50 000 (matplotlib 3.11.2, Apple M2 Max,
   2026-10-09; the simplification itself 0.1 s). Better still, commit a small file:
   `idofig mesh-simplify data/cortex.ply data/cortex-50k.ply --faces 50000` writes the same
@@ -1492,7 +1502,13 @@ producer's `inputs`, or editing it leaves the panel fresh.
   rasterized — at `savefig.dpi`, 600 or the journal's `minDpi` if higher — with antialiasing
   off, which leaves no seams between triangles; it keeps its name in panel.svg (one `<image>` in
   `<g id="main.mesh.cortex">`). A vector mesh's triangles may show hairline seams where an SVG
-  viewer antialiases each one.
+  viewer antialiases each one. A rasterized mesh keeps the pixels of its last two draws (0.31.0), each under a
+  key of everything they are drawn from — the projection matrix, the display and offset transforms and
+  offsets, the lit face and edge colours, line widths, styles, antialiasing, alpha, clip box, snap, joins
+  and caps, and the raster buffer's size and dpi — and puts them back instead of drawing when the key is
+  equal (a path effect, sketch, hatch, clip path, agg filter or non-affine transform: always drawn). A warm
+  save of a six-mesh panel that changed one mesh went 1.7 → 0.5 s; each key is covered by a test that
+  changes it and compares with a save that kept nothing.
 * matplotlib sorts a 3D axes' collections as wholes: two meshes that pass through each other
   are drawn one over the other. Put such meshes in one file.
 

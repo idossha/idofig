@@ -15,9 +15,13 @@ never a script edit; a rebuild draws the mesh from it.
 
 from __future__ import annotations
 
+import hashlib
+import os
 from pathlib import Path
 
 import numpy as np
+from matplotlib import cbook
+from matplotlib.backends.backend_mixed import MixedModeRenderer
 from matplotlib.colors import to_rgba, to_rgba_array
 from matplotlib.collections import PolyCollection
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
@@ -116,6 +120,57 @@ class MeshCollection(Poly3DCollection):
         edge = self._edgecolor3d
         self._edgecolors2d = edge[order] if len(edge) == n else edge
         return zmin
+
+    def draw(self, renderer):
+        """Collection.draw, reusing the raster image of the last save when nothing it is drawn from changed
+        (0.31.0). A named rasterized mesh is drawn alone into a fresh raster buffer (draw._draw_named flushes the
+        one before), so the buffer is a function of the draw's inputs: the projected paths (one per view, the
+        projection cache's key), the display transform, the colours as lit, widths, antialiasing, clip, and the
+        raster renderer's size and dpi. Equal key, equal pixels: the buffer is put back instead of drawn. A warm
+        save of an 8-panel cortex figure redrew 30 unchanged meshes at every edit."""
+        fresh = (self.get_rasterized() and isinstance(renderer, MixedModeRenderer) and self.get_agg_filter() is None
+                 and getattr(renderer, "_raster_depth", 1) == 0 and not getattr(renderer, "_rasterizing", True)
+                 and not (self.figure is not None and self.figure.suppressComposite))
+        if not fresh or not self.get_visible():
+            return super().draw(renderer)
+        renderer.start_rasterizing()  # what Collection.draw's allow_rasterization would do first
+        renderer._rasterizing = True
+        key = self._raster_key(renderer)
+        # Two entries: savefig draws twice (its layout draw, then the SVG), with display transforms that differ in
+        # the last bit, so one entry was replaced by the other's at every draw and never hit.
+        kept = getattr(self, "_idofig_raster", None) or {}
+        if key is not None and key in kept:
+            (y, x), pixels = kept[key]
+            np.asarray(renderer._raster_renderer.buffer_rgba())[y, x] = pixels
+            self.stale = False
+            return
+        super().draw(renderer)
+        if key is not None and getattr(renderer, "_raster_renderer", None) is not None:
+            buf = np.asarray(renderer._raster_renderer.buffer_rgba())
+            y, x = cbook._get_nonzero_slices(buf[..., 3])
+            self._idofig_raster = {**dict(list(kept.items())[-1:]), key: ((y, x), buf[y, x].copy())}
+
+    def _raster_key(self, renderer):
+        """Everything the raster pixels are drawn from, or None when one is not known exactly (then always drawn)."""
+        hit = getattr(self, "_idofig_projected", None)
+        trf = self.get_transform()
+        if (hit is None or self._paths is not hit[1] or not trf.is_affine or self._clippath is not None
+                or self.get_path_effects() or self.get_sketch_params() is not None or self._hatch
+                or not self.get_offset_transform().is_affine or len(self.get_transforms())):
+            return None
+        rr = renderer._raster_renderer
+        box = self.clipbox.bounds if (self.get_clip_on() and self.clipbox is not None) else None
+        h = hashlib.sha256()
+        for b in (hit[0][0], trf.get_matrix().tobytes(), self.get_offset_transform().get_matrix().tobytes(),
+                  np.ascontiguousarray(self.get_offsets()).tobytes(), np.ascontiguousarray(self.get_facecolor()).tobytes(),
+                  np.ascontiguousarray(self.get_edgecolor()).tobytes(), np.asarray(self._linewidths).tobytes(),
+                  np.asarray(self._antialiaseds).tobytes()):
+            h.update(len(b).to_bytes(8, "little") + b)
+        h.update(repr((hit[0][1:], self._linestyles, self._alpha, box, self.get_snap(), self._joinstyle,
+                       self._capstyle, rr.width, rr.height, renderer.dpi)).encode())
+        return h.hexdigest()
+
+    draw._supports_rasterization = True  # matplotlib warns on set_rasterized for a draw without it
 
     def _light(self) -> np.ndarray:
         """AMBIENT + DIFFUSE·|n·v| per face: v is the direction to the viewer (``_view_w``, set by
@@ -241,6 +296,41 @@ def simplify(verts: np.ndarray, faces: np.ndarray, max_faces: int) -> tuple[np.n
     return np.asarray(points, dtype=float), np.asarray(new_faces, dtype=np.int64), kept[alive]
 
 
+def simplified(verts: np.ndarray, faces: np.ndarray, max_faces: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """:func:`simplify`, kept under the project's ``.idofig/cache/simplify/`` (0.31.0) per its exact input — the
+    vertices' and faces' bytes, dtypes and shapes, ``max_faces`` and fast-simplification's version — and read back
+    when the same input comes again: a cortex producer simplified 15 surfaces, ~0.6 s each, at every boot and
+    build. Read back as stored (``.npz``, no pickle), the arrays are the ones computed. Outside a project (no
+    ``IDOFIG_ROOT``), or with a cache that cannot be read or written, it simplifies."""
+    root = os.environ.get("IDOFIG_ROOT")
+    if not root:
+        return simplify(verts, faces, max_faces)
+    import fast_simplification
+
+    h = hashlib.sha256()
+    for a in (np.ascontiguousarray(verts), np.ascontiguousarray(faces)):
+        h.update(f"{a.dtype.str}{a.shape}".encode())
+        h.update(a.tobytes())
+    h.update(f"{max_faces}/{getattr(fast_simplification, '__version__', '?')}/1".encode())
+    path = Path(root) / ".idofig" / "cache" / "simplify" / f"{h.hexdigest()}.npz"
+    try:
+        with np.load(path, allow_pickle=False) as kept:
+            return kept["verts"], kept["faces"], kept["source"]
+    except (OSError, KeyError, ValueError):
+        pass
+    out = simplify(verts, faces, max_faces)
+    try:
+        import io
+
+        buf = io.BytesIO()
+        np.savez(buf, verts=out[0], faces=out[1], source=out[2])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(path, buf.getvalue())
+    except OSError:
+        pass  # a cache: never worth a failed build
+    return out
+
+
 def _check_faces(value, what: str) -> None:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
         raise IdofigError(f"{what} must be a whole number ≥ 1 (got {value!r})")
@@ -357,7 +447,7 @@ def draw_triangles(ax, verts: np.ndarray, faces: np.ndarray, *, own: np.ndarray 
         count = inside[faces].sum(axis=1)
         ring = (count > 0) & (count < 3)
     if max_faces is not None and len(faces) > max_faces:
-        verts, faces, source = simplify(verts, faces, max_faces)
+        verts, faces, source = simplified(verts, faces, max_faces)
         ring = None if ring is None else ring[source]
         face_values = None if face_values is None else face_values[source]
         own = None if own is None else own[source]

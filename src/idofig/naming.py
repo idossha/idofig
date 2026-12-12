@@ -17,6 +17,7 @@ drawn major gridlines (0.10.0)        ``main.xgrid.<tick text>``, group         
                                       ``main.xgrid.*``
 an unlabelled bar container (0.10.0)  ``main.bars0`` (a group over its bars)            positional
 legend and its entries                ``main.legend``, ``main.legend.<label>``         semantic
+legend entry's key (0.31.0)           ``main.legend.<label>.key``                      semantic
 spines, axis, background              ``main.spine.left``, ``main.xaxis``,             semantic
                                       ``main.background``
 free text                             ``main.text.<text>``                             semantic
@@ -402,6 +403,15 @@ def _name_legend(t: PartTable, legend: Legend, name: str, parent: str | None) ->
     for text in legend.get_texts():
         if script_text(text):
             t.add(f"{name}.{slug(script_text(text))}", text, "legend-entry", "semantic", name)
+    # Each entry's key, the artist its handler drew (0.31.0): a part, so an editor repaints it in the frame its
+    # series is recoloured in. A key of several artists (an errorbar's) is named by the first, the handle.
+    handles = getattr(legend, "legend_handles", None)
+    if handles is None:
+        handles = getattr(legend, "legendHandles", [])  # matplotlib < 3.7
+    for text, handle in zip(legend.get_texts(), handles):
+        entry = t.by_artist.get(id(text))
+        if handle is not None and entry and t.parts[entry].role == "legend-entry":
+            t.add(f"{entry}.key", handle, "legend-key", "semantic", name)
     title = legend.get_title()
     if title is not None and script_text(title):
         t.add(f"{name}.title", title, "legend-title", "semantic", name)
@@ -657,3 +667,5 @@ def legend_series(fig: Figure, t: PartTable) -> None:
                 continue
             parent = t.parts.get(part.parent or "")
             entry.series = part.parent if parent is not None and parent.group else name
+            if (key := t.parts.get(f"{entry.name}.key")) is not None:
+                key.series = entry.series
