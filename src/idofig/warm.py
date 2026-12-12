@@ -52,6 +52,10 @@ MAX_WORKERS = 8  # live producers per server (0.28.0: 3 — one three-producer f
 # cold run): the slowest real producer measured booted in 35 s.
 BOOT_TIMEOUT_S = 300
 SAVE_TIMEOUT_S = 120  # one warm save (of every panel asked): the slowest measured, 12 mesh panels, ~22 s
+# A save asked while its worker boots waits for it this long, then answers `starting` (0.31.0: it answered at
+# once, a client then ran the script cold beside the booting worker — the script ran twice for one edit). The
+# slowest real producer measured booted in 35 s.
+BOOT_WAIT_S = 45
 # The resident memory all of a server's warm workers may hold together, as a share of the machine's
 # physical memory, unless IDOFIG_WARM_MB sets it (SPEC.md, *Bounds*).
 MEMORY_SHARE = 0.25
@@ -168,10 +172,10 @@ def worker(argv: list[str]) -> int:
             # before its first warm save, the build's manifest: a part's kind is the script's, whatever its style
             text = manifest if manifest is not None else (ctx.project.panel_dir(ctx.figure_id, pid) / "manifest.json").read_text(encoding="utf-8")
             parts = json.loads(text).get("parts", {})
-            # A mappable a colorbar follows is not put back: its colormap set again redraws the colorbar,
-            # whose ticks then lose labels the script set by hand ("0" drawn "0.00", measured 2026-12-11).
-            followed = {p.get("follows") for p in parts.values() if p.get("follows")}
-            kinds[pid] = {n: (None if n in followed else p.get("kind")) for n, p in parts.items()}
+            # A mappable a colorbar follows is put back too (0.31.0): its colorbar keeps the script's ticks through
+            # the colormap set again (styling._keeping_ticks); 0.28–0.30 refused it ("0" drawn "0.00").
+            kinds[pid] = {n: "colorbar-solids" if p.get("role") == "colorbar-solids" else p.get("kind")
+                          for n, p in parts.items()}
         except (OSError, ValueError, AttributeError, TypeError):
             kinds[pid] = {}
         return kinds[pid]
@@ -212,7 +216,12 @@ def worker(argv: list[str]) -> int:
     while True:
         ready, _, _ = select.select([inp], [], [], min(5.0, idle))
         if not ready:  # never outlives the engine, nor idles forever
-            if os.getppid() != parent or time.monotonic() - idle_since > idle:
+            if os.getppid() != parent:
+                return 0
+            if time.monotonic() - idle_since > idle:
+                # said, so the engine's next save reads a stop, not a failure (0.31.0: it read EOF as `failed`,
+                # remembered for an hour, and every edit of the producer waited for its script)
+                send({"bye": "idle"})
                 return 0
             continue
         line = inp.readline()
@@ -238,7 +247,7 @@ def worker(argv: list[str]) -> int:
                 continue
             known = kinds_of(pid, ctx)
             gone = sorted(f"{a}.{b}" for a, b in applied[pid] - _keys(style)
-                          if not styling.reversible(None if "*" in a or known.get(a, "") is None else known.get(a, ""), b))
+                          if not styling.reversible(None if "*" in a else known.get(a, ""), b))
             if gone:
                 # The live figure still draws what a removed override set: previewing it would be wrong.
                 refused[pid] = {"code": "removed-override", "reason": (
@@ -263,7 +272,7 @@ def worker(argv: list[str]) -> int:
 
             write_atomic(d / "panel.svg", svg)
             write_atomic(d / "manifest.json", manifest)
-            applied[pid] |= _keys(style)
+            applied[pid] = _keys(style)  # every key removed since was put back (else refused above)
             saved[pid] = {"seconds": round(time.perf_counter() - t, 3), "svg_sha": _sha(svg.encode("utf-8")),
                           # which style and size it drew: a run of the script is compared with it only for these
                           "style": rep.drew[pid]["style"], "size": [  # the bytes it applied (0.26.3)
@@ -705,6 +714,9 @@ class Warm:
         with self.lock:
             if not w.reading:
                 self._close(w)
+            waiting = bool(w.waiting)
+        if waiting:  # requests that waited for it to boot: refused now, never left to their BOOT_WAIT_S
+            threading.Thread(target=self._serve_waiting, args=(w,), daemon=True).start()
         self._pump()  # its boot slot, if it held one, is free
 
     def _evict(self) -> None:
@@ -821,19 +833,34 @@ class Warm:
                     ok.append(p)
             if not ok:
                 continue
-            if w.state == "starting":
-                answer.update({p: {"state": "starting"} for p in ok})
-                continue
-            pending.append((w, ok))
+            pending.append((w, ok))  # a booting worker too: served once it is ready (BOOT_WAIT_S)
         if not pending:
             self.reply(rid, {"figure": fid, "panels": answer})
             return
         box = {"left": len(pending), "answer": answer}
+        for w, ok in pending:
+            self._enqueue(w, [(rid, ok, box)])
+
+    def _enqueue(self, w: _Worker, batch: list) -> None:
+        """Put requests on ``w``'s waiting list and serve them: now when it is ready, when it is once it booted
+        (``_boot_inner``), or as ``starting`` past BOOT_WAIT_S — never left unanswered."""
         with self.lock:
-            for w, ok in pending:
-                w.waiting.append((rid, ok, box))
-        for w, _ in pending:
-            threading.Thread(target=self._serve_waiting, args=(w,), daemon=True).start()
+            w.waiting.extend(batch)
+            starting = w.state == "starting"
+        if starting:
+            for entry in batch:
+                t = threading.Timer(BOOT_WAIT_S, self._waited_out, args=(w, entry))
+                t.daemon = True
+                t.start()
+        threading.Thread(target=self._serve_waiting, args=(w,), daemon=True).start()
+
+    def _waited_out(self, w: _Worker, entry: tuple) -> None:
+        """A request still waiting on a booting worker after BOOT_WAIT_S: answered ``starting``, as before 0.31.0."""
+        with self.lock:
+            if w.state != "starting" or not any(e is entry for e in w.waiting):
+                return
+            w.waiting = [e for e in w.waiting if e is not entry]
+        self._deliver(w.fid, [entry], {p: {"state": "starting"} for p in entry[1]}, {})
 
     def _kind(self, fid: str, pid: str, doc: dict) -> str:
         """What changed since the panel was last built: its ``size`` (place w/h), else its ``style``."""
@@ -848,10 +875,11 @@ class Warm:
         worker stopped meanwhile is answered with a refusal."""
         if not w.lock.acquire(blocking=False):
             return  # the thread holding it takes these too
+        idle: list = []  # requests its worker, gone idle, never saw: put on its successor
         try:
             while True:
                 with self.lock:
-                    if not w.waiting:
+                    if not w.waiting or w.state == "starting":  # a booting worker is served once ready
                         break
                     batch, w.waiting = w.waiting, []
                     live = w.state == "ready"
@@ -863,7 +891,11 @@ class Warm:
                                    for p in pids}, {}
                 else:
                     try:
-                        done, extra, dropped = self._save_batch(w, pids)
+                        res = self._save_batch(w, pids)
+                        if res is None:  # it had exited idle: nothing was saved
+                            idle += batch
+                            break
+                        done, extra, dropped = res
                     except Exception as exc:  # noqa: BLE001 — 0.22 left the whole batch unanswered
                         done, extra = {p: _refused("error", f"the warm save failed ({type(exc).__name__}: {exc})")
                                        for p in pids}, {}
@@ -873,23 +905,44 @@ class Warm:
                 self._drop(w.fid, dropped)
         finally:
             w.lock.release()
+        if idle:
+            self._again(w, idle, f"it was idle for {IDLE_S:g} s")
+            return
         if w.restart:
             w.restart = False
-            self._stop(w, "its live figure keeps a removed style override: its script runs again")
-            self.start(w.fid, w.prid, priority=EDIT_PRIORITY)
+            self._again(w, [], "its live figure keeps a removed style override: its script runs again")
+            return
         with self.lock:
-            again = bool(w.waiting)
+            again = bool(w.waiting) and w.state != "starting"
         if again:
             self._serve_waiting(w)
 
-    def _save_batch(self, w: _Worker, pids: list[str]) -> tuple[dict, dict, list]:
+    def _again(self, w: _Worker, batch: list, reason: str) -> None:
+        """``w`` is stopped (not failed) and a new worker runs its script; ``batch`` — with what else waited on
+        ``w`` — waits for it, as a first edit does (0.31.0: those were refused `stopped`, or, after an idle exit,
+        `failed` for an hour). Its refusal, if it cannot start, answers them."""
+        with self.lock:  # taken and stopped at once: a request arriving now finds w stopped and a new worker
+            batch, w.waiting = batch + w.waiting, []
+            self._stop(w, reason, "stopped")
+        state, code = self.start(w.fid, w.prid, priority=EDIT_PRIORITY)
+        if code is not None:
+            self._deliver(w.fid, batch, {p: _refused(code, state) for _, ps, _ in batch for p in ps}, {})
+            return
+        with self.lock:
+            nw = self.workers[(w.fid, w.prid)]
+        self._enqueue(nw, batch)
+
+    def _save_batch(self, w: _Worker, pids: list[str]) -> tuple[dict, dict, list] | None:
+        """One save of ``pids`` by ``w``: ``(answers, extra, dropped)``, or None when ``w`` had exited idle."""
         out = self.dir / w.fid
         w.used = time.monotonic()
         try:
             os.write(w.wfd, (json.dumps({"save": pids, "out": str(out)}) + "\n").encode("utf-8"))
             msg = self._read(w, SAVE_TIMEOUT_S)
         except (OSError, TypeError):
-            msg = None
+            msg = self._read(w, 1.0)  # its pipe is closed: a worker that exited idle said so before it went
+        if isinstance(msg, dict) and "bye" in msg:
+            return None  # stopped by _again, which starts its successor
         if msg is _TIMEOUT:
             self._failed(w, f"a warm save took longer than {SAVE_TIMEOUT_S:g} s", "timeout")
             return {p: _refused("timeout", f"not warm: a warm save took longer than {SAVE_TIMEOUT_S:g} s")

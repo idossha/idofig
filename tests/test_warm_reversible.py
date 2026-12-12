@@ -49,11 +49,17 @@ SCRIPTS = {
                    'ax.scatter([1, 2], [1, 2], marker="+")\n'
                    'ax.fill_between([0, 1, 2], [1, 2, 1], [2, 3, 2], alpha=0.3, hatch="//")\n'
                    'ax.errorbar([0, 1, 2], [1, 2, 1.5], yerr=0.2, fmt="none")\n',
-    # a mappable a colorbar follows: its colormap is not put back (the colorbar would redraw its ticks), refused
+    # a mappable a colorbar follows: its colormap and bounds are put back, the colorbar keeping its script ticks
+    # (0.31.0; refused before, the colorbar redrew its ticks)
     "followed": 'sc = ax.scatter([0.2, 1.2, 1.8], [2, 1, 2.5], c=[0, 1, 2], cmap="viridis")\n'
                 'cb = idf.colorbar(sc, ax=ax, name="level")\n'
                 'cb.set_ticks([0, 1, 2], labels=["0", "1", "2"])\n',
     "image": 'ax.imshow(np.arange(12).reshape(3, 4), cmap="viridis", alpha=0.9)\n',
+    # 0.31.0: a 3D view's keys on an axes3d, restored exactly (its attributes), and a legend's visibility. Its axes
+    # is off, as a brain's or a mesh's: a 3D axes with tick labels lays them out from its previous draw, so any view
+    # change of it — set, not only removed — differs warm from cold (measured at 0.30.0 too; its confirm says so)
+    "view": 'ax.remove()\nax = f.add_subplot(projection="3d")\nidf.name(ax, "main")\nax.set_axis_off()\n'
+            'ax.plot([0, 1, 2], [1, 3, 2], [0, 1, 0], label="l")\nax.legend()\n',
     # 0.30.0: whole series of several kinds (`mixed`), styled on their group: a labelled errorbar (caps' marker
     # edges follow a colour), the error bars of a labelled bar(yerr=), a stem
     "series": 'ax.errorbar([0, 1, 2], [1, 2, 1.5], yerr=0.2, fmt="o-", capsize=3, label="e", color="#0072B2")\n'
@@ -65,7 +71,8 @@ SCRIPTS = {
 VALUES = {"visible": False, "alpha": 0.4, "color": "#cc0000", "facecolor": "#00aa00", "edgecolor": "#0000cc",
           "linewidth": 3.0, "markersize": 9.0, "markerfacecolor": "#00aa00", "markeredgecolor": "#0000cc",
           "fontsize": 12.0, "fontweight": "bold", "fontstyle": "italic", "fontfamily": "monospace", "text": "x",
-          "hatch": "xx", "cmap": "magma"}
+          "hatch": "xx", "cmap": "magma", "vmin": 0.5, "vmax": 1.5, "elev": 40.0, "azim": -50.0, "roll": 10.0,
+          "zoom": 0.8, "proj": "persp"}
 
 
 def _steps(parts: dict) -> list[tuple[str, dict]]:
@@ -74,6 +81,9 @@ def _steps(parts: dict) -> list[tuple[str, dict]]:
     out = []
     for kind, keys in styling.REVERSIBLE.items():
         def takes(key, info):
+            # a hidden 3D axes fails matplotlib's constrained layout (its tight box is None), warm and cold alike
+            if key == "visible" and info.get("role") == "axes3d":
+                return False
             return not P.validate(kind, {key: VALUES[key]}, group=False, role=info.get("role"))
         mine = {n: i for n, i in parts.items() if i.get("kind") == kind and not i.get("group")}
         for key in keys:

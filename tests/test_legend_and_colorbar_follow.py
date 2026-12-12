@@ -310,3 +310,22 @@ def test_a_colorbar_follows_its_collections_cmap(project, draw):
     assert manifest["parts"]["cbar.level.solids"]["props"]["cmap"] == "magma_r"
     px = _solids_pixels(root, "cbar.level.solids")
     assert _all_from(px, "magma_r") and not _all_from(px, "viridis")
+
+
+@pytest.mark.parametrize("override", [{"cmap": "viridis"}, {"vmin": -0.05}, {"vmax": 0.2}])
+def test_a_colormap_or_bound_override_keeps_the_colorbars_script_ticks(project, override):
+    # 0.31.0: matplotlib's update_normal reset the colorbar's formatter on a cmap/vmin/vmax change, so labels the
+    # script set ("0.1") were drawn by the default formatter ("0.10") and the tick parts were renamed, detaching
+    # their overrides. The expected labels are the script's own strings.
+    body = ('im = ax.imshow(np.arange(12).reshape(3, 4) / 100, cmap="magma")\n'
+            'cb = idf.colorbar(im, ax=ax, name="level")\n'
+            'cb.set_ticks([0.0, 0.05, 0.1], labels=["0", "0.05", "0.1"])\n')
+    _, before = _draw(project, body)
+    ticks = {n: p for n, p in before["parts"].items() if n.startswith("cbar.level.ytick") and not n.endswith("*")}
+    texts = sorted(p["props"].get("text") for p in ticks.values() if p.get("kind") == "text")
+    assert texts == ["0", "0.05", "0.1"], texts
+    _, after = _draw(project, body, {"main.image0": override})
+    ticks_after = {n: p for n, p in after["parts"].items() if n.startswith("cbar.level.ytick") and not n.endswith("*")}
+    assert sorted(ticks_after) == sorted(ticks)
+    assert sorted(p["props"].get("text") for p in ticks_after.values() if p.get("kind") == "text") == texts
+    assert not after["style"]["detached"] and not after["style"]["invalid"]

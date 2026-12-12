@@ -4,6 +4,33 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.31.0] — unreleased
+
+### Fixed
+
+- **An editor's live preview no longer stops for an hour after a pause.** A warm worker left unused for ten minutes
+  exits; the next edit read that as a crash and refused the producer's live previews for an hour, so every edit
+  waited for its script. The next edit now starts a new worker and is previewed once it has run the script.
+- **The first edit of a figure runs its script once.** An edit made while a producer's worker was still starting
+  answered `starting`, and an editor then ran the script a second time beside it. A `warm_save` now waits for the
+  booting worker (at most 45 s, then answers `starting` as before).
+- **A colormap or range change keeps a colorbar's tick labels.** Recolouring an image or a scatter that a colorbar
+  follows (`cmap`, `vmin`, `vmax`) redrew the colorbar's ticks with matplotlib's default labels — `0.1` became
+  `0.10` — and renamed its tick parts (`cbar.level.ytick2.0-1` became `…0-10`), detaching any override on them.
+  The script's ticks and labels now stay, in a build and in a live preview. A change of the norm's scale (linear to
+  log) still gets matplotlib's new ticks.
+
+### Changed
+
+- **More undos are previewed live.** Removing a legend's `visible`, an image's or a collection's `vmin`/`vmax`, the
+  colormap of a mapped part a colorbar follows, or a 3D view (`elev`, `azim`, `roll`, `zoom`, `proj`) is now shown
+  at once from the live figure, as a build draws it, instead of waiting for the script. A colorbar's own solids
+  still wait for the script when their range override is removed.
+- **Saves are faster.** The draw that lays a panel out no longer paints pixels nobody reads; every saved byte is
+  the same.
+- **Panels built by 0.30.0 read stale** (render 19): a rebuild keeps a colorbar's script ticks under a colormap
+  override. A panel without one draws the same bytes.
+
 ## [0.30.0] — unreleased
 
 ### Fixed

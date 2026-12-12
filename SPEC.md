@@ -732,7 +732,13 @@ mappable's was applied after it). Since 0.26.0 (render 14) any of the three on t
 wins on the colorbar — the colorbar then shows another colormap than its image, by the author's own
 choice; its range stays the mappable's. A colorbar of a separate `ScalarMappable`, which matplotlib does
 not tie to the image, cannot be known to belong to it and follows nothing: a client restyling the image
-writes the colorbar's `cmap` too.
+writes the colorbar's `cmap` too. **Its ticks stay the script's (0.31.0, render 19):** matplotlib's
+`update_normal`, which redraws the colorbar, resets its tick locator and formatter whenever it takes the norm for
+another — always under 3.11 — so a `cmap`, `vmin` or `vmax` override dropped labels the script set
+(`set_ticks([0, 0.05, 0.1], labels=["0", "0.05", "0.1"])` drew `0.10`) and renamed the colorbar's tick parts
+(`ytick2.0-1` → `ytick2.0-10`), detaching their overrides. The long axis' major and minor locators and formatters
+are now put back after the change, unless the norm's scale changed (linear → log), when matplotlib's new ticks
+are the right ones.
 An entry that matches nothing is **detached**; an invalid property is **ignored** — both
 are reported in the manifest and by `status`/`check`, and neither is ever removed. A number
 must be finite (`NaN` passes every bound) and, if an integer, small enough to be a float (one
@@ -1766,8 +1772,14 @@ save sets an override on an artist, the worker records what the script left of e
 `styling.REVERSIBLE` lists for its kind — text: visible, alpha, color, fontsize, fontweight, fontstyle,
 fontfamily, text; line: visible, alpha, color, linewidth, markersize, markerfacecolor, markeredgecolor; patch:
 visible, alpha, facecolor, edgecolor, color, linewidth, hatch; collection: visible, alpha, cmap, facecolor,
-edgecolor; image: visible, alpha, cmap; axes and axis: visible — and every save puts those back before it
-applies style.json, so a removed one is drawn as the script drew it. **And every attribute of the artist a
+edgecolor, vmin, vmax (0.31.0); image: visible, alpha, cmap, vmin, vmax (0.31.0); axes and axis: visible, and a 3D
+axes' view — elev, azim, roll, zoom, proj (0.31.0); legend: visible (0.31.0) — and every save puts those back before it
+applies style.json, so a removed one is drawn as the script drew it. A mappable's `vmin` and `vmax` are put back
+together (one bound at a time can pass through vmin > vmax); a colorbar's solids draw with their mappable's norm, so
+their own `vmin`/`vmax` are not put back (removing one is `removed-override`). A 3D view is exact on an axes drawn
+with its axis off — a brain's, a mesh's: a 3D axes with tick labels lays them out from its previous draw, so any
+change of its view, set or removed, differs warm from cold (as in 0.30), which its confirming build says
+(`warm.diverged`). **And every attribute of the artist a
 setter replaced (0.29.0):** a setter touches more than its getter tells — a patch's `set_color` also sets its
 hatch colour, which 0.28 left as the override's, so a hatched bar whose colour override was removed kept a
 green hatch the cold build drew black. The worker reads the artist's own attributes before each setter
@@ -1784,7 +1796,9 @@ override set is recorded and put back (a 3D collection's setters recompute its s
 part's kind is read from its last warm save's manifest, else its build's (a worker born on a style.json
 that already holds the override). **Not put back:** a mappable a colorbar `follows` — its colormap set
 again redraws the colorbar, whose ticks lose labels the script set by hand (`"0"` drawn `"0.00"`,
-measured on a real figure; only its `visible` is put back). Removing any other key cannot
+measured on a real figure; only its `visible` is put back) — **until 0.31.0**: a colorbar now keeps the
+script's ticks through any colormap or bound change (*Style overrides*, `styling._keeping_ticks`), so its mappable's
+`cmap`, `vmin` and `vmax` are put back like any other's. Removing any other key cannot
 be previewed (`refused`: `style overrides were removed (…)`, code `removed-override`). 0.22–0.27 refused every
 removal, and the worker then ran its script again — 33 s for a cortex producer — so an undo of a colour
 waited for a cold build. A worker is born
@@ -1851,7 +1865,11 @@ took ~30 s of CPU and over 1 GB before one was measured. The queue boots the hig
 (`warm_start`'s, 0–100; in the order asked among equals) and never past its head, so a smaller producer
 asked later never overtakes the one asked first; a producer a `warm_save` waits on is moved to the front
 (`EDIT_PRIORITY`), and asking again with a higher priority moves a queued one up. A queued worker is
-`starting`; its boot timeout runs from when its script starts.
+`starting`; its boot timeout runs from when its script starts. **A save waits for a booting worker (0.31.0):** a
+`warm_save` whose producer is still booting — queued or running its script — is answered once the worker is ready
+and has saved, at most `BOOT_WAIT_S` (45 s) after it was asked; past that it is answered `{state: "starting"}` as
+before. 0.22–0.30 answered `starting` at once, and a client then ran the script cold beside the booting worker: two
+runs for one edit. A worker stopped while requests wait for it answers them as refusals at once.
 **Memory (0.23.0)** is one budget for all of a server's workers together: `IDOFIG_WARM_MB`, else a quarter of
 the machine's physical memory (8192 MB on a 32 GB machine; 2048 when it cannot be read). A worker's
 resident memory (`ps`, once its script has drawn and after each save; its peak `ru_maxrss` when `ps`
@@ -1879,7 +1897,11 @@ save and status meanwhile). **Records that cannot be written** — a read-only `
 — are kept in memory for the server's life and said once, `warm.unpersisted {reason}` (0.24.0; 0.23 raised,
 which stopped the path that wrote them). `.idofig/warm.json` (schema 2) is read and written under a file lock (`.idofig/warm.lock`) and
 replaced atomically, so two servers keep each other's entries; each kind keeps its 256 newest, of figures
-that exist, and a corrupt or older file reads as empty. One unused for `IDLE_S` (600 s) exits; a
+that exist, and a corrupt or older file reads as empty. One unused for `IDLE_S` (600 s) exits, and says so first
+(`{"bye": "idle"}` on its pipe, 0.31.0): the next save of its producer reads that as a stop, not a failure — it starts
+a new worker and waits for it like a first edit (0.22–0.30 read the closed pipe as `failed`, remembered it, and
+refused the producer's previews for `FAILURE_MEMORY_S`, so every edit after a ten-minute pause waited for its
+script); a request that met a stopped worker of a removed override is likewise moved to its successor; a
 worker exits when its pipe closes or its parent changes (the engine ended, however), and the server stops
 its workers on shutdown. A changed script, input or journal (the producer's shared fingerprint) stops the
 worker: the next `warm_start` runs it again. A producer whose run is not an interpreter and a script is

@@ -315,10 +315,12 @@ REVERSIBLE = {
     "text": ("visible", "alpha", "color", "fontsize", "fontweight", "fontstyle", "fontfamily", "text"),
     "line": ("visible", "alpha", "color", "linewidth", "markersize", "markerfacecolor", "markeredgecolor"),
     "patch": ("visible", "alpha", "facecolor", "edgecolor", "color", "linewidth", "hatch"),
-    "collection": ("visible", "alpha", "cmap", "facecolor", "edgecolor", "color"),
-    "image": ("visible", "alpha", "cmap"),
-    "axes": ("visible",),
+    "collection": ("visible", "alpha", "cmap", "vmin", "vmax", "facecolor", "edgecolor", "color"),
+    "image": ("visible", "alpha", "cmap", "vmin", "vmax"),
+    # a 3D view (0.31.0): the angles, zoom and projection are the axes' own attributes, put back exactly
+    "axes": ("visible", *P.VIEW),
     "axis": ("visible",),
+    "legend": ("visible",),
 }
 # Read as the setter takes it back, where the getter answers something else: a patch's or collection's
 # colours as given (before its alpha), a patch's width as stored, a marker's colour as given ("auto"
@@ -329,7 +331,8 @@ _STATE = {("patch", "facecolor"): "_original_facecolor", ("patch", "edgecolor"):
           ("line", "markeredgecolor"): "_markeredgecolor"}
 # Put back in this order: a patch's or collection's alpha recolours from the colours it was given.
 _PUT_ORDER = ("alpha", "facecolor", "edgecolor", "color", "markerfacecolor", "markeredgecolor", "linewidth",
-              "markersize", "hatch", "cmap", "fontsize", "fontweight", "fontstyle", "fontfamily", "text", "visible")
+              "markersize", "hatch", "cmap", "vmin", "vmax", "fontsize", "fontweight", "fontstyle", "fontfamily",
+              "text", *P.VIEW, "visible")
 # Set only in a warm worker (idofig.warm): {id(artist): (artist, kind, {prop: what the script left}, {attribute:
 # what the script left})}, each prop read the first time an override sets it, so every value is the script's; None in
 # every other run (a build). The attributes are every one of the artist's own a setter replaced, read before it ran
@@ -354,6 +357,10 @@ def _same(same_color, a: Any, b: Any) -> bool:
 def _was(artist: Any, kind: str, key: str) -> Any:
     """What ``key`` of ``artist`` is now, read as its setter takes it back."""
     attr = _STATE.get((kind, key))
+    if key in ("vmin", "vmax"):
+        return artist.get_clim()[key == "vmax"]
+    if kind == "axes" and key in P.VIEW:
+        return _view(artist)[key]
     return getattr(artist, attr) if attr else getattr(artist, f"get_{key}")()
 
 
@@ -363,7 +370,12 @@ def revert_overrides() -> None:
     since the last save is drawn as the script drew it — as a run of the script draws it."""
     for artist, kind, was, attrs in (ORIGINALS or {}).values():
         for key in sorted(was, key=_PUT_ORDER.index):
-            _apply(artist, kind, key, was[key])
+            if key == "vmax" and "vmin" in was:
+                continue  # put back with vmin, at once: one bound at a time can pass through vmin > vmax
+            if key == "vmin":
+                _keeping_ticks(artist, lambda: _clim(artist, was["vmin"], was.get("vmax", artist.get_clim()[1])))
+            else:
+                _apply(artist, kind, key, was[key])
             solids_again = artist.__dict__.get("_idofig_set")
             if solids_again:
                 solids_again.pop(key, None)  # a colorbar's own override, set again on new solids: gone with it
@@ -380,11 +392,13 @@ def reversible(kind: str | None, key: str) -> bool:
     may match any kind)."""
     if kind == "mixed":  # a group of lines, patches and collections (an errorbar or stem series): all of them
         return all(key in REVERSIBLE[k] for k in ("line", "patch", "collection"))
+    if kind == "colorbar-solids":  # its norm is its mappable's: the bounds are the mappable's to put back (_set)
+        return key in REVERSIBLE["collection"] and key not in ("vmin", "vmax")
     return key in REVERSIBLE.get(kind, ()) if kind else all(key in keys for keys in REVERSIBLE.values())
 
 
 def _set(artist: Any, kind: str, key: str, value: Any) -> None:
-    if ORIGINALS is None or key not in REVERSIBLE.get(kind, ()):
+    if ORIGINALS is None or key not in REVERSIBLE.get(kind, ()) or (key in ("vmin", "vmax") and _is_solids(artist)):
         return _apply(artist, kind, key, value)
     _, _, was, attrs = ORIGINALS.setdefault(id(artist), (artist, kind, {}, {}))
     # a patch's or collection's colour is both its face and its edge (0.30.0: a collection's, for an errorbar series)
@@ -396,6 +410,13 @@ def _set(artist: Any, kind: str, key: str, value: Any) -> None:
     for k, v in vars(artist).items():
         if k not in attrs and not k.startswith(_NOT_STATE) and (k not in before or before[k] is not v):
             attrs[k] = before.get(k, _ABSENT)
+
+
+def _is_solids(artist: Any) -> bool:
+    """Whether ``artist`` is a colorbar's solids, which draw with their mappable's norm: a bound recorded on them
+    would be the mappable's override, put back over the mappable's own (measured: warm != cold)."""
+    cbar = getattr(getattr(artist, "axes", None), "_colorbar", None)
+    return cbar is not None and cbar.solids is artist
 
 
 def _apply(artist: Any, kind: str, key: str, value: Any) -> None:
@@ -443,22 +464,14 @@ def _apply(artist: Any, kind: str, key: str, value: Any) -> None:
     elif kind == "collection":
         if key == "size":
             artist.set_sizes([value])
-        elif key == "cmap":
-            artist.set_cmap(value)
-        elif key == "vmin":
-            artist.set_clim(vmin=value)
-        elif key == "vmax":
-            artist.set_clim(vmax=value)
+        elif key in ("cmap", "vmin", "vmax"):
+            _set_mapping(artist, key, value)
         else:
             {"facecolor": artist.set_facecolor, "edgecolor": artist.set_edgecolor, "color": artist.set_color,
              "linewidth": artist.set_linewidth, "alpha": artist.set_alpha, "visible": artist.set_visible}[key](value)
     elif kind == "image":
-        if key == "cmap":
-            artist.set_cmap(value)
-        elif key == "vmin":
-            artist.set_clim(vmin=value)
-        elif key == "vmax":
-            artist.set_clim(vmax=value)
+        if key in ("cmap", "vmin", "vmax"):
+            _set_mapping(artist, key, value)
         else:
             {"alpha": artist.set_alpha, "visible": artist.set_visible}[key](value)
     elif kind == "axes":
@@ -503,6 +516,48 @@ def _apply(artist: Any, kind: str, key: str, value: Any) -> None:
         elif key in P.LEGEND_SHAPE:
             setattr(artist, f"_idofig_{key}", value)
             _repack_legend(artist)
+
+
+def _clim(artist: Any, vmin: Any, vmax: Any) -> None:
+    """Both bounds of a mappable's norm at once, a None one too (``set_clim`` skips a None: a script's unscaled
+    norm put back by a warm worker would keep the override's bound)."""
+    artist.set_clim(vmin, vmax)
+    for key, value in (("vmin", vmin), ("vmax", vmax)):
+        if value is None:
+            setattr(artist.norm, key, None)
+
+
+def _set_mapping(artist: Any, key: str, value: Any) -> None:
+    _keeping_ticks(artist, lambda: artist.set_cmap(value) if key == "cmap"
+                   else artist.set_clim(**{key: value}))
+
+
+def _long(cb: Any) -> Any:
+    """A colorbar's long axis: ``long_axis`` from matplotlib 3.10 (a property), ``_long_axis()`` before."""
+    return cb.long_axis if "long_axis" in dir(type(cb)) else cb._long_axis()
+
+
+def _keeping_ticks(mappable: Any, change) -> None:
+    """``change`` (a colormap or a bound of ``mappable``), with every colorbar that follows it keeping its tick
+    locators and formatters (0.31.0). matplotlib's ``update_normal``, which the change calls, resets them whenever
+    it takes the norm for another (always, under 3.11): a script's ``set_ticks(…, labels=…)`` was dropped — "0.1"
+    drawn "0.10" — and the colorbar's tick parts renamed (``ytick2.0-1`` → ``ytick2.0-10``), detaching their
+    overrides, in a build and warm alike."""
+    fig = getattr(getattr(mappable, "figure", None), "figure", None)  # a subfigure's `figure` is its root
+    bars = [ax._colorbar for ax in (all_axes(fig) if fig is not None else [])
+            if getattr(ax, "_colorbar", None) is not None and ax._colorbar.mappable is mappable]
+    # Read off the long axis, not the colorbar: `cb.set_ticks(…, labels=…)` puts its formatter on the axis alone.
+    kept = [(cb, cb._locator, cb._formatter, cb._minorlocator, cb._minorformatter, _long(cb).get_scale(),
+             [getattr(_long(cb), f"get_{w}_{t}")() for w in ("major", "minor") for t in ("locator", "formatter")])
+            for cb in bars]
+    change()
+    for cb, loc, fmt, minloc, minfmt, scale, tickers in kept:
+        axis = _long(cb)
+        if axis.get_scale() != scale:
+            continue  # the norm's scale changed (linear → log): matplotlib's new ticks are the right ones
+        cb._locator, cb._formatter, cb._minorlocator, cb._minorformatter = loc, fmt, minloc, minfmt
+        for (w, t), v in zip([(w, t) for w in ("major", "minor") for t in ("locator", "formatter")], tickers):
+            getattr(axis, f"set_{w}_{t}")(v)
 
 
 def _legend_entries(legend) -> list:

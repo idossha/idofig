@@ -194,10 +194,10 @@ def test_a_size_branching_script_diverges_and_the_cold_result_wins_remembered_an
         r = c.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]
         assert r["state"] == "refused" and "a size change" in r["reason"]
         # and its live figures, made at the old size, are not used again: the script runs at the new one
+        # (0.31.0: the save waits for that new worker rather than answering `starting`)
         S.update_style(project.panel_dir("fig-1", "b") / "style.json", "main.title", {"fontsize": 6})
-        assert c.call("warm_save", figure="fig-1", panels=["b"])["result"]["panels"]["b"]["state"] == "starting"
-        c.wait(lambda m: len(c.events("warm.ready")) == 2)
         assert c.call("warm_save", figure="fig-1", panels=["b"])["result"]["panels"]["b"]["state"] == "warm"
+        assert len(c.events("warm.ready")) == 2
         c.wait(lambda m: len(c.events("warm.confirmed")) == 1)
         assert len(c.events("warm.diverged")) == 1
     finally:
@@ -409,13 +409,14 @@ def test_an_override_removed_is_previewed_warm_as_its_script_draws_it(project, m
             reply = c.call("warm_save", figure="fig-1", panels=["a"])
             assert reply["result"]["panels"]["a"]["state"] == "warm", (i, reply)
             assert _warm_bytes(project, reply, "a") == _cold_one(project, tmp_path, f"r{i}"), i
-        # a mappable a colorbar follows is not put back: set again, its colorbar redraws its ticks and drops
-        # the labels the script set by hand ("0" drawn "0.00") — its removal waits for the script
+        # a mappable a colorbar follows is put back too (0.31.0; refused before): its colorbar keeps the labels
+        # the script set by hand through the colormap set again ("0" was drawn "0.00")
         S.update_style(style, coll, {"cmap": "magma"})
         assert c.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]["state"] == "warm"
         S.update_style(style, coll, {"cmap": None})
-        r = c.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]
-        assert r["state"] == "refused" and r["code"] == "removed-override" and f"{coll}.cmap" in r["reason"], r
+        reply = c.call("warm_save", figure="fig-1", panels=["a"])
+        assert reply["result"]["panels"]["a"]["state"] == "warm", reply
+        assert _warm_bytes(project, reply, "a") == _cold_one(project, tmp_path, "followed")
     finally:
         c.close()
 
@@ -1416,7 +1417,8 @@ def test_prewarm_boots_two_at_a_time_and_a_never_measured_producer_alone(project
     assert _most_at_once(_boots(project)) == 2 and len(_boots(project)) == len(ids)
 
 
-def test_the_selected_producer_boots_first_and_an_edit_jumps_the_queue(project):
+def test_the_selected_producer_boots_first_and_an_edit_jumps_the_queue(project, monkeypatch):
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 60)  # its confirming build would log a fifth run
     _producers(project, 4)
     c = Client(project)
     try:
@@ -1424,7 +1426,7 @@ def test_the_selected_producer_boots_first_and_an_edit_jumps_the_queue(project):
         c.call("warm_start", figure="fig-1", producers=["p2"], priority=5)  # the selection's: before p1
         c.call("warm_start", figure="fig-1", producers=["p3"])
         S.update_style(project.panel_dir("fig-1", "p3") / "style.json", "main.xlabel", {"fontsize": 9})
-        assert c.call("warm_save", figure="fig-1", panels=["p3"])["result"]["panels"]["p3"] == {"state": "starting"}
+        assert c.call("warm_save", figure="fig-1", panels=["p3"])["result"]["panels"]["p3"]["state"] == "warm"  # waited
         c.wait(lambda m: len(c.events("warm.ready")) == 4)
         assert "error" in c.call("warm_start", figure="fig-1", priority=101)
     finally:
@@ -1445,5 +1447,52 @@ def test_the_producer_being_edited_is_never_evicted_for_a_prewarm(project, monke
         c.call("warm_start", figure="fig-1", producers=["p1", "p2"])
         stopped = [e["producer"] for e in c.events("warm.stopped")]
         assert "p0" not in stopped and set(stopped) >= {"p1"}
+    finally:
+        c.close()
+
+
+def test_an_idle_exit_is_a_stop_and_the_next_edit_restarts_its_worker(client, project, monkeypatch):
+    # 0.31.0: a worker that exited idle was read as one that died (`failed`, remembered for an hour), so every later
+    # edit of its producer waited for its script. It now says goodbye; the next save starts a new worker and waits.
+    monkeypatch.setattr(W, "IDLE_S", 0.5)
+    client.call("warm_start", figure="fig-1")
+    client.event("warm.ready")
+    w = client.srv.warm.workers[("fig-1", "make")]
+    assert w.proc.wait(DEADLINE) == 0  # gone idle
+    S.update_style(project.panel_dir("fig-1", "a") / "style.json", "main.xlabel", {"fontsize": 9})
+    r = client.call("warm_save", figure="fig-1", panels=["a"])["result"]["panels"]["a"]
+    assert r["state"] == "warm", r
+    assert not client.events("warm.failed")
+    assert w.state == "stopped" and w.code == "stopped" and not w.failed
+    assert len(client.events("warm.ready")) == 2
+    assert client.call("warm_start", figure="fig-1")["result"]["producers"]["make"] in {"ready", "starting"}
+
+
+def test_an_edit_during_boot_waits_for_the_worker_and_the_script_runs_once(project, monkeypatch):
+    # 0.31.0: a save asked while its worker booted answered `starting`, and a client ran the script cold beside
+    # it — twice for one edit. It now waits for the worker; the script's runs are read from what it logged.
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 0.3)
+    _producers(project, 1)
+    c = Client(project)
+    try:
+        c.call("warm_start", figure="fig-1")
+        S.update_style(project.panel_dir("fig-1", "p0") / "style.json", "main.xlabel", {"fontsize": 9})
+        r = c.call("warm_save", figure="fig-1", panels=["p0"])["result"]["panels"]["p0"]
+        assert r["state"] == "warm", r
+        assert len(_boots(project)) == 1  # the worker's run alone
+        assert c.event("warm.confirmed")["seq"] == {"p0": r["seq"]}
+    finally:
+        c.close()
+
+
+def test_an_edit_waits_for_a_booting_worker_a_bounded_time(project, monkeypatch):
+    monkeypatch.setattr(W, "BOOT_WAIT_S", 0.05)
+    _producers(project, 1)
+    c = Client(project)
+    try:
+        c.call("warm_start", figure="fig-1")
+        S.update_style(project.panel_dir("fig-1", "p0") / "style.json", "main.xlabel", {"fontsize": 9})
+        assert c.call("warm_save", figure="fig-1", panels=["p0"])["result"]["panels"]["p0"] == {"state": "starting"}
+        c.event("warm.ready")
     finally:
         c.close()

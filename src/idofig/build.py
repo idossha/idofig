@@ -99,7 +99,9 @@ LOCK_SCHEMA = 1
 # a line moves the markers drawn in its colour and an errorbar cap's markers with it, and the manifest lists a
 # part's colours no pixel shows (`undrawn`): such a panel is drawn, or described, otherwise with no input changed; a
 # panel with none of them is not (its manifest's `render` alone changes).
-RENDER = 18
+# 19, 0.31.0: a `cmap`/`vmin`/`vmax` override keeps the ticks and labels of the colorbar that follows it (its tick
+# parts keep their names): such a panel is drawn otherwise with no input changed; a panel with none is not.
+RENDER = 19
 
 
 def drawn_under(manifest: dict) -> int:

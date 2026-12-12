@@ -22,7 +22,8 @@ must not change a byte of it. Which source draws it depends on why it is regener
 
 It writes ``panel.svg``, ``manifest.json`` and ``versions.json`` (the idofig that drew them,
 and the matplotlib and numpy the bytes depend on) beside itself. The committed files were
-drawn by idofig 0.30.0 (render 18, which changes its ``render`` and lists the colours its figure background's
+drawn by idofig 0.31.0 (render 19, which changes only its ``render``: a colorbar keeps its script's ticks through a
+colormap override, and this panel has no colorbar; 0.30.0's render 18 changed its ``render`` and listed the colours its figure background's
 edge, its line's unused markers and its legend frame do not draw, ``undrawn``: a bar series' error bars are
 named, a line's colour moves its matching markers, and this panel has neither; 0.28.1's render 17 changed only
 its ``render``: an extend triangle's override, a labelled

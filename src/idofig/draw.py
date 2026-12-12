@@ -602,6 +602,16 @@ def _instrument(table, undo) -> None:
                 undo.method(artist, method, partial(_without_gid, artist, getattr(artist, method)))
 
 
+def _layout_draw(fig) -> None:
+    """The draw that lays a panel out and makes its ticks, with the canvas's renderer drawing no pixel (0.31.0):
+    everything a layout and the measures read — text metrics, tick positions, a 3D projection — is computed as in
+    a full draw, and nothing reads the Agg pixels it would fill (byte-identical saves on every golden, warm and
+    mesh panel, measured; a mesh panel's save 0.86 → 0.65 s)."""
+    renderer = fig.canvas.get_renderer()
+    with renderer._draw_disabled():
+        fig.draw(renderer)
+
+
 def _save_one(ctx: Context, pid: str, fig, report: SaveReport) -> tuple[str, str]:
     from . import marks, naming, styling
     from .build import RENDER
@@ -623,7 +633,7 @@ def _save_one(ctx: Context, pid: str, fig, report: SaveReport) -> tuple[str, str
         script_lims = styling.script_limits(fig)  # before any override is set (0.24.0)
         styling.tick_params_from_style(fig, table, style)
         styling.apply(table, style, sreport, final=False)
-        fig.canvas.draw()
+        _layout_draw(fig)
         naming.assign_ticks(fig, table)
         naming.legend_series(fig, table)
         styling.apply(table, style, sreport, final=True)
