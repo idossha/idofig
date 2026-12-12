@@ -780,7 +780,8 @@ def _trim(parts: dict, axes: dict, width_pt: float, height_pt: float, margin_pt:
 
 def _renamed_colorbar_parts(table, detached: list[str]) -> list[str]:
     """A detached entry that named a colorbar's dividers or extend triangles by their positional
-    names before 0.27.0, or a labelled histogram as ``bars<n>`` before 0.28.1, with the name that part has now. The entry is never rewritten: it stays
+    names before 0.27.0, a labelled histogram as ``bars<n>`` before 0.28.1, or the error bars of ``bar(yerr=…)``
+    by drawing order before 0.30.0, with the name that part has now. The entry is never rewritten: it stays
     detached until the author renames it."""
     from .naming import colorbar_extends
 
@@ -794,7 +795,7 @@ def _renamed_colorbar_parts(table, detached: list[str]) -> list[str]:
         else:  # drawedges off: listed until 0.28.1, drawn never
             undrawn |= {f"{name}.coll0", f"{name}.dividers"}
         now |= {f"{name}.patch{i}": f"{name}.extend.{side}" for i, (side, _) in enumerate(colorbar_extends(cbar))}
-    return ([f"style.json entry {old!r} names a part renamed in idofig {'0.28.1' if old in table.renamed else '0.27.0'}; "
+    return ([f"style.json entry {old!r} names a part renamed in idofig {table.renamed_in.get(old, '0.27.0')}; "
              f"it is {now[old]!r} now: rename the entry"
              for old in detached if old in now]
             + [f"style.json entry {old!r}: not drawn: its colorbar draws no dividers (drawedges=False)"
@@ -890,6 +891,8 @@ def _measure(fig, table, sreport, height_pt: float, mats: dict, hosts: dict,
             # What an editor shows and compares an override with, less what the role refuses.
             refused = P.REFUSED_BY_ROLE.get(part.role, {})
             entry["props"] = {k: v for k, v in styling.get_props(artist, part.kind).items() if k not in refused}
+            if undrawn := styling.undrawn_colours(artist, part.kind, entry["props"]):
+                entry["undrawn"] = undrawn  # colours it holds and no pixel shows (0.30.0)
             if part.kind == "collection" and "linewidth" in entry["props"] and entry["props"]["linewidth"] is None:
                 # Marks of several widths have none; the stroke check reads the thinnest drawn
                 # (read from the first mark, [1.0, 0.1] passed Nature's 0.25 pt).

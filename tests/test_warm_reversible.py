@@ -54,6 +54,12 @@ SCRIPTS = {
                 'cb = idf.colorbar(sc, ax=ax, name="level")\n'
                 'cb.set_ticks([0, 1, 2], labels=["0", "1", "2"])\n',
     "image": 'ax.imshow(np.arange(12).reshape(3, 4), cmap="viridis", alpha=0.9)\n',
+    # 0.30.0: whole series of several kinds (`mixed`), styled on their group: a labelled errorbar (caps' marker
+    # edges follow a colour), the error bars of a labelled bar(yerr=), a stem
+    "series": 'ax.errorbar([0, 1, 2], [1, 2, 1.5], yerr=0.2, fmt="o-", capsize=3, label="e", color="#0072B2")\n'
+              'ax.bar([3, 4], [1, 2], yerr=[0.1, 0.2], capsize=2, label="b", color="#E69F00")\n'
+              'ax.stem([5, 6], [1, 2], label="s")\n'
+              'ax.legend()\n',
 }
 
 VALUES = {"visible": False, "alpha": 0.4, "color": "#cc0000", "facecolor": "#00aa00", "edgecolor": "#0000cc",
@@ -77,6 +83,12 @@ def _steps(parts: dict) -> list[tuple[str, dict]]:
         every = {n: {k: VALUES[k] for k in keys if takes(k, i) and k != "visible"} for n, i in mine.items()}
         if any(every.values()):
             out.append((f"{kind}.*", {n: v for n, v in every.items() if v}))
+    # a group of several kinds takes what each member's kind takes (P.validate_part), set on its members
+    mixed = [n for n, i in parts.items() if i.get("kind") == "mixed"]
+    for key in ("visible", "alpha", "color", "linewidth"):
+        edit = {n: {key: VALUES[key]} for n in mixed if not P.validate_part(parts, n, {key: VALUES[key]})}
+        if edit:
+            out.append((f"mixed.{key}", edit))
     return out
 
 

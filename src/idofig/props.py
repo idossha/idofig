@@ -357,3 +357,14 @@ def validate(kind: str, props: dict, *, group: bool = False, role: str | None = 
         if msg:
             problems.append(f"{key} {msg}")
     return problems
+
+
+def validate_part(parts: dict, name: str, props: dict) -> list[str]:
+    """Problems with setting ``props`` on the manifest part ``name``. A group of several kinds (``mixed``: an
+    errorbar's line, caps and bars) takes what every member's kind takes, set on each member — as a build
+    applies it (0.30.0; refused whole before, though the build applied it)."""
+    info = parts[name]
+    members = [parts[m] for m in info.get("members", []) if m in parts] if info.get("kind") == "mixed" else []
+    if members:
+        return sorted({p for m in members for p in validate(m["kind"], props, group=True, role=m.get("role"))})
+    return validate(info["kind"], props, group=bool(info.get("group")), role=info.get("role"))

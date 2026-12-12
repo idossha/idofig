@@ -638,3 +638,19 @@ def test_volume_to_surface_reads_wider_then_fills_the_cortex_and_leaves_the_wall
     assert np.isnan(unfilled[cortex]).any(), "the fill had cortex to fill"
     with pytest.raises(IdofigError, match="vertices"):
         neuro.volume_to_surface(tmp_path / "v.nii.gz", surf, cortex=cortex[:5])
+
+
+def test_mesh_simplify_reads_a_freesurfer_surface_as_neuro_surface_does(tmp_path, capsys):
+    """0.30.0: `idofig mesh-simplify lh.inflated …` refused ("file_type 'inflated' not supported") a surface
+    neuro.surface draws. Read back by trimesh (not idofig): fewer faces, every vertex on the ellipsoid written."""
+    from idofig import cli
+
+    _, faces = _hemisphere(tmp_path / "surf" / "lh.inflated")
+    out = tmp_path / "lh-small.ply"
+    assert cli.main(["mesh-simplify", str(tmp_path / "surf" / "lh.inflated"), str(out), "--faces", "300"]) == 0
+    assert f"from {len(faces)} faces" in capsys.readouterr().out
+    small = trimesh.load(out, process=False)
+    assert 0 < len(small.faces) <= 300
+    # on the ellipsoid (x+35)²/30² + (y+10)²/70² + (z-10)²/50² = 1 to within the simplification's movement
+    r = (((small.vertices - [-35, -10, 10]) / [30, 70, 50]) ** 2).sum(axis=1) ** 0.5
+    assert np.all(np.abs(r - 1) < 0.1), r.min()

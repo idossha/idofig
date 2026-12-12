@@ -2,7 +2,7 @@
   "schema": 1,
   "figure": "fig-1",
   "panel": "a",
-  "render": 17,
+  "render": 18,
   "size": {
     "w_pt": 249.449,
     "h_pt": 170.079,
@@ -39,7 +39,10 @@
         "dy_mm": 0.0,
         "scale": 1.0,
         "rotate": 0.0
-      }
+      },
+      "undrawn": [
+        "edgecolor"
+      ]
     },
     "main": {
       "kind": "axes",
@@ -567,6 +570,10 @@
         "scale": 1.0,
         "rotate": 0.0
       },
+      "undrawn": [
+        "markerfacecolor",
+        "markeredgecolor"
+      ],
       "data": {
         "kind": "line",
         "n": 3,
@@ -643,7 +650,11 @@
         "dy_mm": 0.0,
         "scale": 1.0,
         "rotate": 0.0
-      }
+      },
+      "undrawn": [
+        "facecolor",
+        "edgecolor"
+      ]
     },
     "main.legend.trend": {
       "kind": "text",

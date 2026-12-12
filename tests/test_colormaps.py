@@ -87,6 +87,21 @@ def test_serve_answers_once_and_keeps_it(project, monkeypatch):
     assert _rpc(srv, "colormaps")["result"] == first
 
 
+def test_the_answer_is_kept_on_disk_per_idofig_and_matplotlib_version(project, monkeypatch):
+    """0.30.0: a new server (an app restarted) answers from `.idofig/colormaps.json` without a child Python —
+    the child took over 20 s once on a machine busy booting producers; a file of another matplotlib is
+    computed afresh. The version is the installed package's metadata (importlib.metadata, not idofig)."""
+    from importlib.metadata import version
+
+    first = _rpc(Server(project, out=io.StringIO()), "colormaps")["result"]
+    kept = json.loads(read(project.state_dir / "colormaps.json"))
+    assert kept["matplotlib"] == version("matplotlib") == matplotlib.__version__ and kept["answer"] == first
+    monkeypatch.setattr("idofig.colormaps.answer", lambda: 1 / 0)  # a computation would fail
+    assert _rpc(Server(project, out=io.StringIO()), "colormaps")["result"] == first
+    (project.state_dir / "colormaps.json").write_text(json.dumps({**kept, "matplotlib": "0.0.1"}))
+    assert "error" in _rpc(Server(project, out=io.StringIO()), "colormaps"), "another matplotlib's answer is not used"
+
+
 def test_a_line_before_the_answer_is_not_the_answer(tmp_path):
     ok = '{"palettes": [], "colormaps": []}'
     assert answer(_fake_python(tmp_path, f"echo 'a site hook says hello'; echo '{ok}'")) == json.loads(ok)

@@ -158,7 +158,11 @@ A canvas (SUNA's style popup, an agent's `style.json` write) refines a panel thr
 recolours a *series*, picks a *colormap* on the artist that maps the data, and moves a *named axes*
 with everything on it. What the script draws decides what can be refined; build it so. The bundled
 templates (`idofig add-panel --template bar|line|scatter|heatmap|mesh|topomap|blank`) follow every
-rule below: start from one.
+rule below: start from one. The producer is named after the panel (`figures/<fig>/<panel>.py`, producer id
+`<panel>`); `--producer make` names it (`figures/<fig>/make.py`, idofig ≥ 0.30), and a second
+`idofig add-panel <fig> <panel2> --producer make` makes that script draw the new panel too (add its
+`idf.panels("<panel>", "<panel2>")` name in the script). `--script figures/<fig>/make.py` does the same for a
+script you wrote.
 
 1. **One artist per series or group.** One call draws a whole series, with arrays; never a loop of
    single marks (each becomes a positional `main.patch7` that no one can recolour as a whole).
@@ -182,6 +186,15 @@ rule below: start from one.
 
    A gid names its part for the whole panel: give each axes' plot its own prefix.
 
+   An errorbar series (`ax.errorbar(…, label="m")`: a line, its caps and its bars, the group
+   `main.series.m` of kind `mixed`) and the error bars of a bar series (`ax.bar(…, yerr=…, label="dose")`:
+   the group `main.series.dose.errorbar`, idofig ≥ 0.30) are each recoloured as one, on that group —
+   `color`, `alpha`, `visible`; the caps' marker edges follow. Give every artist that draws an explicit
+   `color=` (and errorbars an explicit `ecolor=` when they differ from the bars): a helper artist made with
+   matplotlib's default (a cap, a mask marker, an `axhline`) is drawn in the colour cycle's next colour, which
+   then shows as a data colour in an editor. A line drawn as markers only keeps a `color` no pixel shows; the
+   manifest lists it under `undrawn` and an editor leaves it out (≥ 0.30).
+
 2. **A colour is one value per artist, or data through `cmap` + `norm`.** Never per-mark RGBA arrays,
    never `imshow` of colours you mapped yourself:
 
@@ -193,7 +206,9 @@ rule below: start from one.
 3. **A colorbar comes from the drawn mappable**, so a colormap change reaches both:
    `idf.colorbar(im, name="field", ax=ax)` — never `fig.colorbar(ScalarMappable(norm, cmap))`.
 
-4. **A legend comes from labelled series**: `label=` on each artist and `ax.legend()` with no handles.
+4. **A legend comes from labelled series** (its keys are not parts: restyle the series and the key follows;
+   the legend's own part takes its box, its font and its place — `loc`, `fontsize`, `frameon`, `ncols`,
+   `order`, `dx_mm`/`dy_mm` — and its entries' texts are `<legend>.<label>`): `label=` on each artist and `ax.legend()` with no handles.
    No proxy `Patch`/`Line2D`, no handle tuples (`HandlerTuple`): such a key follows no series, so a
    recolour leaves it behind. One artist per group (rule 1) is what makes one key per group. Handles
    that are drawn series are fine: `ax.legend(handles=[a, b])` with `a` and `b` returned by the plot
@@ -222,7 +237,7 @@ rule below: start from one.
    `idofig check` lists each finding with its fix; an app shows the status's `advisory`) **and fix it
    in the script before refining.** It reads the manifest and finds only what the manifest states
    exactly: data named by drawing order, one collection carrying per-mark colours, a colorbar following
-   nothing, legend keys from proxies, an RGB picture beside a colorbar (SPEC.md, *Checks*). It is
+   nothing, legend keys from proxies, an RGB picture with only a colorbar that follows nothing (SPEC.md, *Checks*). It is
    advisory: a build and `check` still pass.
 
 ## Verify

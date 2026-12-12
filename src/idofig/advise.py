@@ -76,13 +76,17 @@ def editability(manifest: dict) -> list[dict]:
                                 f"{', …' if len(proxies) > 4 else ''}) follow no series a restyle reaches: label the "
                                 "drawn series and call legend() with no handles"})
 
-    # E5: pixels a colormap cannot reach, beside a colorbar that claims to describe them.
-    bars = [n for n, p in parts.items() if p.get("role") == "colorbar"]
-    if bars:
+    # E5: a colorbar that follows nothing (E3) in a panel whose only images are pictures — the bar was
+    # presumably meant for the picture, whose pixels no colormap reaches. A colorbar that follows a drawn
+    # mappable describes that mappable; a picture beside it (a montage, a render) is fine (0.30.0).
+    loose = [n for n, p in parts.items() if p.get("role") == "colorbar" and "follows" in p and p["follows"] is None]
+    mapped = any("cmap" in (p.get("props") or {}) for p in parts.values()
+                 if p.get("role") not in ("colorbar-solids", "colorbar"))
+    if loose and not mapped:
         for name, p in parts.items():
             if p.get("kind") == "image" and not p.get("group") and "cmap" not in (p.get("props") or {}) and _drawn(p):
                 out.append({"code": "picture-with-colorbar", "part": name,
-                            "text": f"{name} is a picture (RGB pixels) beside {bars[0]}: its colours cannot follow "
-                                    "a colormap change; draw the data with neuro.surface/idf.mesh (values + cmap) or "
-                                    "imshow of the values, and idf.colorbar that"})
+                            "text": f"{name} is a picture (RGB pixels) and {loose[0]} follows nothing drawn: no "
+                                    "colormap change reaches either; draw the values with neuro.surface/idf.mesh "
+                                    "(values + cmap) or imshow of the values, and idf.colorbar that"})
     return out

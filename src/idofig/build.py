@@ -95,7 +95,11 @@ LOCK_SCHEMA = 1
 # lists no `.dividers`, a collection whose marks are all one colour has that colour, and a registered,
 # builtin-named or translucent script colormap carries its `cmap_stops`: such a panel is drawn, or described,
 # otherwise with no input changed; a panel with none of them is not (its manifest's `render` alone changes).
-RENDER = 17
+# 18, 0.30.0: the error bars of `bar(yerr=…)` are `<series>.errorbar` (their ids in panel.svg change), a `color` on
+# a line moves the markers drawn in its colour and an errorbar cap's markers with it, and the manifest lists a
+# part's colours no pixel shows (`undrawn`): such a panel is drawn, or described, otherwise with no input changed; a
+# panel with none of them is not (its manifest's `render` alone changes).
+RENDER = 18
 
 
 def drawn_under(manifest: dict) -> int:

@@ -115,10 +115,22 @@ def _mesh_input(project: Project, mesh: str) -> str:
 
 
 def add_panel(project: Project, fid: str, pid: str, *, template: str | None = None, script: str | None = None,
-              place: dict | None = None, letter: str | None = "auto", mesh: str | None = None) -> dict:
+              place: dict | None = None, letter: str | None = "auto", mesh: str | None = None,
+              producer: str | None = None) -> dict:
     """Register a panel and (unless ``script`` names an existing producer) write a producer for it.
-    ``template="mesh"`` (implied by ``mesh``) draws the mesh file ``mesh`` on a 3D axes."""
+    ``template="mesh"`` (implied by ``mesh``) draws the mesh file ``mesh`` on a 3D axes. ``producer``
+    (0.30.0) is the new producer's id (default: the panel's; a template's script is then
+    ``<producer>.py``); naming a producer the figure has, the panel joins it, drawn by its script."""
     check_id("panel", pid)
+    if producer is not None:
+        check_id("producer", producer)
+        doc = S.load_figure(project.figure_json(fid))
+        have = next((p for p in doc.get("producers", []) if p["id"] == producer), None)
+        if have is not None:
+            if template or mesh or (script and script not in have.get("run", [])):
+                raise IdofigError(f"producer {producer!r} exists (it runs {' '.join(have.get('run', []))}): the panel "
+                                  "joins it and is drawn by its script, so give no template, mesh or other script")
+            script = next((a for a in have.get("run", []) if a.endswith(".py")), None) or producer
     template = template or ("mesh" if mesh is not None else "bar")
     if template not in TEMPLATES:
         raise IdofigError(f"unknown template {template!r}; choose from {', '.join(TEMPLATES)}")
@@ -144,12 +156,17 @@ def add_panel(project: Project, fid: str, pid: str, *, template: str | None = No
         # unplaced too, and the script's figure for it was drawn and discarded).
         same = [p for p in doc.get("producers", []) if script in p.get("run", [])]
         existing = next((p for p in same if pid in p.get("unplaced", {})), same[0] if same else None)
-        if existing:
+        if producer is not None and any(p["id"] == producer for p in doc.get("producers", [])):
+            entry["producer"] = producer
+        elif existing:
+            if producer is not None:
+                raise IdofigError(f"{script} is run by producer {existing['id']!r}: the panel joins it; give "
+                                  f"--producer {existing['id']} or none")
             entry["producer"] = existing["id"]
         else:
-            ops.append({"op": "producer.set", "id": pid, "run": ["python", script], "panels": [pid]})
+            ops.append({"op": "producer.set", "id": producer or pid, "run": ["python", script], "panels": [pid]})
     else:
-        script = rel(project.figure_dir(fid) / f"{pid}.py", project.root)
+        script = rel(project.figure_dir(fid) / f"{producer or pid}.py", project.root)
         target = project.root / script
         if target.exists():
             raise IdofigError(f"{script} already exists; pass --script {script} to use it")
@@ -157,7 +174,8 @@ def add_panel(project: Project, fid: str, pid: str, *, template: str | None = No
         text = text.replace("{{figure}}", fid).replace("{{panel}}", pid).replace("{{script}}", script)
         if inputs:  # a path is a Python string literal in the code, plain text in the docstring
             text = text.replace('"{{mesh}}"', repr(inputs[0])).replace("{{mesh}}", inputs[0])
-        ops.append({"op": "producer.set", "id": pid, "run": ["python", script], "inputs": inputs, "panels": [pid]})
+        ops.append({"op": "producer.set", "id": producer or pid, "run": ["python", script], "inputs": inputs,
+                    "panels": [pid]})
         # Refused edits write nothing: the script is written only once figure.json would take it.
         S.edited_figure(path, ops, J.width_of(project))
         write_atomic(target, text)

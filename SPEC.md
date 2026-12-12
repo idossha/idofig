@@ -255,7 +255,7 @@ script only once figure.json would take it; it left a script behind for a refuse
 |---|---|---|
 | `place` | `panel`, `x?`, `y?`, `w?`, `h?` | move or resize a panel (mm); a new `w`/`h` makes it stale |
 | `letter` | `panel`, `letter?`, `offset_mm?` | `letter` sets the panel's letter (`null` removes it); `offset_mm: [dx, dy]` sets its `letter_offset_mm` (`null` returns the letter to the figure-wide position). Only the fields sent change; an op with neither is an error |
-| `panel.add` | `id`, `letter?`, `place`, `image?`, `draws?`, `producer?`, `piece?` | add a panel (with `piece`, a piece: `place` is `{x, y}`); with `producer` it joins that producer's `panels`, and the name it draws (`draws`, else `id`) leaves its `unplaced` — how a removed panel comes back (its kept `style.json` re-attaches by id). `add-panel --script` (and `add_panel {script}`) joins the producer already running that script — the one leaving the panel's name `unplaced` first, a kept empty one included — through this op (0.20.0: it joined by `producer.set`, the name stayed `unplaced`, and the panel was drawn and discarded) |
+| `panel.add` | `id`, `letter?`, `place`, `image?`, `draws?`, `producer?`, `piece?` | add a panel (with `piece`, a piece: `place` is `{x, y}`); with `producer` it joins that producer's `panels`, and the name it draws (`draws`, else `id`) leaves its `unplaced` — how a removed panel comes back (its kept `style.json` re-attaches by id). `add-panel --producer NAME` (and `add_panel {producer}`, 0.30.0) names the producer a template or a new `--script` makes (default: the panel's id; a template's script is then `<NAME>.py`); naming a producer the figure has, the panel joins it through this op, and a template, a mesh or another script beside it is refused, as is a NAME other than the producer already running `--script`. `add-panel --script` (and `add_panel {script}`) joins the producer already running that script — the one leaving the panel's name `unplaced` first, a kept empty one included — through this op (0.20.0: it joined by `producer.set`, the name stayed `unplaced`, and the panel was drawn and discarded) |
 | `panel.remove` | `id` | remove a panel without breaking a build (0.16.0): a panel of a producer becomes one of its `unplaced`, at its place's `w`/`h`; a producer left with no placed panel stays, with `panels: []` (0.18.0; 0.16–0.17 dropped it, its `unplaced`, `inputs`, `cost` and `timeout_s` with it). No file is deleted — the script and `panels/<id>/style.json` stay. 0.15 dropped the id from its producer, and the script's `idofig.panels("a", "b")` then failed every build. Annotations anchored to it are kept, detached. Refused for a panel pieces show (0.17.0): implode it, or remove them first |
 | `panel.order` | `panel`, `to` | restack (0.16.0): `to` is `front` (last in `panels`, drawn on top), `back`, `forward`, `backward` (one step; at an end, none) or an index from 0 to the number of panels − 1, its position after the move |
 | `producer.set` | `id`, `run?`, `inputs?`, `panels?`, `unplaced?`, `cost?`, `timeout_s?` | add a producer, or update the fields given |
@@ -670,6 +670,15 @@ geometry properties described below. Other properties by part kind:
 | spine | visible, linewidth, color |
 | legend | visible, loc, frameon, fontsize, title, ncols, order (0.18.0), dx_mm, dy_mm, scale, rotate |
 
+**A group of several kinds** (`mixed`: an `errorbar` series is a line, its caps and its bars; a `stem` series
+its marker line, stems and baseline; the error bars of a `bar(yerr=…)`) takes what every member's kind takes —
+`color`, `alpha`, `visible`, `linewidth` and the geometry — set on each member, as for any group (0.30.0: the
+server and `idofig style` refused one whole, "parts of kind 'mixed' cannot be styled", though a build applied
+it). A `color` on a line also moves the markers drawn in its colour (a marker edge or face that was the line's
+colour), and always an errorbar cap's: a cap is drawn in its marker alone, whose edge `errorbar` sets itself
+(0.30.0; until then a recoloured errorbar series kept its caps in the old colour). A marker given a colour of
+its own (a white face) keeps it.
+
 `text` and `title` apply only to single parts. A `cmap` is any name matplotlib's registry has
 (`idofig colormaps` lists them with their colours); the name is free text when written, since
 writing never imports matplotlib, and one the producer's matplotlib lacks is **invalid** at the draw
@@ -687,8 +696,8 @@ override still outranks its group's on that member, and the key shows the group'
 matplotlib puts its label on the first bar alone, and until then that bar alone was `<axes>.series.<label>`
 and the bars the group `<axes>.bars<n>`), `fill_between`,
 `stackplot` and a `histtype="step"` outline have a patch key; `plot` and `step` a line; `scatter` a
-collection; `errorbar` a line, its caps and its bars (a cap's marker edge, which `errorbar` sets itself,
-follows `color` neither in the plot nor in the key); `stem` its marker line, stems and baseline as lines.
+collection; `errorbar` a line, its caps and its bars (a cap's marker edge follows `color` in the plot from
+0.30.0, and in the key where it was the line's colour; before, neither); `stem` its marker line, stems and baseline as lines.
 An axes' legend and a figure's (`fig.legend`) both follow. Until 0.26.0 a bar, errorbar or stem series'
 key did not follow (matplotlib labels the container, and each bar `_nolegend_`), and one hist bar moved it.
 What a legend's key draws is not in the manifest (its entries are its texts and their `script`).
@@ -1012,7 +1021,13 @@ order the axes holds them (role `series`, `positional`) over its bars, which kee
 with `hist(x, label=…)` is labelled (0.28.1): matplotlib labels its first bar and gives the others
 `_nolegend_`, so idofig reads the container's label from that bar. It still takes its `bars<n>` index,
 so the unlabelled containers after it keep their names, and a style.json entry on its old `bars<n>` is
-detached with a warning naming `main.series.<label>`. A pattern such as
+detached with a warning naming `main.series.<label>`. The error bars of `bar(yerr=…)` (or `xerr`) are
+the bar series' (0.30.0): the group `<series>.errorbar` (role `series`, `semantic`, its parent the series —
+`main.series.dose.errorbar`, `main.bars0.errorbar`) over `<series>.errorbar.<i>` (role `mark`, `positional`:
+the data line if drawn, the caps, the bars, in matplotlib's order). They took `line<n>`/`coll<n>` by drawing
+order until then; those indices stay taken, so no other part's name changes, and a style.json entry on an old
+name is detached with a warning naming the new one. A bar's own `color` does not reach them, as
+matplotlib's `color=` does not reach its `ecolor`: recolour them on `<series>.errorbar`. A pattern such as
 `main.*` matches the gridlines, as it matches the tick labels. A scatter's or a marker line's
 marks are not parts: in panel.svg the mark of data index *i* is `<part>.<i>` (manifest.json,
 *Data*), `positional` — an index names it, so a new point before it renumbers it — and no
@@ -1067,7 +1082,7 @@ one, like any part that is not drawn, has no id in the SVG.
 ## manifest.json — schema 1
 
 `{schema, figure, panel, render, size{w_pt,h_pt,w_mm,h_mm}, trim?{x_pt,y_pt,w_pt,h_pt}, parts{name: {kind, role,
-stability, parent?, group?, members?, bbox, drawn?, props?, thinnest_pt?, effective_scale?, base?, data?, series?, mesh?, vertex_count?, vertices?, follows?, cmap_stops?}},
+stability, parent?, group?, members?, bbox, drawn?, props?, thinnest_pt?, effective_scale?, base?, data?, series?, mesh?, vertex_count?, vertices?, follows?, cmap_stops?, undrawn?}},
 axes{name: {bbox, frame?, matrix?, xscale, yscale, xlim, ylim, anchors?, categories?, script}}, grid, build[{stage, parts, entrance}],
 style{applied, detached, invalid}, warnings}` (a legend part also carries `script`; `grid` and both `script`s
 0.24.0, render 13) — `render` is the `build.RENDER` of
@@ -1117,6 +1132,15 @@ pass (at `savefig.dpi`) left them. `base` holds the
 values the script drew before the overrides, for the properties overridden and read back
 (for an offset, 0; for `scale` 1 and `rotate` 0); a script that saves twice keeps its own values there, unless it set a
 value again between the saves.
+
+**Colours no pixel shows (0.30.0, render 18).** `undrawn` lists the colour properties of a part's `props`
+(`color`, `facecolor`, `edgecolor`, `markerfacecolor`, `markeredgecolor`, each a colour other than `none`)
+that draw nothing: all of them for a hidden part, a line with no finite point, a collection with no mark or
+only marks of size 0; a line's `color` when it draws no segment (markers only, a zero width, one point); a
+marker's colours when it draws no marker; a face no marker shape fills (`x`, `+`, `_`) or a patch leaves
+unfilled; an edge of zero width. Absent when every colour shows. The values stay in `props` (what the
+setter would change); an editor that lists the colours a panel draws leaves these out — a markers-only line's
+`color` is matplotlib's cycle colour (`#1f77b4`), which no pixel shows, and an empty topomap mask's too.
 
 **What a canvas needs to refine colours (0.27.0, render 16).** A colorbar's axes part (role
 `colorbar`) has `follows`: the part it takes its colours from (`main.series.field`), or `null` when it
@@ -1431,7 +1455,9 @@ producer's `inputs`, or editing it leaves the panel fresh.
   `idofig mesh-simplify data/cortex.ply data/cortex-50k.ply --faces 50000` writes the same
   simplification as a file (`.ply` keeps the file's colours per face; `.glb`, `.obj` and `.stl`
   are written only for a file without colours, which they could not keep per face; writing over
-  the file being read is refused).
+  the file being read is refused). The source may also be a FreeSurfer (`lh.inflated`, `rh.pial`) or
+  GIFTI (`.surf.gii`) surface, read as `idofig.neuro.surface` reads it (nibabel, the `[mri]` extra; 0.30.0:
+  refused, "file_type 'inflated' not supported").
 * `shade=True` is a headlight: at every draw each face is `rgb × (0.35 + 0.65·|n·v|)`, n its
   normal and v the direction to the viewer under the axes' current elev, azim and roll (in
   the axes' box, where a normal is scaled by the inverse of the box's stretch), so a view set
@@ -1639,7 +1665,9 @@ volume is an error.
   `<name>.<label>`, `<name>.<label>.leader`.
 
 `idofig add-panel FIG PANEL --template topomap` writes a producer that draws an example scalp
-map with an mne montage, its dots and a colorbar.
+map with an mne montage, its dots and a colorbar. Use every channel the recording has: with
+`sphere="eeglab"` a channel below the head's equator (an inferior ring, z < 0) is drawn outside the head
+outline, as EEGLAB draws it, never dropped — filtering channels by z removes data from the map.
 
 ## Docs for agents and the skill (0.13.0)
 
@@ -1955,7 +1983,7 @@ selects; `text` ends with the fix in the producer (docs/producers.md, *Build for
 | `per-mark-colours` | a drawn collection (not a mesh or a colorbar's) whose `facecolor` or `edgecolor` is null (one per mark) and that has no `cmap` | `dots.series.trials gives each mark its own colour, so no colour of it can be changed: …` |
 | `colorbar-follows-nothing` | a colorbar whose `follows` is null | `cbar.trials is made from a ScalarMappable, so a colormap change to the data never reaches it: …` |
 | `legend-proxies` | a legend with `script.entries` marked `proxy` | `bars.legend: keys made from a proxy or a handle tuple (stage) follow no series a restyle reaches: …` |
-| `picture-with-colorbar` | a drawn image with no `cmap` (RGB(A) pixels) in a panel that has a colorbar | `render.series.brain is a picture (RGB pixels) beside cbar.trials: its colours cannot follow a colormap change; …` |
+| `picture-with-colorbar` | a drawn image with no `cmap` (RGB(A) pixels) in a panel with a colorbar whose `follows` is null and no other part carrying a `cmap` — the bar can only have been meant for the picture (0.30.0; until then any colorbar, so a render beside a colorbar of a value-drawn key was flagged) | `render.series.brain is a picture (RGB pixels) and cbar.trials follows nothing drawn: no colormap change reaches either; …` |
 
 Only what the manifest states exactly is found: a legend made from one of several series, or a key
 drawn by hand on a data axes, looks like a good construction there and is left to the guide.
@@ -2063,7 +2091,10 @@ editor draws swatches and gradient previews without its own copy of matplotlib's
 Every colour is `#rrggbb` in lower case. The same matplotlib gives the same bytes. The answer is computed
 by running `python -m idofig.colormaps` under the server's own Python (the one a `python` producer runs
 under) — the server never imports matplotlib — and kept for the server's life: the first call takes
-the child's start (about 0.4 s), later ones are instant. When that Python cannot import matplotlib the
+the child's start (about 0.4 s; over 20 s observed on a machine busy booting producers), later ones are
+instant. From 0.30.0 it is also kept on disk, `.idofig/colormaps.json` `{idofig, matplotlib, answer}`, and a
+server whose idofig and installed matplotlib (read from the package's metadata, never by importing it) match
+the file answers from it without a child; any other file is computed afresh and replaced. When that Python cannot import matplotlib the
 call is refused with `data.reason` `no-matplotlib` (any other failure: `error` — a child that hangs
 past its 120 s, exits non-zero, or prints no answer), and nothing is kept, so a later call tries again.
 The answer is the child's last line of output: a line a site hook prints before it is not the answer.

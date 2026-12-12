@@ -76,7 +76,8 @@ loading and layout. Exact behaviour: SPEC "Images and neuroscience panels"; reci
 | need | call |
 |---|---|
 | a Blender/PyVista/nilearn render, a micrograph | `idf.image(fig, path, l, b, w, h, name=)` — native pixels, alpha cropped and de-fringed; axes in the file's pixel coords |
-| EEG/MEG scalp map, cluster dots, p under it | `neuro.topomap(ax, values, info_or_xy, mask=, vlim=, label=)` |
+| EEG/MEG scalp map, cluster dots, p under it | `neuro.topomap(ax, values, info_or_xy, mask=, vlim=, label=)` — every channel; with `sphere="eeglab"` an inferior one is drawn outside the head outline, never filter channels by z |
+| a huge surface committed small (FreeSurfer `lh.inflated`, GIFTI or a mesh file, ≥ 0.30 for the first two) | `idofig mesh-simplify surf/lh.inflated data/lh-50k.ply --faces 50000` |
 | cortex (FreeSurfer/GIFTI/PLY), one view filling its box | `neuro.surface(ax3d, surf, values, sulc=, threshold=, background=, outline=, view=)` |
 | several views at one scale (L lat, med, ventral …) | `neuro.surface_views(fig, l, b, w, h, {"left":…, "right":…}, values, views=, tags=True)`; `neuro.view_size` for own layouts |
 | NIfTI → per-vertex values (replaces nilearn `vol_to_surf`) | `neuro.volume_to_surface((file, k), surf, cortex="lh.mask")` |
@@ -97,7 +98,10 @@ validation determines which edits work. Pick a `cmap` from `idofig colormaps` (�
 palette and colormap the project's matplotlib has, with its colours and family); a name it does not
 list is reported invalid at the build and not applied. Recolour a series on its group (`main.series.before`,
 a labelled hist's `main.series.<label>` (≥ 0.28.1; `main.bars0` before), an unlabelled one's
-`main.bars0`), never bar by bar: ≥ 0.26 only a whole-series write moves its legend key, and
+`main.bars0`, an errorbar series' `main.series.<label>` — kind `mixed`, it takes `color`, `alpha`, `visible`,
+`linewidth`, caps included, ≥ 0.30 — and a `bar(yerr=…)`'s error bars `main.series.<label>.errorbar`, ≥ 0.30;
+a bar's `color` does not reach them, as in matplotlib), never bar by bar; a legend key is not a part — restyle
+its series, and the legend part for its box, font and place: ≥ 0.26 only a whole-series write moves its legend key, and
 ≥ 0.26.1 exactly the key made from that series (a twin's or a proxy's key sharing the label stays; a renamed
 entry follows; a legend whose origins are unknown stays as drawn, with a manifest warning). A colorbar
 made from the image or collection follows that one's `cmap`, `vmin` and `vmax` (≥ 0.26; its manifest

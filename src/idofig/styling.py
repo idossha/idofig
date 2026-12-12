@@ -21,7 +21,7 @@ import matplotlib
 import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.collections import PathCollection
-from matplotlib.container import Container
+from matplotlib.container import Container, ErrorbarContainer
 from matplotlib.colors import to_hex, to_rgba
 from matplotlib.legend import Legend
 from matplotlib.offsetbox import DrawingArea
@@ -220,6 +220,49 @@ def _set_view(ax, key: str, value: Any) -> None:
         setattr(ax, key, float(value))
 
 
+_COLOURS = ("color", "facecolor", "edgecolor", "markerfacecolor", "markeredgecolor")
+_NO_LINE = (None, "None", "none", " ", "")
+
+
+def undrawn_colours(artist: Any, kind: str, props: dict) -> list[str]:
+    """The colour properties of ``props`` that draw nothing (0.30.0): every one of a hidden part, a line with
+    no point, a collection with no mark (or only marks of size 0); a line's ``color`` when it draws no segment
+    (markers only, or a zero width), a marker's colours when it draws no marker, a face no marker shape fills or
+    a patch leaves unfilled, an edge of zero width. An editor reading the colours a panel draws leaves them out: a
+    markers-only line keeps matplotlib's cycle colour as its ``color`` (``#1f77b4``), which no pixel shows."""
+    have = [k for k in _COLOURS if isinstance(props.get(k), str) and props[k] != "none"]
+    if not have:
+        return []
+    if not artist.get_visible():
+        return have
+    out: set[str] = set()
+    if kind == "line":
+        xy = np.asarray(artist.get_xydata(), dtype=float).reshape(-1, 2)
+        n = int(np.isfinite(xy).all(axis=1).sum())
+        if artist.get_linestyle() in _NO_LINE or not artist.get_linewidth() > 0 or n < 2:
+            out.add("color")
+        if artist.get_marker() in _NO_LINE or not artist.get_markersize() > 0 or n < 1:
+            out |= {"markerfacecolor", "markeredgecolor"}
+        else:
+            if not artist.get_markeredgewidth() > 0:
+                out.add("markeredgecolor")
+            if not artist._marker.is_filled() or artist.get_fillstyle() == "none":
+                out.add("markerfacecolor")
+    elif kind == "patch":
+        if not artist.get_fill():
+            out.add("facecolor")
+        if not artist.get_linewidth() > 0:
+            out.add("edgecolor")
+    elif kind == "collection":
+        marks = len(artist.get_offsets()) if isinstance(artist, PathCollection) else len(artist.get_paths())
+        sizes = np.asarray(artist.get_sizes() if isinstance(artist, PathCollection) else [1.0], dtype=float)
+        if not marks or (sizes.size and not np.any(sizes > 0)):
+            return have
+        if not np.any(np.asarray(artist.get_linewidth(), dtype=float) > 0):
+            out.add("edgecolor")
+    return [k for k in have if k in out]
+
+
 def get_props(artist: Any, kind: str) -> dict:
     """Style values and the common post-layout geometry contract; a line's ``vertices`` only when
     a style set them (absent, a manifest keeps the bytes it had before 0.15.0)."""
@@ -272,7 +315,7 @@ REVERSIBLE = {
     "text": ("visible", "alpha", "color", "fontsize", "fontweight", "fontstyle", "fontfamily", "text"),
     "line": ("visible", "alpha", "color", "linewidth", "markersize", "markerfacecolor", "markeredgecolor"),
     "patch": ("visible", "alpha", "facecolor", "edgecolor", "color", "linewidth", "hatch"),
-    "collection": ("visible", "alpha", "cmap", "facecolor", "edgecolor"),
+    "collection": ("visible", "alpha", "cmap", "facecolor", "edgecolor", "color"),
     "image": ("visible", "alpha", "cmap"),
     "axes": ("visible",),
     "axis": ("visible",),
@@ -299,6 +342,13 @@ _PUT_ORDER = ("alpha", "facecolor", "edgecolor", "color", "markerfacecolor", "ma
 ORIGINALS: dict | None = None
 _ABSENT = object()  # an attribute a setter added: put back by removing it
 _NOT_STATE = ("_idofig", "_stale", "stale_callback")  # idofig's own records (put back by name), and the redraw flag
+
+
+def _same(same_color, a: Any, b: Any) -> bool:
+    try:
+        return bool(same_color(a, b))
+    except (ValueError, TypeError):
+        return False
 
 
 def _was(artist: Any, kind: str, key: str) -> Any:
@@ -328,6 +378,8 @@ def revert_overrides() -> None:
 def reversible(kind: str | None, key: str) -> bool:
     """Whether a warm worker previews the removal of ``key`` on a part of ``kind`` (None: a pattern, which
     may match any kind)."""
+    if kind == "mixed":  # a group of lines, patches and collections (an errorbar or stem series): all of them
+        return all(key in REVERSIBLE[k] for k in ("line", "patch", "collection"))
     return key in REVERSIBLE.get(kind, ()) if kind else all(key in keys for keys in REVERSIBLE.values())
 
 
@@ -335,7 +387,8 @@ def _set(artist: Any, kind: str, key: str, value: Any) -> None:
     if ORIGINALS is None or key not in REVERSIBLE.get(kind, ()):
         return _apply(artist, kind, key, value)
     _, _, was, attrs = ORIGINALS.setdefault(id(artist), (artist, kind, {}, {}))
-    for k in ("facecolor", "edgecolor") if (kind, key) == ("patch", "color") else (key,):  # a patch's colour is both
+    # a patch's or collection's colour is both its face and its edge (0.30.0: a collection's, for an errorbar series)
+    for k in ("facecolor", "edgecolor") if key == "color" and kind in ("patch", "collection") else (key,):
         if k not in was:
             was[k] = _was(artist, kind, k)
     before = dict(vars(artist))
@@ -364,6 +417,21 @@ def _apply(artist: Any, kind: str, key: str, value: Any) -> None:
          "fontstyle": artist.set_fontstyle, "fontfamily": artist.set_fontfamily, "color": artist.set_color,
          "alpha": artist.set_alpha, "visible": artist.set_visible, "rotation": artist.set_rotation}[key](value)
     elif kind == "line":
+        if key == "color":
+            # Markers drawn in the line's colour keep following it (0.30.0): an errorbar's caps carry their
+            # colour as an explicit marker edge, so a recoloured series left its caps in the old colour.
+            # A marker the script gave a colour of its own (a white face) keeps it.
+            # An errorbar's cap is drawn in its marker's colour alone (`bar(yerr=…)` leaves its line colour at the
+            # cycle's while its marker edge is the ecolor), so a cap's markers always take the colour.
+            from matplotlib.colors import same_color
+            old = artist.get_color()
+            cap = any(isinstance(c, ErrorbarContainer) and any(artist is m for m in c.lines[1])
+                      for c in getattr(getattr(artist, "axes", None), "containers", []))
+            for raw, setter in (("_markeredgecolor", artist.set_markeredgecolor),
+                                ("_markerfacecolor", artist.set_markerfacecolor)):
+                given = getattr(artist, raw, "auto")
+                if not (isinstance(given, str) and given in ("auto", "none")) and (cap or _same(same_color, given, old)):
+                    setter(value)
         {"color": artist.set_color, "linewidth": artist.set_linewidth, "linestyle": artist.set_linestyle,
          "alpha": artist.set_alpha, "visible": artist.set_visible, "marker": artist.set_marker,
          "markersize": artist.set_markersize, "markerfacecolor": artist.set_markerfacecolor,

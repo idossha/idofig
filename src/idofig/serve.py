@@ -388,10 +388,8 @@ class Server:
             if part not in parts and "*" not in part:
                 raise IdofigError(f"panel {panel!r} has no part {part!r}; known parts: "
                                   f"{', '.join(sorted(parts)[:40])}")
-            info = parts.get(part)
-            if info is not None:
-                problems = P.validate(info["kind"], {k: v for k, v in props.items() if v is not None},
-                                      group=bool(info.get("group")), role=info.get("role"))
+            if part in parts:
+                problems = P.validate_part(parts, part, {k: v for k, v in props.items() if v is not None})
                 if problems:
                     raise SpecError(f"{figure}/{panel}/{part}", problems)
         path = pdir / "style.json"
@@ -436,10 +434,9 @@ class Server:
                     if part not in parts and "*" not in part:
                         problems.append(f"{panel}/{part}: panel {panel!r} has no part {part!r}")
                         continue
-                    if (info := parts.get(part)) is not None:
-                        problems += [f"{panel}/{part}: {p}" for p in P.validate(
-                            info["kind"], {k: v for k, v in props.items() if v is not None},
-                            group=bool(info.get("group")), role=info.get("role"))]
+                    if part in parts:
+                        problems += [f"{panel}/{part}: {p}" for p in P.validate_part(
+                            parts, part, {k: v for k, v in props.items() if v is not None})]
                 after = S.merge_style(after, part, props)
             problems += [f"{panel}: {p}" for p in S.validate_style(after)]
             if S.style_changed(path, before, after):
@@ -481,10 +478,8 @@ class Server:
             raise IdofigError(f"panel {panel!r} has no part {new!r}")
         before_text = path.read_text(encoding="utf-8") if path.exists() else None
         _, after = S.move_style(path, old, new)
-        info = parts.get(new)
-        if info is not None:
-            problems = P.validate(info["kind"], after["parts"][new], group=bool(info.get("group")),
-                                  role=info.get("role"))
+        if new in parts:
+            problems = P.validate_part(parts, new, after["parts"][new])
             if problems:
                 if before_text is not None:
                     write_atomic(path, before_text)
@@ -597,11 +592,11 @@ class Server:
         return {"path": rel(path, self.project.root)}
 
     def m_add_panel(self, rid, figure, panel, template=None, script=None, place=None, letter="auto", image=None,
-                    mesh=None):
+                    mesh=None, producer=None):
         if image:
             return scaffold.add_image_panel(self.project, figure, panel, image, place=place, letter=letter)
         return scaffold.add_panel(self.project, figure, panel, template=template, script=script, place=place,
-                                  letter=letter, mesh=mesh)
+                                  letter=letter, mesh=mesh, producer=producer)
 
     def m_transfer_panel(self, rid, figure, panel, mode, to=None, id=None, place=None, origin=None):
         """Move or copy a panel to another figure, or copy it within its own (a duplicate)."""
@@ -696,7 +691,7 @@ class Server:
             try:
                 with self.colormaps_lock:
                     if self.colormaps is None:  # a refusal is not kept: matplotlib may be installed later
-                        self.colormaps = colormaps.answer()
+                        self.colormaps = colormaps.cached_answer(self.project.state_dir)
                 self.reply(rid, self.colormaps)
             except Exception as exc:  # noqa: BLE001 — every failure goes back to the client
                 self.reply(rid, error=exc)

@@ -4,6 +4,45 @@ What changed for people who make figures with idofig, newest first. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow `src/idofig/_version.py`.
 Releases before 0.7.0 are described in their commit messages (`git log`) and in SPEC.md.
 
+## [0.30.0] — unreleased
+
+### Fixed
+
+- **An errorbar series is recoloured as one.** A colour, alpha, visibility or line width on an errorbar
+  series (`ax.errorbar(…, label="m")`, the part `main.series.m`) was refused by an editor and by
+  `idofig style` ("parts of kind 'mixed' cannot be styled"), though a build applied it; it is now taken, set
+  on the line, the caps and the bars, and its legend key follows. A line's colour now also moves the markers
+  drawn in that colour, and always an errorbar cap's, so a recoloured series no longer keeps its caps in the
+  old colour. A marker given a colour of its own (a white face) keeps it. A stem series takes them too, its
+  baseline included.
+- **The error bars of a bar series have a name.** `ax.bar(…, yerr=…, label="dose")` drew error bars named by
+  drawing order (`main.line0`, `main.coll0`); they are now `main.series.dose.errorbar`, one part to recolour
+  (`main.bars0.errorbar` for an unlabelled one). A bar's colour still does not reach them, as in matplotlib.
+  **A style.json entry on the old name is reported as detached and names the new part; nothing is deleted.**
+  Every other part keeps its name.
+- **An editor no longer lists colours nothing draws.** A line drawn as markers only, an empty topomap mask,
+  caps a script coloured by their marker alone kept matplotlib's default blue as a colour of theirs, and an
+  editor offered it as a data colour. The manifest now lists such colours under `undrawn`.
+- **A render beside a colorbar of real data is not flagged.** The editability advisory flagged any picture
+  (RGB pixels) in a panel with a colorbar, even one following a value-drawn image. It now flags a picture only
+  when the panel's colorbar follows nothing drawn and no other part carries a colormap.
+- **An editor's palette list opens at once after a restart.** The palettes and colormaps answer is kept in
+  `.idofig/colormaps.json` for this idofig and matplotlib, so a new session no longer waits for a Python to
+  import matplotlib (over 20 s once, while producers were booting).
+- **`idofig mesh-simplify` reads FreeSurfer and GIFTI surfaces** (`lh.inflated`, `.surf.gii`), as
+  `idofig.neuro.surface` does. Before, it refused them ("file_type 'inflated' not supported").
+
+### Added
+
+- **`idofig add-panel … --producer NAME`** names the producer a template or a script makes (a template's
+  script is then `NAME.py`); naming a producer the figure has, the panel joins it. Servers take `producer`
+  on `add_panel`.
+
+### Changed
+
+- **Panels built by 0.29.0 read stale** (render 18): a rebuild gives the names and colours above. A panel
+  with none of them draws the same bytes.
+
 ## [0.29.0] — unreleased
 
 ### Fixed

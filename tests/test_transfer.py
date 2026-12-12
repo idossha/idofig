@@ -674,6 +674,23 @@ def test_a_kept_empty_producer_is_reused_by_add_panel_and_ignored_by_a_direct_ru
     assert _files(project.figure_dir("fig-1")) == built
 
 
+def test_add_panel_names_its_producer_or_joins_the_one_named(project, capsys):
+    """0.30.0 `--producer`: a template's producer takes the name given (and its script that name), a second
+    panel naming it joins it; a template or another script for a producer that exists is refused."""
+    assert cli(["add-panel", "fig-1", "c", "--template", "line", "--producer", "trials"]) == 0
+    pr = {p["id"]: p for p in _doc(project)["producers"]}
+    assert pr["trials"]["panels"] == ["c"] and pr["trials"]["run"] == ["python", "figures/fig-1/trials.py"]
+    assert (project.root / "figures/fig-1/trials.py").is_file() and not (project.root / "figures/fig-1/c.py").exists()
+    assert cli(["add-panel", "fig-1", "d", "--producer", "trials"]) == 0
+    pr = {p["id"]: p for p in _doc(project)["producers"]}
+    assert pr["trials"]["panels"] == ["c", "d"] and "d" not in pr
+    capsys.readouterr()
+    assert cli(["add-panel", "fig-1", "e", "--template", "bar", "--producer", "trials"]) == 2
+    assert "joins it" in capsys.readouterr().err
+    assert cli(["add-panel", "fig-1", "f", "--script", "figures/fig-1/make.py", "--producer", "own"]) == 2
+    assert "give --producer make or none" in capsys.readouterr().err
+
+
 def test_joining_a_copy_says_what_size_it_replaced_and_a_copy_drawing_its_siblings_otherwise_is_no_twin(project):
     _new_figure(project)
     first = T.transfer_panel(project, "fig-1", "a", mode="copy", to="fig-2")

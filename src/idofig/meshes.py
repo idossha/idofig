@@ -248,7 +248,8 @@ def _check_faces(value, what: str) -> None:
 
 def simplify_file(src: Path, out: Path, faces: int) -> dict:
     """Write ``src`` decimated to about ``faces`` triangles as ``out`` (.ply .glb .obj .stl), so a
-    project can commit a small surface: what ``idofig mesh-simplify`` does. The file's own
+    project can commit a small surface: what ``idofig mesh-simplify`` does. ``src`` may also be a FreeSurfer or
+    GIFTI surface ``idofig.neuro.surface`` reads (nibabel, the ``[mri]`` extra). The file's own
     colours go along per face, which only .ply keeps (glTF has none per face, STL none at all):
     with colours, any other ``out`` is refused rather than writing them away."""
     import trimesh
@@ -262,7 +263,12 @@ def simplify_file(src: Path, out: Path, faces: int) -> dict:
         raise IdofigError(f"{out}: write .ply, .glb, .obj or .stl")
     if out.resolve() == src.resolve():
         raise IdofigError(f"{out} is the file being simplified: write the smaller mesh beside it")
-    verts, tris, own = read_mesh(src)
+    if src.suffix.lower() in MESH_SUFFIXES:
+        verts, tris, own = read_mesh(src)
+    else:  # a FreeSurfer (`lh.inflated`) or GIFTI surface, read as neuro.surface reads it (0.30.0)
+        from .neuro.mri import _surface_file
+
+        (verts, tris), own = _surface_file(src), None
     if own is not None and suffix != ".ply":
         raise IdofigError(f"{src.name} has colours of its own, which only .ply keeps per face: write {out.stem}.ply")
     new_verts, new_faces, source = simplify(verts, tris, faces)

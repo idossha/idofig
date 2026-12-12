@@ -81,12 +81,24 @@ CASES = {
         'ax.plot([0, 1], [0, 1], color="#0072B2")\n'
         'ax.legend(handles=[mpatches.Patch(color="#0072B2", label="control")])',
         'ax.plot([0, 1], [0, 1], color="#0072B2", label="control")\nax.legend()'),
+    # 0.30.0: a picture beside a colorbar that follows a drawn mappable is the good construction
+    # (a render plus a value-drawn key); 0.27.0–0.29.0 flagged it.
     "picture-with-colorbar": (
         'ax.imshow(rng.random((4, 4, 3)), label="render")\n'
+        'idf.colorbar(mpl.cm.ScalarMappable(cmap="viridis"), name="v", ax=ax)',
+        'ax.imshow(rng.random((4, 4, 3)), label="render")\n'
         'ins = idf.name(ax.inset_axes([0.7, 0.7, 0.2, 0.2]), "key")\n'
-        'im = ins.imshow(rng.random((2, 2)), label="v")\nidf.colorbar(im, name="v", ax=ins)',
-        'ax.imshow(rng.random((4, 4, 3)), label="render")'),
+        'im = ins.imshow(rng.random((2, 2)), label="v")\nidf.colorbar(im, name="v", ax=ins)'),
 }
+
+
+def test_a_loose_colorbar_beside_mapped_data_is_e3_alone_never_a_picture_finding(project):
+    body = ('ax.imshow(rng.random((4, 4, 3)), label="render")\n'
+            'ins = idf.name(ax.inset_axes([0.7, 0.7, 0.2, 0.2]), "key")\n'
+            'ins.imshow(rng.random((2, 2)), label="v")\n'
+            'idf.colorbar(mpl.cm.ScalarMappable(cmap="viridis"), name="v", ax=ins)')
+    _, advisory = _draw(project, body)
+    assert _codes(advisory) == ["colorbar-follows-nothing"], advisory
 
 
 @pytest.mark.parametrize("code", sorted(CASES))
@@ -298,3 +310,85 @@ def test_an_entry_on_a_labelled_histograms_old_name_is_detached_said_and_never_m
     assert any("'main.bars0' names a part renamed in idofig 0.28.1; it is 'main.series.h' now" in w
                for w in manifest["warnings"]), manifest["warnings"]
     assert "fill: #ff0000" not in read(project.panel_dir("fig-1", "a") / "panel.svg")
+
+
+# ---------------------------------------------------------------------------- 0.30.0: whole series, drawn colours
+
+
+def test_an_errorbar_series_takes_a_colour_on_its_group_caps_and_key_included(project):
+    """agents.md says "recolour a series on its group"; an errorbar series (kind `mixed`) was refused by the
+    server ("parts of kind 'mixed' cannot be styled"), and a pattern left its caps' marker edge in the old colour.
+    The script's only use of #0072b2 is the series: after the recolour no pixel of panel.svg may carry it."""
+    from idofig import props as P
+
+    body = ('ax.errorbar([0, 1, 2], [1, 2, 3], yerr=[.1, .2, .3], capsize=3, fmt="o-", label="m", color="#0072B2")\n'
+            'ax.legend()')
+    manifest, _ = _draw(project, body)
+    assert manifest["parts"]["main.series.m"]["kind"] == "mixed"
+    assert P.validate_part(manifest["parts"], "main.series.m", {"color": "#cc0000", "alpha": 0.5, "visible": True,
+                                                                 "linewidth": 2}) == []
+    assert P.validate_part(manifest["parts"], "main.series.m", {"markersize": 3}), "not a collection property"
+    manifest, _ = _draw(project, body, {"main.series.m": {"color": "#cc0000"}})
+    assert manifest["style"] == {"applied": ["main.series.m"], "detached": [], "invalid": []}
+    svg = read(project.panel_dir("fig-1", "a") / "panel.svg").lower()
+    assert "#0072b2" not in svg and "#cc0000" in svg
+    for m in manifest["parts"]["main.series.m"]["members"]:
+        props = manifest["parts"][m]["props"]
+        assert {props.get(k) for k in ("color", "edgecolor", "markeredgecolor") if k in props} == {"#cc0000"}, m
+
+
+def test_a_hollow_markers_own_face_stays_when_its_line_is_recoloured(project):
+    manifest, _ = _draw(project, 'ax.plot([0, 1], [0, 1], "o-", color="#0072B2", mfc="#ffffff", label="l")',
+                        {"main.series.l": {"color": "#cc0000"}})
+    props = manifest["parts"]["main.series.l"]["props"]
+    assert (props["color"], props["markeredgecolor"], props["markerfacecolor"]) == ("#cc0000", "#cc0000", "#ffffff")
+
+
+def test_the_error_bars_of_a_bar_series_are_named_under_it_and_an_old_name_is_detached_and_said(project):
+    """bar(yerr=…, label=…) kept its error bars in an ErrorbarContainer of their own, named by drawing order
+    (main.line0, main.coll0). 0.30.0 names them `<series>.errorbar`, recoloured as one (caps' marker edge too)."""
+    body = ('ax.bar([0, 1], [1, 2], yerr=[.1, .2], capsize=2, label="b", color="#E69F00")\n'
+            'ax.plot([0, 1], [2, 1], color="#009E73")')
+    manifest, _ = _draw(project, body, {"main.line0": {"color": "#ff0000"},
+                                        "main.series.b.errorbar": {"color": "#56b4e9"}})
+    parts = manifest["parts"]
+    group = parts["main.series.b.errorbar"]
+    assert group["group"] and group["parent"] == "main.series.b" and len(group["members"]) == 3
+    assert parts["main.line2"]["props"]["color"] == "#009e73", "the plot's positional name kept its index"
+    assert manifest["style"]["detached"] == ["main.line0"]
+    assert any("'main.line0' names a part renamed in idofig 0.30.0; it is 'main.series.b.errorbar.0' now" in w
+               for w in manifest["warnings"]), manifest["warnings"]
+    svg = read(project.panel_dir("fig-1", "a") / "panel.svg").lower()
+    assert "#ff0000" not in svg and "#56b4e9" in svg
+    for m in group["members"]:
+        props = parts[m]["props"]
+        assert {props.get(k) for k in ("edgecolor", "markeredgecolor") if k in props} == {"#56b4e9"}, m
+
+
+@pytest.mark.parametrize("body, part, undrawn", [
+    ('ax.plot([0, 1], [0, 1], "o", label="l")', "main.series.l", ["color"]),  # markers only
+    ('ax.plot([0, 1], [0, 1], marker="o", linewidth=0, mec="#000000", label="l")', "main.series.l", ["color"]),
+    ('ax.plot([], [], "o", label="l")', "main.series.l", ["color", "markerfacecolor", "markeredgecolor"]),
+    ('ax.plot([0, 1], [0, 1], "x-", label="l")', "main.series.l", ["markerfacecolor"]),  # an unfilled marker
+    ('ax.scatter([], [], color="#0072B2", label="s")', "main.series.s", ["facecolor", "edgecolor"]),
+    ('ax.plot([0, 1], [0, 1], "o-", label="l")', "main.series.l", None),
+])
+def test_a_manifest_lists_the_colours_no_pixel_shows(project, body, part, undrawn):
+    """0.30.0 `undrawn`: an editor listed matplotlib's #1f77b4 as a data colour for a markers-only line's `color`
+    and for a topomap's mask markers when nothing was masked. Expected from the scripts' constructions."""
+    manifest, _ = _draw(project, body)
+    assert manifest["parts"][part].get("undrawn") == undrawn, manifest["parts"][part]
+
+
+def test_a_topomap_without_a_mask_lists_its_mask_colours_as_undrawn(project):
+    pytest.importorskip("mne")
+    body = ('import mne\nfrom idofig import neuro\n'
+            'chs = ["Fpz", "Fz", "Cz", "Pz", "T7", "T8", "Oz"]\n'
+            'info = mne.create_info(chs, 250.0, "eeg")\n'
+            'info.set_montage(mne.channels.make_standard_montage("easycap-M1"))\n'
+            'neuro.topomap(ax, np.linspace(-1, 1, 7), info, mask=np.zeros(7, bool), sphere="eeglab")')
+    manifest, _ = _draw(project, body)
+    mask = manifest["parts"].get("main.mask")
+    assert mask is not None and set(mask.get("undrawn", [])) >= {k for k in ("color", "markerfacecolor", "markeredgecolor")
+                                                             if isinstance(mask["props"].get(k), str)
+                                                             and mask["props"][k] != "none"}, mask

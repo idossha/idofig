@@ -146,8 +146,10 @@ class PartTable:
         self.by_artist: dict[int, str] = {}
         self.warnings: list[str] = []
         self.axes_names: dict[int, str] = {}
-        # An old name → the part it is now, said when a style.json entry on the old name is detached.
+        # An old name → the part it is now, said when a style.json entry on the old name is detached;
+        # `renamed_in` the idofig that renamed it.
         self.renamed: dict[str, str] = {}
+        self.renamed_in: dict[str, str] = {}
 
     def __contains__(self, name: str) -> bool:
         return name in self.parts
@@ -187,6 +189,19 @@ class PartTable:
             artist.set_gid(name)
             setattr(artist, AUTO, True)
         return name
+
+    def rename(self, old: str, new: str, role: str, parent: str, since: str) -> str:
+        """Give the part ``old`` the name ``new`` (its gid too), recording the rename so a style.json entry
+        on ``old`` is detached with the new name said, never applied to another part."""
+        part = self.parts.pop(old)
+        part.name, part.role, part.parent = new, role, parent
+        self.parts[new] = part
+        for artist in part.artists:
+            self.by_artist[id(artist)] = new
+            if getattr(artist, AUTO, False):
+                artist.set_gid(new)
+        self.renamed[old], self.renamed_in[old] = new, since
+        return new
 
     def add_group(self, name: str, members: list[str], role: str, stability: str, parent: str | None) -> None:
         if name in self.parts or not members:
@@ -513,6 +528,7 @@ def _name_axes_contents(t: PartTable, ax: Axes, p: str) -> None:
             # A labelled histogram was `bars<n>` until 0.28.1: its index stays taken, so the next unlabelled
             # container keeps its name and an entry on the old one is detached, never applied to another.
             t.renamed[f"{p}.bars{bars}"] = f"{p}.series.{slug(lab)}"
+            t.renamed_in[f"{p}.bars{bars}"] = "0.28.1"
             bars += 1
             continue
         if isinstance(c, BarContainer) and not _label(c):
@@ -522,6 +538,21 @@ def _name_axes_contents(t: PartTable, ax: Axes, p: str) -> None:
                 t.add_group(name, names, "series", "positional", p)
                 t.parts[name].container = c
                 bars += 1
+    # The error bars of `bar(yerr=…)` are the bar series' (0.30.0): `<series>.errorbar`, a group under it, its
+    # members `<series>.errorbar.<i>`. matplotlib keeps them in an ErrorbarContainer of their own labelled
+    # `_nolegend_`, so they were `line<n>`/`coll<n>` by drawing order. Their old indices stay taken (named above,
+    # then renamed), so no other part's name changes, and an entry on an old name is detached and the new said.
+    for c in ax.containers:
+        eb = getattr(c, "errorbar", None) if isinstance(c, BarContainer) else None
+        owner = next((n for n, q in t.parts.items() if q.group and q.container is c), None) if eb is not None else None
+        if owner is None:
+            continue
+        group, names = f"{owner}.errorbar", []
+        for artist in _container_members(eb):
+            old = t.by_artist.get(id(artist))
+            if old is not None and t.parts[old].stability == "positional" and not t.parts[old].group:
+                names.append(t.rename(old, f"{group}.{len(names)}", "mark", group, "0.30.0"))
+        t.add_group(group, names, "series", "semantic", owner)
 
     arrows = [0]
     for text in ax.texts:

@@ -183,7 +183,7 @@ def cmd_add_panel(args) -> int:
         print(f"panel {args.panel} places {res['image']} — `idofig build {args.figure}` composes it")
         return 0
     res = scaffold.add_panel(project, args.figure, args.panel, template=args.template, script=args.script,
-                             place=_place(args.place), mesh=args.mesh)
+                             place=_place(args.place), mesh=args.mesh, producer=args.producer)
     if res["created"]:
         print(f"created {res['created']} — edit it, then `idofig build {args.figure}`")
     else:
@@ -256,12 +256,10 @@ def _style(project, args) -> int:
         parts = {}
     if parts and args.part not in parts and "*" not in args.part:
         raise IdofigError(f"panel {args.panel!r} has no part {args.part!r} (see `idofig parts {args.figure} {args.panel}`)")
-    info = parts.get(args.part)
-    if info:
-        from .props import validate
+    if args.part in parts:
+        from .props import validate_part
 
-        problems = validate(info["kind"], {k: v for k, v in props.items() if v is not None},
-                            group=bool(info.get("group")), role=info.get("role"))
+        problems = validate_part(parts, args.part, {k: v for k, v in props.items() if v is not None})
         if problems:
             raise IdofigError("; ".join(problems))
     S.update_style(path, args.part, props)
@@ -424,13 +422,15 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--template", choices=scaffold.TEMPLATES, help="default: bar, or mesh with --mesh")
     p.add_argument("--mesh", help="a project mesh file (.glb .gltf .stl .ply .obj) the mesh template draws")
     p.add_argument("--script", help="an existing producer script that will draw this panel too")
+    p.add_argument("--producer", help="the producer's id (default: the panel's; a template's script is "
+                   "<producer>.py); a producer the figure has: the panel joins it")
     p.add_argument("--image", help="place this project file (svg, png, jpg, gif, webp) as the panel, as it is")
     p.add_argument("--place", help="x,y,w,h in mm")
     p.set_defaults(fn=cmd_add_panel)
 
     p = sub.add_parser("mesh-simplify", help="write a mesh file decimated to about N faces, to commit "
                        "a small surface instead of a huge one")
-    p.add_argument("src")
+    p.add_argument("src", help="a mesh (.glb .gltf .stl .ply .obj), or a FreeSurfer (lh.inflated) or GIFTI surface")
     p.add_argument("out", help=".ply (keeps the file's colours), .glb, .obj or .stl")
     p.add_argument("--faces", type=int, required=True, help="at most about this many triangles")
     p.set_defaults(fn=cmd_mesh_simplify)

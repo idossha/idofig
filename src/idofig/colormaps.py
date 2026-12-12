@@ -4,7 +4,8 @@ matplotlib's tables.
 
 ``answer()`` runs this module as a script under the Python a ``python`` producer runs under
 (``sys.executable``), because composing, the server and the CLI never import matplotlib
-(AGENTS.md rule 7); the server keeps the answer for its life. ``main()`` is the only code here
+(AGENTS.md rule 7); the server keeps the answer for its life, and on disk per idofig and matplotlib
+version (``cached_answer``, 0.30.0). ``main()`` is the only code here
 that imports matplotlib.
 """
 
@@ -67,6 +68,43 @@ def answer(python: str | None = None, timeout: float = 120) -> dict:
         got = None
     if not isinstance(got, dict) or "palettes" not in got or "colormaps" not in got:
         raise ColormapsRefused("error", f"listing colormaps with {python} printed no answer: {proc.stdout.strip()[-500:]!r}")
+    return got
+
+
+def cached_answer(state_dir, python: str | None = None) -> dict:
+    """``answer()``, kept on disk in ``state_dir/colormaps.json`` for this idofig and the matplotlib
+    installed for ``python`` (0.30.0): the answer depends on nothing else, and the child Python that
+    imports matplotlib took over 20 s on a machine busy booting producers, the first time an editor opened
+    its palettes after a start. The version is read from the installed package's metadata, never by
+    importing matplotlib; where it cannot be read (another Python), nothing is kept."""
+    from pathlib import Path
+
+    from ._version import __version__
+    from .fsutil import dump_json, write_atomic
+
+    mpl = None
+    if (python or sys.executable) == sys.executable:
+        try:
+            from importlib.metadata import version
+
+            mpl = version("matplotlib")
+        except Exception:  # noqa: BLE001 — not installed, or no metadata: computed, not kept
+            mpl = None
+    path = Path(state_dir) / "colormaps.json"
+    if mpl:
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if doc.get("idofig") == __version__ and doc.get("matplotlib") == mpl and isinstance(doc.get("answer"), dict):
+                return doc["answer"]
+        except (OSError, ValueError, AttributeError):
+            pass
+    got = answer(python) if python else answer()
+    if mpl and got.get("matplotlib") == mpl:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(path, dump_json({"idofig": __version__, "matplotlib": mpl, "answer": got}))
+        except OSError:  # a read-only project still answers
+            pass
     return got
 
 
