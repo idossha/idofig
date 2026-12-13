@@ -150,7 +150,8 @@ def electrodes(ax, xy, names, *, colors="black", signs=None, radius_mm: float = 
     for (ex, ey), colour, sign, key in zip(at, colours, signs, keys):
         disc = Circle((ex, ey), radius_mm, facecolor=colour, edgecolor="white", linewidth=0.6, zorder=3,
                       transform=transform, clip_on=False)
-        mark_part(ax.add_patch(disc), f"electrode.{key}")
+        disc._idofig_face_only = True  # its colour is its face: the white ring stays (0.31.0)
+        mark_part(ax.add_patch(disc), f"electrode.{key}.disc", group=(f"electrode.{key}", "electrode"))
         arm = 0.55 * radius_mm
         if sign:
             bar = Line2D([ex - arm, ex + arm], [ey, ey], color="white", linewidth=0.9, solid_capstyle="butt",
@@ -178,10 +179,10 @@ def electrodes(ax, xy, names, *, colors="black", signs=None, radius_mm: float = 
             start, end = at[i] + dirs[i] * (radius_mm + 0.15), centres[i] - dirs[i] * (reach + 0.2)
             line = Line2D([start[0], end[0]], [start[1], end[1]], color=colour, linewidth=rcParams["axes.linewidth"],
                           zorder=2, transform=transform, clip_on=False)
-            mark_part(ax.add_line(line), f"electrode.{key}.leader")
+            mark_part(ax.add_line(line), f"electrode.{key}.leader", group=(f"electrode.{key}", "electrode"))
         t = ax.text(*centres[i], names[i], color=colour, ha="center", va="center", zorder=5, transform=transform,
                     clip_on=False, path_effects=effects, **font)
-        mark_part(t, f"electrode.{key}.label")
+        mark_part(t, f"electrode.{key}.label", group=(f"electrode.{key}", "electrode"))
     return centres
 
 

@@ -100,7 +100,10 @@ LOCK_SCHEMA = 1
 # part's colours no pixel shows (`undrawn`): such a panel is drawn, or described, otherwise with no input changed; a
 # panel with none of them is not (its manifest's `render` alone changes).
 # 19, 0.31.0: a `cmap`/`vmin`/`vmax` override keeps the ticks and labels of the colorbar that follows it (its tick
-# parts keep their names): such a panel is drawn otherwise with no input changed; a panel with none is not.
+# parts keep their names); a legend's keys are parts (`<legend>.<entry>.key`: their SVG ids change); an electrode
+# is a group with a `.disc`; a topomap's mask line takes its dots' colour; an undrawn colorbar divider and a
+# `colors=` contour's colormap are no longer listed, nor a mesh's edgecolor/linewidth/size or a 3D axes' limits
+# (refused by role). Panels with none of these draw the same bytes.
 RENDER = 19
 
 
@@ -493,6 +496,8 @@ def figure_status(project: Project, fid: str) -> FigureStatus:
         st.detached_annotations = result.detached
         st.pieces = result.pieces
         st.warnings.extend(result.warnings)
+        if project.journal_note:
+            st.warnings.append(project.journal_note)
         by_piece = {pc["id"]: pc for pc in result.pieces}
         for ps in st.panels:
             if ps.piece is not None and by_piece[ps.id]["state"] != "placed":

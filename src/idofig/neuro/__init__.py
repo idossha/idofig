@@ -26,7 +26,7 @@ from __future__ import annotations
 _WHERE = {
     "topomap": "eeg",
     **dict.fromkeys(("surface", "surface_views", "view_size", "view_angles", "fit", "parcel_values", "volume_slice",
-                     "centroid", "line_profile", "volume_to_surface", "VIEWS"), "mri"),
+                     "centroid", "line_profile", "volume_to_surface", "read_surface", "VIEWS"), "mri"),
     **dict.fromkeys(("electrodes", "project", "callouts", "place_labels"), "annotate"),
 }
 

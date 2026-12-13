@@ -102,6 +102,10 @@ def topomap(ax, values, pos, *, mask=None, sensors: bool = False, contours=0, cm
     _name_outlines(outlines)
     mark_part(im, "field")
     if mask_line is not None:
+        # Its markers are its ink, drawn in the line's colour (0.31.0): a `color` override moves markers drawn in
+        # the line's colour, and mne leaves the line in the cycle's, so the dots kept theirs.
+        if mask_line.get_markerfacecolor() != "none":
+            mask_line.set_color(mask_line.get_markerfacecolor())
         mark_part(mask_line, "mask")
     if cn is not None:
         mark_part(cn, "contours")

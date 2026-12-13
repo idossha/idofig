@@ -473,7 +473,9 @@ def test_the_manifest_names_the_mesh_its_file_and_the_3d_axes_its_view(mesh_proj
                                "file_vertices": 5, "bounds": [[0, 0, 0], [2, 4, 3]]}
     assert box["mesh"]["faces"] == 12 and box["mesh"]["bounds"] == [[-1, -1, -1], [1, 1, 1]]
     assert pyramid["props"]["cmap"] == "inferno" and box["props"]["alpha"] == 0.5
-    assert pyramid["props"]["edgecolor"] == "none", "no stroke: the line-weight check has nothing to read"
+    # no stroke: a mesh refuses edgecolor, linewidth and size (0.31.0), so its manifest lists none of them and the
+    # line-weight check has nothing to read (it read edgecolor "none" before)
+    assert not {"edgecolor", "linewidth", "size"} & set(pyramid["props"])
     assert (main["role"], main["props"]["elev"], main["props"]["azim"], main["props"]["roll"]) == ("axes3d", 30, -60, 0)
     assert (main["props"]["zoom"], main["props"]["proj"]) == (1, "persp")
     m = _manifest(mesh_project)
@@ -592,7 +594,9 @@ def test_add_panel_scaffolds_a_mesh_producer_that_builds(project):
     assert res["created"] == "figures/fig-1/brain.py"
     producer = next(p for p in S.load_figure(project.figure_json("fig-1"))["producers"] if p["id"] == "brain")
     assert producer["inputs"] == ["data/head.stl"] and producer["run"] == ["python", "figures/fig-1/brain.py"]
-    assert "idf.mesh(ax, 'data/head.stl')" in read(project.root / res["created"])
+    text = read(project.root / res["created"])
+    assert "MESH = 'data/head.stl'" in text and "idf.mesh(ax, MESH, scalars=values" in text
+    assert "idf.colorbar(m" in text  # 0.31.0: coloured by example values, its colorbar following
     assert build(project).ok
     m = _manifest(project, "brain")
     assert m["parts"]["main"]["role"] == "axes3d" and m["parts"]["main.mesh.head"]["mesh"]["faces"] == 4
@@ -612,8 +616,8 @@ def test_add_panel_mesh_through_the_cli_and_the_server_and_its_refusals(project)
     assert inputs["m1"] == inputs["m2"] == ["data/t.obj"]
 
     (project.root / "data/x.npy").write_bytes(b"")
-    for kwargs, message in (({"template": "mesh"}, "needs a mesh file"),
-                            ({"template": "bar", "mesh": "data/t.obj"}, "needs a mesh file"),
+    for kwargs, message in (({"template": "mesh"}, "need a mesh file"),
+                            ({"template": "bar", "mesh": "data/t.obj"}, "need a mesh file"),
                             ({"mesh": "data/x.npy"}, "a mesh is one of"),
                             ({"mesh": "data/none.ply"}, "does not exist"),
                             ({"mesh": "../outside.ply"}, "outside the project")):

@@ -157,7 +157,10 @@ def _get_props(artist: Any, kind: str) -> dict:
             }
             if hasattr(artist, "get_sizes") and len(artist.get_sizes()) == 1:
                 out["size"] = _num(artist.get_sizes()[0], None)
-            if getattr(artist, "get_array", None) is not None and artist.get_array() is not None:
+            # A contour drawn with `colors=` maps nothing a colormap reaches (0.31.0: it listed an "unnamed" map
+            # of 16 identical stops, and a cmap override changed nothing).
+            if (getattr(artist, "get_array", None) is not None and artist.get_array() is not None
+                    and getattr(artist, "colors", None) is None):
                 out["cmap"] = artist.get_cmap().name
                 vmin, vmax = artist.get_clim()
                 out["vmin"], out["vmax"] = _num(vmin, 6), _num(vmax, 6)
@@ -402,7 +405,10 @@ def _set(artist: Any, kind: str, key: str, value: Any) -> None:
         return _apply(artist, kind, key, value)
     _, _, was, attrs = ORIGINALS.setdefault(id(artist), (artist, kind, {}, {}))
     # a patch's or collection's colour is both its face and its edge (0.30.0: a collection's, for an errorbar series)
-    for k in ("facecolor", "edgecolor") if key == "color" and kind in ("patch", "collection") else (key,):
+    both = key == "color" and kind in ("patch", "collection") and not _line_contour(artist)
+    one = "facecolor" if getattr(artist, "_idofig_face_only", False) else "edgecolor"
+    for k in ("facecolor", "edgecolor") if both and one == "edgecolor" else (one,) if key == "color" and kind in (
+            "patch", "collection") else (key,):
         if k not in was:
             was[k] = _was(artist, kind, k)
     before = dict(vars(artist))
@@ -410,6 +416,13 @@ def _set(artist: Any, kind: str, key: str, value: Any) -> None:
     for k, v in vars(artist).items():
         if k not in attrs and not k.startswith(_NOT_STATE) and (k not in before or before[k] is not v):
             attrs[k] = before.get(k, _ABSENT)
+
+
+def _line_contour(artist: Any) -> bool:
+    """Whether ``artist`` is a contour of lines (``ax.contour``, a topomap's or a slice's): a colour is its lines'."""
+    from matplotlib.contour import ContourSet
+
+    return isinstance(artist, ContourSet) and not artist.filled
 
 
 def _is_solids(artist: Any) -> bool:
@@ -458,11 +471,15 @@ def _apply(artist: Any, kind: str, key: str, value: Any) -> None:
          "markersize": artist.set_markersize, "markerfacecolor": artist.set_markerfacecolor,
          "markeredgecolor": artist.set_markeredgecolor}[key](value)
     elif kind == "patch":
+        if key == "color" and getattr(artist, "_idofig_face_only", False):
+            return artist.set_facecolor(value)  # an electrode's disc: its ring stays white (0.31.0)
         {"facecolor": artist.set_facecolor, "edgecolor": artist.set_edgecolor, "color": artist.set_color,
          "linewidth": artist.set_linewidth, "linestyle": artist.set_linestyle, "alpha": artist.set_alpha,
          "visible": artist.set_visible, "hatch": artist.set_hatch}[key](value)
     elif kind == "collection":
-        if key == "size":
+        if key == "color" and _line_contour(artist):
+            artist.set_edgecolor(value)  # a line contour fills nothing: set_color made it solid (0.31.0)
+        elif key == "size":
             artist.set_sizes([value])
         elif key in ("cmap", "vmin", "vmax"):
             _set_mapping(artist, key, value)
@@ -607,6 +624,9 @@ def late_problem(artist: Any, kind: str, key: str, value: Any, entry: dict | Non
     if key == "cmap" and isinstance(value, str) and value not in matplotlib.colormaps:
         # Until 0.25 set_cmap raised here and the whole panel failed to build, traceback and all.
         return f"{value!r} is not a colormap matplotlib {matplotlib.__version__} has (`idofig colormaps` lists them)"
+    if (kind == "collection" and key in ("color", "facecolor") and getattr(artist, "_idofig_mesh", None)
+            and artist.get_array() is not None):
+        return "its colours come from its values: set cmap (and vmin/vmax) instead"
     if kind == "legend" and key == "order":
         n = len(_legend_entries(artist))
         if sorted(_order(value)) != list(range(n)):

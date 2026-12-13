@@ -47,6 +47,7 @@ class Project:
     figures_dir: Path
     journal: str = "suna"
     config: dict = field(default_factory=dict)
+    journal_note: str | None = None  # 0.31.0: why `journal` is not the profile the project names
 
     def figure_dir(self, figure_id: str) -> Path:
         check_id("figure", figure_id)
@@ -142,4 +143,8 @@ def _make(root: Path, cfg: dict) -> Project:
 
         active = suna.get("activeProfileId")
         journal = active if isinstance(active, str) and active in bundled_ids() else "suna"
+        if isinstance(active, str) and active and journal != active:  # said, never silent (0.31.0)
+            note = (f"suna.json's journal profile {active!r} has no idofig preset: figures are checked against "
+                    "'suna' (set \"journal\" in idofig.json to choose one)")
+            return Project(root=root, figures_dir=figures_dir, journal="suna", config=dict(cfg), journal_note=note)
     return Project(root=root, figures_dir=figures_dir, journal=str(journal), config=dict(cfg))

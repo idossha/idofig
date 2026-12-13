@@ -79,10 +79,12 @@ AUTO = "_idofig_auto"
 PART = "_idofig_part"
 
 
-def mark_part(artist: Artist, suffix: str, role: str | None = None) -> Artist:
+def mark_part(artist: Artist, suffix: str, role: str | None = None, group: tuple[str, str] | None = None) -> Artist:
     """Name ``artist`` ``<its axes>.<suffix>`` when it is saved (semantic); ``role`` defaults to
-    its kind. For the parts an idofig helper draws, whose meaning the helper knows."""
-    setattr(artist, PART, (suffix, role or kind_of(artist)))
+    its kind. For the parts an idofig helper draws, whose meaning the helper knows. ``group`` (0.31.0):
+    ``(suffix, role)`` of a group it is a member of, named ``<its axes>.<suffix>`` (an electrode's disc,
+    label and leader: one part to recolour)."""
+    setattr(artist, PART, (suffix, role or kind_of(artist), *((group,) if group else ())))
     return artist
 
 
@@ -151,12 +153,13 @@ class PartTable:
         # `renamed_in` the idofig that renamed it.
         self.renamed: dict[str, str] = {}
         self.renamed_in: dict[str, str] = {}
+        self.ignored: set[int] = set()  # artists drawn as nothing a canvas could show: never a part
 
     def __contains__(self, name: str) -> bool:
         return name in self.parts
 
     def claimed(self, artist: Any) -> bool:
-        return id(artist) in self.by_artist
+        return id(artist) in self.by_artist or id(artist) in self.ignored
 
     def _free(self, name: str) -> str:
         if name not in self.parts:
@@ -169,7 +172,7 @@ class PartTable:
     def add(self, name: str, artist: Any, role: str, stability: str, parent: str | None = None,
             *, kind: str | None = None, author: bool = False) -> str | None:
         kind = kind or kind_of(artist)
-        if kind is None:
+        if kind is None or id(artist) in self.ignored:
             return self.by_artist.get(id(artist))
         if self.claimed(artist):
             claimed = self.parts[self.by_artist[id(artist)]]
@@ -457,6 +460,8 @@ def _name_axes_contents(t: PartTable, ax: Axes, p: str) -> None:
         # Only when drawn (0.28.1): with drawedges off it is an empty collection, a part nothing shows.
         if dividers is not None and getattr(cbar, "drawedges", True):
             t.add(f"{p}.dividers", dividers, "colorbar-dividers", "semantic", p)
+        elif dividers is not None:
+            t.ignored.add(id(dividers))  # 0.31.0: it surfaced as the positional `<cbar>.coll0`
         for side, patch in colorbar_extends(cbar):
             t.add(f"{p}.extend.{side}", patch, "colorbar-extend", "semantic", p)
 
@@ -466,10 +471,15 @@ def _name_axes_contents(t: PartTable, ax: Axes, p: str) -> None:
         if mesh is not None:
             t.add(f"{p}.mesh.{mesh['name']}", coll, "mesh", "semantic", p)
     # What an idofig helper drew (0.13.0: idofig.image, idofig.neuro) is named by what it is.
+    groups: dict[tuple[str, str], list[str]] = {}
     for artist in [*ax.images, *ax.collections, *ax.lines, *ax.patches, *ax.texts]:
         part = getattr(artist, PART, None)
         if part is not None:
-            t.add(f"{p}.{part[0]}", artist, part[1], "semantic", p)
+            n = t.add(f"{p}.{part[0]}", artist, part[1], "semantic", p)
+            if n and len(part) > 2:
+                groups.setdefault(part[2], []).append(n)
+    for (suffix, role), members in groups.items():
+        t.add_group(f"{p}.{suffix}", members, role, "semantic", p)
 
     # Series: labelled containers, then labelled artists. Duplicate labels become a
     # group addressed by the label, with positional members.

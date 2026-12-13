@@ -20,8 +20,30 @@ Releases before 0.7.0 are described in their commit messages (`git log`) and in 
   The script's ticks and labels now stay, in a build and in a live preview. A change of the norm's scale (linear to
   log) still gets matplotlib's new ticks.
 
+### Added
+
+- **`warm_render {figure, panel, size?, props?}`**: an editor can show a panel at a size or with a style it has not
+  written yet — a drag, a hover over a swatch — drawn by the same code as the warm save of that edit, so the bytes
+  are the committed edit's. Nothing is written but the preview; no undo; refused by name for a script that reads
+  its own size, or a property a live figure cannot put back.
+
+- **Neuro panels recolour as they look.** A line contour's `color` recolours its lines (it filled the regions
+  between them); a topomap's significance dots follow `color`; an electrode is one part, `<axes>.electrode.<n>`,
+  whose `color` sets its disc, label and leader but not its ± sign (the disc is now `….disc`; an override written
+  on the old name reaches the whole electrode, and a key it cannot take is reported); a colorbar without edges no
+  longer lists an undrawn `cbar.<n>.coll0`.
+- **Settings that did nothing are refused, and said.** `linewidth`, `edgecolor` and `size` on a mesh, `color` on a
+  mesh coloured by values (set `cmap`), and `xmin`…`ymax` on a 3D axes are reported invalid and kept.
+- **An unknown SUNA journal profile is reported.** A project whose `suna.json` names a profile idofig has no preset
+  for was checked against the `suna` preset without a word; `status` and `check` now name the profile and the
+  preset used.
+- **`add-panel --template mesh` takes FreeSurfer and GIFTI surfaces** (`lh.inflated`, `*.surf.gii`), refused before,
+  and colours the mesh by example values with a colorbar that follows it.
+
 ### Changed
 
+- **New templates `surface` and `slice`**: a cortical surface and an MRI slice from `idofig.neuro`, each with a
+  colorbar that follows its colours. `neuro.read_surface(path)` gives a surface's vertices for per-vertex values.
 - **More undos are previewed live.** Removing a legend's `visible`, an image's or a collection's `vmin`/`vmax`, the
   colormap of a mapped part a colorbar follows, or a 3D view (`elev`, `azim`, `roll`, `zoom`, `proj`) is now shown
   at once from the live figure, as a build draws it, instead of waiting for the script. A colorbar's own solids

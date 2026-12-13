@@ -78,14 +78,30 @@ loading and layout. Exact behaviour: SPEC "Images and neuroscience panels"; reci
 | a Blender/PyVista/nilearn render, a micrograph | `idf.image(fig, path, l, b, w, h, name=)` — native pixels, alpha cropped and de-fringed; axes in the file's pixel coords |
 | EEG/MEG scalp map, cluster dots, p under it | `neuro.topomap(ax, values, info_or_xy, mask=, vlim=, label=)` — every channel; with `sphere="eeglab"` an inferior one is drawn outside the head outline, never filter channels by z |
 | a huge surface committed small (FreeSurfer `lh.inflated`, GIFTI or a mesh file, ≥ 0.30 for the first two) | `idofig mesh-simplify surf/lh.inflated data/lh-50k.ply --faces 50000` |
-| cortex (FreeSurfer/GIFTI/PLY), one view filling its box | `neuro.surface(ax3d, surf, values, sulc=, threshold=, background=, outline=, view=)` |
+| cortex (FreeSurfer/GIFTI/PLY), one view filling its box | `m = neuro.surface(ax3d, surf, values, sulc=, threshold=, background=, outline=, view=)`, then `idf.colorbar(m, name=, cax=)` (follows `<ax>.mesh.<hemi>`); `neuro.read_surface(surf)` gives its vertices for values; templates `surface` and `slice` (≥ 0.31) |
 | several views at one scale (L lat, med, ventral …) | `neuro.surface_views(fig, l, b, w, h, {"left":…, "right":…}, values, views=, tags=True)`; `neuro.view_size` for own layouts |
 | NIfTI → per-vertex values (replaces nilearn `vol_to_surf`) | `neuro.volume_to_surface((file, k), surf, cortex="lh.mask")` |
 | per-parcel values | `neuro.parcel_values(annot, {name: value})` |
-| an MRI slice through a target, crosshair, ROI outline | `neuro.volume_slice(ax, T1, axis=, at=, overlay=, roi=, crosshair=neuro.centroid(roi), orientation=, coordinate=, extent=)` |
+| an MRI slice through a target, crosshair, ROI outline | `neuro.volume_slice(ax, T1, axis=, at=, overlay=, roi=, crosshair=neuro.centroid(roi), orientation=, coordinate=, extent=)`; its colorbar `idf.colorbar(im, name=, cax=)` follows `<ax>.overlay` |
 | a field profile along the crosshair | `neuro.line_profile(volume, through=, axis=)` |
 | montage electrodes (± discs, clear labels) | `neuro.electrodes(ax, xy, names, colors=, signs=)` |
 | labelled regions with leader lines | `neuro.callouts(fig, neuro.project(ax3d, points), labels)` |
+
+**Recolouring neuro parts** (≥ 0.31): set the property on the part named; anything else is refused and kept.
+
+| part | recolour with | refused |
+|---|---|---|
+| `<ax>.mesh.<name>` (a surface or mesh with values) | `cmap`, `vmin`/`vmax` — its colorbar follows | `color`/`facecolor` (its colours are its values'), `linewidth`, `edgecolor`, `size` |
+| `<ax>.mesh.<name>` (one colour) | `color` | `linewidth`, `edgecolor`, `size` |
+| `<ax>.field` (topomap), `<ax>.overlay` (slice) | `cmap`, `vmin`/`vmax` — the colorbar follows | |
+| `<ax>.contours` (topomap), `<ax>.roi` (slice), any `ax.contour(..., colors=)` | `color` (its lines only; fills nothing) | `cmap` (drawn with `colors=`, it records none) |
+| `<ax>.mask` (topomap dots) | `color` (the dots) | |
+| `<ax>.electrode.<n>` (a group: disc, label, leader) | `color` sets the disc's face, the label and the leader; the ± sign keeps its own | |
+| `<ax>.electrode.<n>.disc` | `facecolor`, `edgecolor` (its ring) | |
+| a 3D axes (`main`) | `elev`, `azim`, `roll`, `zoom`, `proj` | `xmin`…`ymax` |
+
+A view turn neither refits zoom nor moves callouts: set `zoom` with it, and place callouts in the script.
+`brain.*.mesh.*` addresses every view's mesh at once, so views and the colorbar stay in step under one `cmap`.
 
 A volume is a path, a nibabel image, or `(file, k)` for a 4-D file. Place 3D axes with
 `idf.axes_mm` on a `layout=None` panel (a fitted surface makes its axes the square around the
@@ -117,7 +133,8 @@ and use the inspector for its supported appearance properties. Select the parent
 when all its children should move; selected marks and legend children target themselves.
 
 **Warm previews (idofig ≥ 0.22) are for the canvas, not for you.** An app may show a style or size edit
-before the script runs again (`warm_start`, `warm_save`); that preview lives under `.idofig/warm/` and is
+before the script runs again (`warm_start`, `warm_save`; an app previews a drag or hover with `warm_render`,
+≥ 0.31, which writes no source file — an agent edits files instead); that preview lives under `.idofig/warm/` and is
 never the build. Do not read, render, copy or commit anything there: `idofig build` (or `check`, which
 confirms pending previews first) is still how a figure becomes what you look at. A status warning
 `edits are not previewed warm (…)` means the script reads its own size or state — not a fault to fix.

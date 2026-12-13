@@ -11,8 +11,16 @@ from .errors import IdofigError
 from .fsutil import rel, write_atomic, write_json
 from .project import Project, check_id
 
-TEMPLATES = ("bar", "line", "scatter", "heatmap", "blank", "mesh", "topomap")
+TEMPLATES = ("bar", "line", "scatter", "heatmap", "blank", "mesh", "topomap", "surface", "slice")
 MESH_SUFFIXES = (".glb", ".gltf", ".stl", ".ply", ".obj")  # what idofig.mesh reads (with trimesh)
+# 0.31.0: a cortical surface neuro.surface reads (with nibabel): FreeSurfer's names, GIFTI's suffix
+SURFACE_NAMES = ("lh.", "rh."), (".gii",)
+WITH_MESH = ("mesh", "surface")  # the templates drawing the file --mesh names
+
+
+def _is_surface(path: str) -> bool:
+    name = Path(path).name.lower()
+    return name.startswith(SURFACE_NAMES[0]) or name.endswith(SURFACE_NAMES[1])
 GAP_MM = 4.0
 
 
@@ -107,8 +115,9 @@ def _mesh_input(project: Project, mesh: str) -> str:
     src = (project.root / mesh).resolve()
     if project.root.resolve() not in src.parents:
         raise IdofigError(f"{mesh} is outside the project; copy it in (data/, say) first")
-    if src.suffix.lower() not in MESH_SUFFIXES:
-        raise IdofigError(f"{mesh}: a mesh is one of {', '.join(MESH_SUFFIXES)}")
+    if src.suffix.lower() not in MESH_SUFFIXES and not _is_surface(mesh):
+        raise IdofigError(f"{mesh}: a mesh is one of {', '.join(MESH_SUFFIXES)}, a FreeSurfer surface (lh.*, rh.*) "
+                          "or a GIFTI .gii")
     if not src.is_file():
         raise IdofigError(f"{mesh} does not exist")
     return rel(src, project.root)
@@ -134,8 +143,10 @@ def add_panel(project: Project, fid: str, pid: str, *, template: str | None = No
     template = template or ("mesh" if mesh is not None else "bar")
     if template not in TEMPLATES:
         raise IdofigError(f"unknown template {template!r}; choose from {', '.join(TEMPLATES)}")
-    if (template == "mesh") != (mesh is not None):
-        raise IdofigError("the mesh template needs a mesh file (--mesh), and only it takes one")
+    if (template in WITH_MESH) != (mesh is not None):
+        raise IdofigError("the mesh and surface templates need a mesh file (--mesh), and only they take one")
+    if template == "mesh" and _is_surface(mesh):
+        template = "surface"  # a FreeSurfer or GIFTI surface: idofig.mesh cannot read it, neuro.surface does
     if mesh is not None and script:
         raise IdofigError("a mesh writes a producer from the mesh template; it takes no script")
     inputs = [_mesh_input(project, mesh)] if mesh is not None else []

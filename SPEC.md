@@ -50,7 +50,10 @@ Configuration (`idofig.toml`, top-level or under `[tool.idofig]`; or `[tool.idof
 
 The `suna.json` defaults apply whenever the root has a `suna.json`, and only to keys the
 configuration leaves unset, so switching the journal in SUNA and building from a terminal
-give the same figures. An `activeProfileId` idofig does not bundle falls back to `"suna"`.
+give the same figures. An `activeProfileId` idofig does not bundle falls back to `"suna"`, and says so
+(0.31.0): every figure's `status` warnings and `check` carry "suna.json's journal profile '<id>' has no idofig
+preset: figures are checked against 'suna' …" — before, the fallback was silent, and a figure was checked
+against rules its author had not chosen.
 `IDOFIG_JOURNAL` overrides the project's journal; a figure's own `journal` still wins.
 
 **Running a producer.** `idofig build` and `idofig check` run a producer from the project
@@ -876,6 +879,16 @@ A 2D axes (role `axes`) and a colorbar refuse them, `only a 3D axes has a view`;
 `props` of a 3D axes carry the five as drawn (`zoom` read back from the box: its length over
 matplotlib's 1.8294640721620434, × 25/24 since 3.9).
 
+**What a 3D axes, a mesh and a contour refuse or take** (0.31.0). A 3D axes refuses `xmin` … `ymax` (`a 3D axes
+is framed to what it draws`: they changed nothing a viewer could read on a framed mesh). A mesh (role `mesh`)
+refuses `linewidth`, `edgecolor` (it draws no edges) and `size`; one coloured by values (its `props` carry a
+`cmap`) refuses `color` and `facecolor` — `its colours come from its values: set cmap (and vmin/vmax) instead`
+— where they had been taken and then drawn over by its values at the next draw. A contour of lines
+(`ax.contour`, a topomap's `contours`, a slice's `roi`) takes `color` as its lines' colour alone (`set_color`
+had filled the regions between its lines); one drawn with `colors=` records no `cmap`, `vmin`, `vmax` or
+`cmap_stops`, as it maps nothing. Entries written before stay in style.json, reported invalid. A topomap's
+`mask` dots are drawn in the line's colour, so `color` moves them.
+
 ## Shape inside a panel (0.18.0)
 
 An author reshapes a subplot by hand — on a canvas, or through an agent — with named overrides in
@@ -1061,8 +1074,11 @@ a topomap's `<axes>.field` (`image`), `<axes>.head`, `<axes>.nose`, `<axes>.ear.
 `<axes>.sensors` and `<axes>.contours` (`collection`), `<axes>.label` (`text`); a slice's
 `<axes>.anatomy`, `<axes>.overlay` (`image`), `<axes>.roi` (`collection`), `<axes>.crosshair.h`
 and `.v` (`line`), `<axes>.mark.<letter>` and `<axes>.coordinate` (`text`); a view's
-`<axes>.tag`; an electrode's `<axes>.electrode.<name>` (`patch`) and its `.sign`, `.sign.v`,
-`.leader` (`line`) and `.label` (`text`); a callout's `<name>.<label>` and `.leader`. A surface is
+`<axes>.tag`; an electrode's `<axes>.electrode.<name>` — a group (role `electrode`, 0.31.0) of its disc
+`.disc` (`patch`), `.leader` (`line`) and `.label` (`text`), so one `color` recolours the disc's face, its leader
+and its label and leaves its ring and its sign — and its `.sign`, `.sign.v` (`line`, not members; before 0.31.0
+the disc was `<axes>.electrode.<name>`, and an override written on it applies to the group: a key the group's
+members do not all take is reported invalid, kept); a callout's `<name>.<label>` and `.leader`. A surface is
 a mesh, `<axes>.mesh.<name>`. A gid on
 such a part still wins, and a second part of one name on an axes is `….2`, positional, and
 reported.
@@ -1167,7 +1183,8 @@ when the handle it was made from is no part the panel draws (a proxy artist, a t
 `HandlerTuple`); absent when its origin is unknown. An axes drawn with `axis("off")` lists no tick label
 and no gridline (they are never drawn). A colorbar's dividers are `<cbar>.dividers` (role
 `colorbar-dividers`; listed only when the colorbar draws edges, `drawedges=True`, from 0.28.1 — an entry
-on it otherwise is detached with the warning `not drawn: its colorbar draws no dividers`) and its extend
+on it otherwise is detached with the warning `not drawn: its colorbar draws no dividers`; from 0.31.0 the
+undrawn collection is no part at all, where it had been listed as the positional `<cbar>.coll0`) and its extend
 triangles `<cbar>.extend.lower` / `.upper` (role `colorbar-extend`), named when they are redrawn too, each
 keeping its own overrides through the redraw (until 0.28.1 a triangle's was lost to a `cmap` override's
 colours while `style.applied` listed it); until 0.27.0 they were the positional `<cbar>.coll0` and `<cbar>.patch0`,
@@ -1514,7 +1531,12 @@ producer's `inputs`, or editing it leaves the panel fresh.
 
 `idofig add-panel FIG PANEL --mesh <project file>` (the RPC's `add_panel` with `mesh`; the
 `mesh` template, implied) writes a producer that draws the file on a 3D axes named `main`,
-axis off, with the file in its `inputs`. The file must be inside the project.
+axis off, with the file in its `inputs`, coloured by example values (its height) with a colorbar
+`cbar.value` that follows it (0.31.0). The file must be inside the project. A FreeSurfer surface (`lh.*`,
+`rh.*`) or a GIFTI `.gii` (0.31.0; refused before) writes the `surface` template instead: `neuro.surface` with
+example values and a colorbar, the hemisphere from the file's name. `--template slice` writes a
+`neuro.volume_slice` of synthetic volumes with a roi, a crosshair and a colorbar. Both are among the templates
+held to yielding no finding.
 
 ## Images and neuroscience panels (0.13.0)
 
@@ -1672,8 +1694,8 @@ volume is an error.
   the step and 0.35·|sin| of the direction (beside before above or below); four labels or fewer
   by trying every combination, more by moving one at a time to its best place until none moves.
   A placement with labels overlapping each other or outside the box is an error, never drawn. A
-  label set off from its disc gets a leader in its colour. Parts: `<axes>.electrode.<name>` (the
-  disc), `….sign`, `….sign.v`, `….label`, `….leader`. Returns the labels' centres.
+  label set off from its disc gets a leader in its colour. Parts: `<axes>.electrode.<name>` (a group of
+  `….disc`, `….label` and `….leader`, 0.31.0), `….sign`, `….sign.v`. Returns the labels' centres.
 * `project(ax, points)` is where `points` (n × 3 on a 3D axes, n × 2 on a 2D one) are drawn, in mm
   from the panel's bottom-left, as the axes is placed and turned when it is called (place it with
   `axes_mm` on a `layout=None` panel so that is where it prints); a view turned later in
@@ -1946,6 +1968,19 @@ cortex 1.6× (most of its time is its save: measuring and writing meshes, which 
 their figure's width, so each diverged once and its resizes then wait for the script. Confirmed is later
 than cold because it waits `CONFIRM_AFTER_S` for edits to pause, then builds.
 
+**Rendering an edit before it is made** (0.31.0, `warm_render`). An editor that shows a drag or a hover as
+it happens asks for the panel at a size or with a style it has not written. The engine merges `props` into
+the panel's style.json as `update_styles` would and serializes it to the bytes that edit would write; the
+worker draws those bytes at `size` with `_save_one`, the function a warm save runs, so a render's
+`panel.svg` is byte-identical to the warm save, and the build, of the same edit once committed (tested,
+style and size). It writes only under `.idofig/warm/<figure>/render/<panel>/`: no style.json, figure.json,
+undo record or `seq`, and nothing is confirmed. Refused, named: `diverged` when the producer's script was
+seen to draw otherwise at another size (for `size`) or under its state (for `props`) — a script that reads
+its own size cannot be rendered at another; `not-reversible` when `props` sets a key a live figure cannot
+put back (`styling.REVERSIBLE`), which would stay drawn in later saves; `removed-override` as a save. A
+booting worker answers `starting` at once: a drag moves on. Renders and saves share the worker's pipe one
+at a time; saves asked during a render are served after it.
+
 ## Checks
 
 Most findings are advisory, reported and never blocking: they are warnings, so `check` still
@@ -2059,6 +2094,7 @@ once, through the same code, and prints `{result}` or `{error}`. Every method
 | `check` | `figures?, run?` | CI's verdict: fresh, reproducible, within the journal's rules; builds any figure with unconfirmed warm results first (0.22.0) |
 | `warm_start` | `figure, producers?, retry?, priority?` | 0.22.0 (Edits land warm): starts a warm worker per producer (queued, two booting at a time, higher `priority` — 0–100, default 0 — first: 0.29.0, *Bounds*) (default: every one; a worker that failed is not started again until its script or inputs change — a boot failure, `failed` or `timeout`, for an hour, or at once with `retry: true`, 0.24.1); answers `{figure, producers: {id: "starting" \| "ready" \| "not warm: …"}, refused: {id: {code, reason, retryable?}}}` (`refused`, 0.23.0; `retryable: true`, 0.24.1, on a refusal `retry` overrides); events `warm.ready {figure, producer, seconds, rss_mb}`, `warm.failed {figure, producer, reason, code, log}` or `warm.stopped {figure, producer, reason, code: "evicted"}` |
 | `warm_save` | `figure, panels?` | re-saves the panels (default: the stale ones) from the live figures, starting workers as needed; answers once saved `{figure, panels: {id: {state: "warm", svg, manifest, seconds, kind, seq} \| {state: "starting" \| "fresh"} \| {state: "refused", code, reason}}, preview, confirm_after_s}` — `svg`, `manifest` and `preview` (the figure composed with them) are project-relative paths under `.idofig/warm/`, never a build's. Then each `seq` ends in exactly one of `warm.confirmed {figure, panels, seq}`, `warm.diverged {figure, producer, panels, seq, kind, reason}` or `warm.dropped {figure, panels, seq, code, reason}` (`seq`: `{panel: n}`; 0.23.0). A status panel's `warm` carries its `seq` |
+| `warm_render` | `figure, panel, size?, props?` | 0.31.0, app-facing (*Rendering an edit before it is made*): the panel as it would be drawn at `size` (`{w, h}` mm, each 1–2000) and with `props` (`[{part, props}]`, merged and checked as `update_styles` does for one panel), by the code a warm save runs; answers `{figure, panel, state: "rendered", svg, manifest, seconds, size}` (paths under `.idofig/warm/<figure>/render/<panel>/`), `{state: "starting"}` while its worker boots (never waits), or `{state: "refused", code, reason}`. No file but its own output is written, no undo, no `seq`, nothing confirmed |
 | `warm_flush` | `figures?` | builds every figure with unconfirmed warm results (answers the build report, or `{ok: true, figures: []}`) |
 | `warm_stop` | `figure?` | `{stopped: [producer ids]}` |
 | `parts` | `figure, panel` | the panel's manifest parts |

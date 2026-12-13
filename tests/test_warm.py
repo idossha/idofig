@@ -1496,3 +1496,61 @@ def test_an_edit_waits_for_a_booting_worker_a_bounded_time(project, monkeypatch)
         c.event("warm.ready")
     finally:
         c.close()
+
+
+# ---------------------------------------------------------------------------- warm_render (0.31.0)
+
+
+def test_warm_render_draws_what_the_committed_edit_draws_and_writes_nothing_else(client, project, tmp_path):
+    client.call("warm_start", figure="fig-1")
+    client.event("warm.ready", producer="make")
+    style = project.panel_dir("fig-1", "a") / "style.json"
+    files = {p: p.read_bytes() for p in (project.figure_json("fig-1"), *project.figure_dir("fig-1").rglob("*.json"))}
+    edit = {"fontsize": 9, "color": "#cc0000"}
+    r = client.call("warm_render", figure="fig-1", panel="a", props=[{"part": "main.xlabel", "props": edit}])["result"]
+    assert r["state"] == "rendered" and r["svg"].startswith(".idofig/warm/") and "seq" not in r, r
+    rendered = (project.root / r["svg"]).read_bytes()
+    # nothing a build or an undo reads was touched, and nothing waits for a confirmation
+    assert {p: p.read_bytes() for p in files} == files
+    assert client.srv.warm.pending() == []
+    # the same edit, committed: a warm save of it and a cold build both draw the rendered bytes
+    S.update_style(style, "main.xlabel", edit)
+    saved = client.call("warm_save", figure="fig-1", panels=["a"])
+    assert _warm_bytes(project, saved, "a") == rendered == _cold(project, tmp_path, "cold")["a"]
+
+
+def test_warm_render_draws_a_size_as_a_resize_would(client, project, tmp_path):
+    client.call("warm_start", figure="fig-1")
+    client.event("warm.ready", producer="make")
+    place = next(p for p in json.loads(read(project.figure_json("fig-1")))["panels"] if p["id"] == "a")["place"]
+    size = {"w": place["w"] + 12, "h": place["h"] - 4}
+    r = client.call("warm_render", figure="fig-1", panel="a", size=size)["result"]
+    assert r["state"] == "rendered" and r["size"] == [size["w"], size["h"]], r
+    rendered = (project.root / r["svg"]).read_bytes()
+    S.update_figure(project.figure_json("fig-1"), [{"op": "place", "panel": "a", **size}])
+    assert rendered == _cold(project, tmp_path, "cold")["a"]
+
+
+def test_warm_render_refuses_what_it_cannot_draw_truly(project, monkeypatch, tmp_path):
+    monkeypatch.setattr(W, "CONFIRM_AFTER_S", 0.3)
+    write(project.root / "figures/fig-1/make.py", SIZE_BRANCHING)
+    build(project)
+    c = Client(project)
+    try:
+        c.call("warm_start", figure="fig-1")
+        c.event("warm.ready")
+        # a script that reads its size: once it diverged on a size, a render of a size is refused by name
+        S.update_figure(project.figure_json("fig-1"), [{"op": "place", "panel": "a", "w": 60}])
+        c.call("warm_save", figure="fig-1", panels=["a"])
+        c.event("warm.diverged")
+        r = c.call("warm_render", figure="fig-1", panel="a", size={"w": 40, "h": 30})["result"]
+        assert r["state"] == "refused" and r["code"] == "diverged", r
+        # a key a live figure cannot put back is refused, never left set
+        r = c.call("warm_render", figure="fig-1", panel="b",
+                   props=[{"part": "main.title", "props": {"rotation": 30}}])["result"]
+        assert r["state"] == "refused" and r["code"] == "not-reversible" and "main.title.rotation" in r["reason"], r
+        # a bad request is an error, not a refusal
+        bad = c.call("warm_render", figure="fig-1", panel="a", size={"w": 0, "h": 30})
+        assert "error" in bad
+    finally:
+        c.close()

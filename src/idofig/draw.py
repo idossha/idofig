@@ -612,14 +612,19 @@ def _layout_draw(fig) -> None:
         fig.draw(renderer)
 
 
-def _save_one(ctx: Context, pid: str, fig, report: SaveReport) -> tuple[str, str]:
+_FILE = object()  # _save_one's style: read from the panel's style.json
+
+
+def _save_one(ctx: Context, pid: str, fig, report: SaveReport, style_raw: bytes | None | object = _FILE) -> tuple[str, str]:
+    """The panel's SVG and manifest. ``style_raw`` (0.31.0, ``warm_render``): style.json's bytes as an edit would
+    write them, drawn instead of the file's — the same code a save of that file runs, so the same bytes."""
     from . import marks, naming, styling
     from .build import RENDER
     from . import svgpost
     from .svgpost import finish_panel_svg
 
     style_path = ctx.project.panel_dir(ctx.figure_id, pid) / "style.json"
-    raw = style_path.read_bytes() if style_path.is_file() else None  # read once: what is applied is what is hashed
+    raw = (style_path.read_bytes() if style_path.is_file() else None) if style_raw is _FILE else style_raw  # read once: what is applied is what is hashed
     style = S.parse_style(style_path, raw)
     report.drew[pid] = {"style": None if raw is None else sha256_bytes(raw),
                         "size": getattr(fig, "_idofig", {}).get("size_mm")}

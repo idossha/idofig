@@ -70,6 +70,10 @@ warm_save     {figure, panels?}         → {figure, panels: {id: {state: warm|s
                                           from the live figures, unconfirmed; a build of the figure
                                           decides each `seq` once its edits pause (events
                                           warm.confirmed / warm.diverged / warm.dropped)
+warm_render   {figure, panel, size?, props?} → {figure, panel, state: rendered|starting|refused, svg?, manifest?,
+                                          seconds?, size?, code?, reason?}: the panel drawn at size {w, h} mm and
+                                          with props [{part, props}] as the committed edit would draw it, by the
+                                          code a warm save runs; nothing written but its preview, no undo, no seq
 warm_flush    {figures?}                → the build report, once every unconfirmed result is confirmed
                                           or replaced (check, and anything that reads the build, first)
 warm_stop     {figure?}                 → {stopped}: ends the workers
@@ -647,6 +651,12 @@ class Server:
         if panels is not None and (not isinstance(panels, list) or not all(isinstance(p, str) for p in panels)):
             raise IdofigError("panels must be a list of panel ids")
         self.warm.save(rid, figure, panels)
+        return _DEFERRED
+
+    def m_warm_render(self, rid, figure, panel, size=None, props=None):
+        check_id("figure", figure)
+        check_id("panel", panel)
+        self.warm.render(rid, figure, self._drawing(figure, panel), size, props)
         return _DEFERRED
 
     def m_warm_flush(self, rid, figures=None):

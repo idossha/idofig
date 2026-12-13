@@ -133,7 +133,7 @@ def test_every_bundled_template_yields_no_finding(project):
     templates = sorted(p.stem for p in (Path(S.__file__).parent / "templates").glob("*.py"))
     assert len(templates) >= 7, "has templates to check"
     for t in templates:
-        add_panel(project, "fig-1", f"t-{t}", template=t, mesh="data/t.obj" if t == "mesh" else None)
+        add_panel(project, "fig-1", f"t-{t}", template=t, mesh="data/t.obj" if t in ("mesh", "surface") else None)
     assert build(project).ok
     panels = {p.id: p for p in status(project, ["fig-1"])[0].panels}
     for t in templates:
@@ -392,3 +392,54 @@ def test_a_topomap_without_a_mask_lists_its_mask_colours_as_undrawn(project):
     assert mask is not None and set(mask.get("undrawn", [])) >= {k for k in ("color", "markerfacecolor", "markeredgecolor")
                                                              if isinstance(mask["props"].get(k), str)
                                                              and mask["props"][k] != "none"}, mask
+
+
+def test_a_line_contours_colour_is_its_lines_and_it_records_no_colormap(project):
+    body = ('x, y = np.meshgrid(np.linspace(-1, 1, 20), np.linspace(-1, 1, 20))\n'
+            'ax.contour(x, y, x * y, levels=4, colors="k", label="iso")\n'
+            'ax.contour(x, y, x + y, levels=3, label="mapped")')
+    manifest, _ = _draw(project, body, {"main.series.iso": {"color": "#ff0000"}})
+    parts = manifest["parts"]
+    assert "cmap" not in parts["main.series.iso"]["props"], "drawn with colors=: no colormap reaches it"
+    assert parts["main.series.mapped"]["props"]["cmap"] == "viridis"
+    svg = ET.fromstring(read(project.panel_dir("fig-1", "a") / "panel.svg"))
+    group = next(el for el in svg.iter() if el.get("id") == "main.series.iso")
+    paths = [el for el in group.iter("{http://www.w3.org/2000/svg}path")]
+    assert paths and all("fill: none" in el.get("style", "") and "#ff0000" in el.get("style", "") for el in paths)
+
+
+def test_an_unknown_suna_profile_is_said_not_silently_replaced(tmp_path):
+    """0.31.0: suna.json naming a journal profile idofig has no preset for checked figures against `suna` without
+    a word. status and check now say which id and which preset."""
+    from idofig.project import find_project
+    from idofig.scaffold import new_figure
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "suna.json").write_text(json.dumps({"activeProfileId": "journal-of-nowhere"}))
+    p = find_project(root)
+    assert p.journal == "suna"
+    new_figure(p, "fig-1")
+    add_panel(p, "fig-1", "a", template="line")
+    assert build(p).ok
+    note = next(w for w in status(p, ["fig-1"])[0].warnings if "journal-of-nowhere" in w)
+    assert "'suna'" in note
+    assert any("journal-of-nowhere" in w for w in check(p, run=False).warnings)
+
+
+def test_add_panel_takes_a_freesurfer_surface_and_draws_its_values_with_a_colorbar(project):
+    pytest.importorskip("nibabel")
+    trimesh = pytest.importorskip("trimesh")
+    import nibabel as nib
+    import numpy as np
+
+    s = trimesh.creation.icosphere(subdivisions=2)
+    (project.root / "data").mkdir(exist_ok=True)
+    nib.freesurfer.write_geometry(str(project.root / "data/lh.inflated"), (s.vertices * 40).astype(np.float32),
+                                  s.faces.astype(np.int32))
+    res = add_panel(project, "fig-1", "cortex", mesh="data/lh.inflated")  # the mesh template, given a surface
+    assert "neuro.surface(" in read(project.root / res["created"])
+    assert build(project).ok
+    parts = json.loads(read(project.panel_dir("fig-1", "cortex") / "manifest.json"))["parts"]
+    assert parts["main.mesh.left"]["props"]["cmap"] == "RdBu_r"
+    assert parts["cbar.value"]["follows"] == "main.mesh.left"

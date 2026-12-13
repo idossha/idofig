@@ -654,3 +654,66 @@ def test_mesh_simplify_reads_a_freesurfer_surface_as_neuro_surface_does(tmp_path
     # on the ellipsoid (x+35)²/30² + (y+10)²/70² + (z-10)²/50² = 1 to within the simplification's movement
     r = (((small.vertices - [-35, -10, 10]) / [30, 70, 50]) ** 2).sum(axis=1) ** 0.5
     assert np.all(np.abs(r - 1) < 0.1), r.min()
+
+
+# ---------------------------------------------------------------------------- neuro parts on the canvas (0.31.0)
+
+
+def test_refused_on_a_mesh_and_a_3d_axes_and_kept(neuro_project):
+    style = neuro_project.panel_dir("fig-1", "b") / "style.json"
+    S.update_style(style, "lh.mesh.left", {"linewidth": 1, "color": "#ff0000"})
+    S.update_style(style, "lh", {"xmin": 0})
+    assert build(neuro_project).ok
+    m = json.loads(read(neuro_project.panel_dir("fig-1", "b") / "manifest.json"))
+    invalid = {(e["part"], e["prop"]): e["reason"] for e in m["style"]["invalid"]}
+    assert "no edges" in invalid[("lh.mesh.left", "linewidth")]
+    assert "set cmap" in invalid[("lh.mesh.left", "color")]
+    assert "3D axes" in invalid[("lh", "xmin")]
+    kept = json.loads(read(style))["parts"]
+    assert kept["lh.mesh.left"] == {"linewidth": 1, "color": "#ff0000"} and kept["lh"] == {"xmin": 0}
+
+
+def test_an_electrode_is_one_part_whose_colour_reaches_disc_label_and_leader_not_its_sign(tmp_path):
+    from idofig import styling
+
+    fig = plt.figure(figsize=(40 / 25.4, 30 / 25.4), dpi=72)
+    ax = idf.image(fig, np.ones((300, 400, 3)), 0, 0, 40, 30, name="cap", trim=False)
+    neuro.electrodes(ax, [(100, 100), (120, 110)], ["F3", "F4"], colors=["#009E73"] * 2, signs=[1, -1])
+    t = assign_structural(fig)
+    group = t.parts["cap.electrode.f3"]
+    assert group.group and group.role == "electrode"
+    assert set(group.members) >= {"cap.electrode.f3.disc", "cap.electrode.f3.label"}
+    assert not any(".sign" in m for m in group.members)
+    rep = styling.StyleReport()
+    styling.apply(t, {"parts": {"cap.electrode.f3": {"color": "#cc0000"}}}, rep, final=True)
+    assert rep.invalid == []
+    disc = t.parts["cap.electrode.f3.disc"].artists[0]
+    label = t.parts["cap.electrode.f3.label"].artists[0]
+    sign = t.parts["cap.electrode.f3.sign"].artists[0]
+    from matplotlib.colors import to_hex
+
+    assert to_hex(disc.get_facecolor()) == "#cc0000" and to_hex(disc.get_edgecolor()) == "#ffffff", "its ring stays"
+    assert to_hex(label.get_color()) == "#cc0000"
+    assert to_hex(sign.get_color()) != "#cc0000"
+
+
+def test_topomap_mask_dots_take_a_colour_override():
+    from idofig import styling
+    from matplotlib.colors import to_hex
+
+    fig, ax = plt.subplots()
+    idf.name(ax, "topo")
+    neuro.topomap(ax, np.linspace(-1, 1, len(CHANNELS)), _info(), mask=[0, 1])
+    t = assign_structural(fig)
+    styling.apply(t, {"parts": {"topo.mask": {"color": "#cc0000"}}}, styling.StyleReport(), final=True)
+    dots = t.parts["topo.mask"].artists[0]
+    assert to_hex(dots.get_markerfacecolor()) == "#cc0000"
+
+
+def test_an_undrawn_colorbar_divider_is_no_part():
+    fig, ax = plt.subplots()
+    idf.name(ax, "main")
+    im = ax.imshow(np.arange(4.0).reshape(2, 2))
+    idf.colorbar(im, name="v", ax=ax)
+    names = set(assign_structural(fig).parts)
+    assert not [n for n in names if n.startswith("cbar.v.coll")], names

@@ -100,16 +100,41 @@ graphics, so it is what makes a figure reproducible.
    from idofig import neuro
    ax = idf.name(idf.axes_mm(fig, 2, 2, 24, 24), "topo")
    im = neuro.topomap(ax, t_values, info, mask=cluster)   # topo.field, topo.head, topo.mask …
-   ax = fig.add_subplot(projection="3d"); idf.name(ax, "lh")
-   neuro.surface(ax, "data/lh.inflated", t_map, sulc="data/lh.sulc", threshold=2.0,
-                 vmin=-5, vmax=5, view="lateral")         # lh.mesh.left
-   ax = idf.name(idf.axes_mm(fig, 30, 2, 30, 36), "axial")
-   neuro.volume_slice(ax, "data/MNI152_T1_1mm.nii.gz", axis="z", at=12,
-                      overlay="results/ratio.nii.gz", roi="data/roi.nii.gz")
+   ax = idf.name(idf.axes_mm(fig, 2, 30, 30, 30, projection="3d"), "lh")
+   m = neuro.surface(ax, "data/lh.inflated", t_map, sulc="data/lh.sulc", threshold=2.0,
+                     vmin=-5, vmax=5, view="lateral")     # lh.mesh.left
+   idf.colorbar(m, name="t", cax=idf.axes_mm(fig, 34, 35, 1.5, 20))   # cbar.t follows lh.mesh.left
+   ax = idf.name(idf.axes_mm(fig, 40, 2, 30, 36), "axial")
+   im = neuro.volume_slice(ax, "data/MNI152_T1_1mm.nii.gz", axis="z", at=12,
+                           overlay="results/ratio.nii.gz", roi="data/roi.nii.gz")
+   idf.colorbar(im, name="ratio", cax=idf.axes_mm(fig, 72, 10, 1.5, 20))  # follows axial.overlay
    ```
 
+   `idofig add-panel FIG ID --template surface --mesh data/lh.inflated` (or `--template mesh` with a FreeSurfer
+   or GIFTI file) and `--template slice` write these two with a colorbar, ready to replace the example values.
+
    Keep your lab's colours, condition names and data loading in the project; these helpers only
-   draw. A surface's `view` is where it starts; turn it in style.json like any mesh. A topomap's
+   draw. A surface's `view` is where it starts; turn it in style.json like any mesh. A view turn
+   neither refits the zoom nor moves callouts placed from the script's view: set `zoom` with it, and
+   place callouts for the view you print. `brain.*.mesh.*` addresses every view's mesh of a
+   `surface_views(name="brain")` at once, so one `cmap` keeps the views and their colorbar in step.
+
+   **Recolouring neuro parts** (≥ 0.31): set the property on the part named; anything else is refused and kept.
+
+   | part | recolour with | refused |
+   |---|---|---|
+   | `<ax>.mesh.<name>` (a surface or mesh with values) | `cmap`, `vmin`/`vmax` — its colorbar follows | `color`/`facecolor` (its colours are its values'), `linewidth`, `edgecolor`, `size` |
+   | `<ax>.mesh.<name>` (one colour) | `color` | `linewidth`, `edgecolor`, `size` |
+   | `<ax>.field` (topomap), `<ax>.overlay` (slice) | `cmap`, `vmin`/`vmax` — the colorbar follows | |
+   | `<ax>.contours` (topomap), `<ax>.roi` (slice), any `ax.contour(..., colors=)` | `color` (its lines only; fills nothing) | `cmap` (drawn with `colors=`, it records none) |
+   | `<ax>.mask` (topomap dots) | `color` (the dots) | |
+   | `<ax>.electrode.<n>` (a group: disc, label, leader) | `color` sets the disc's face, the label and the leader; the ± sign keeps its own | |
+   | `<ax>.electrode.<n>.disc` | `facecolor`, `edgecolor` (its ring) | |
+   | a 3D axes (`main`) | `elev`, `azim`, `roll`, `zoom`, `proj` | `xmin`…`ymax` |
+
+   A view turn neither refits zoom nor moves callouts: set `zoom` with it, and place callouts in the script.
+   `brain.*.mesh.*` addresses every view's mesh at once, so views and the colorbar stay in step under one `cmap`.
+ A topomap's
    colour scale is centred on zero unless you pass `vlim`; give one `vlim` to every map that
    shares a colorbar.
 

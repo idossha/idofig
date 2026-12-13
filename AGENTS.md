@@ -77,7 +77,7 @@ All under `src/idofig/`.
 | `serve.py`, `cli.py` | JSON-RPC server for apps; the command line |
 | `colormaps.py` | the `colormaps` query (0.25.0): palettes and 16-stop colormaps from the project's matplotlib, computed in a child Python (`python -m idofig.colormaps`) so the server stays stdlib; `FAMILIES` is the one family table |
 | `locate.py`, `scaffold.py` | "where is this part made"; `init`, `new` and `add-panel` |
-| `templates/` | the producer scripts `add-panel --template` copies: bar, line, scatter, heatmap, blank, mesh (`--mesh`), topomap |
+| `templates/` | the producer scripts `add-panel --template` copies: bar, line, scatter, heatmap, blank, mesh (`--mesh`; a FreeSurfer/GIFTI file writes `surface`), topomap, surface (`--mesh`), slice |
 | `fonts/` | the bundled Liberation Sans faces and their licence (`OFL.txt`) |
 | `guide.py`, `skill/SKILL.md` | `idofig docs` (where this version's agent docs are: shipped in the wheel by pyproject's `force-include`, else the checkout) and `idofig skill install` (the pointer skill; refuses links and unmarked files) |
 | `units.py` | physical units: one SVG user unit is one typographic point |

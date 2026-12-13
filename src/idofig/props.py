@@ -282,6 +282,10 @@ REFUSED_BY_ROLE = {
     "axes": dict.fromkeys(VIEW, "only a 3D axes has a view"),
     "colorbar": {**dict.fromkeys(VIEW, "only a 3D axes has a view"),
                  **dict.fromkeys(LIMITS, "a colorbar's range is its image's or collection's vmin/vmax")},
+    # 0.31.0: a mesh draws no edges and has no marker size; a 3D axes is framed to its meshes, not by limits
+    "mesh": {"linewidth": "a mesh draws no edges", "edgecolor": "a mesh draws no edges",
+             "size": "a mesh has no marker size"},
+    "axes3d": dict.fromkeys(LIMITS, "a 3D axes is framed to what it draws; turn or zoom it (elev, azim, zoom)"),
 }
 
 
@@ -367,4 +371,8 @@ def validate_part(parts: dict, name: str, props: dict) -> list[str]:
     members = [parts[m] for m in info.get("members", []) if m in parts] if info.get("kind") == "mixed" else []
     if members:
         return sorted({p for m in members for p in validate(m["kind"], props, group=True, role=m.get("role"))})
-    return validate(info["kind"], props, group=bool(info.get("group")), role=info.get("role"))
+    problems = validate(info["kind"], props, group=bool(info.get("group")), role=info.get("role"))
+    if info.get("role") == "mesh" and (info.get("props") or {}).get("cmap"):  # 0.31.0, as the build refuses it
+        problems += [f"{k}: its colours come from its values: set cmap (and vmin/vmax) instead"
+                     for k in ("color", "facecolor") if k in props]
+    return problems

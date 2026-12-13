@@ -55,6 +55,11 @@ SCRIPTS = {
                 'cb = idf.colorbar(sc, ax=ax, name="level")\n'
                 'cb.set_ticks([0, 1, 2], labels=["0", "1", "2"])\n',
     "image": 'ax.imshow(np.arange(12).reshape(3, 4), cmap="viridis", alpha=0.9)\n',
+    # 0.31.0: a line contour's colour is its edge alone, put back as such; one drawn with colors= maps nothing
+    "contour": 'x, y = np.meshgrid(np.linspace(-1, 1, 12), np.linspace(-1, 1, 12))\n'
+               'ax.contour(x, y, x * y, levels=3, colors="k")\n'
+               'ax.contour(x, y, x + y, levels=3)\n'
+               'ax.contourf(x, y, x - y, levels=3, alpha=0.5)\n',
     # 0.31.0: a 3D view's keys on an axes3d, restored exactly (its attributes), and a legend's visibility. Its axes
     # is off, as a brain's or a mesh's: a 3D axes with tick labels lays them out from its previous draw, so any view
     # change of it — set, not only removed — differs warm from cold (measured at 0.30.0 too; its confirm says so)

@@ -69,6 +69,12 @@ def _surface_file(path: Path) -> tuple[np.ndarray, np.ndarray]:
     return np.asarray(verts, dtype=float), np.asarray(faces, dtype=np.int64)
 
 
+def read_surface(path) -> tuple[np.ndarray, np.ndarray]:
+    """The vertices (n × 3, mm) and triangles of the surface :func:`surface` draws from ``path`` (0.31.0): to
+    compute values per vertex in a producer."""
+    return _surface_file(Path(path))
+
+
 def _per_vertex(value, what: str) -> np.ndarray:
     """A value per vertex: an array, or a FreeSurfer morph file (``lh.sulc``, ``lh.curv``,
     ``lh.thickness``), an ``.mgh``/``.mgz`` or a GIFTI data file."""

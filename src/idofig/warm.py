@@ -66,7 +66,7 @@ PER_SAVE = {"dx_mm", "dy_mm", "scale", "rotate", "w_mm", "h_mm", "ncols", "order
 PROTOCOL = 2
 # Why a producer is not warm or a panel not previewed (SPEC.md lists them with their words).
 CODES = ("no-producer", "not-a-script", "version", "failed", "timeout", "memory", "diverged", "removed-override",
-         "stopped", "unreadable", "not-saved", "error", "unavailable")
+         "stopped", "unreadable", "not-saved", "error", "unavailable", "not-reversible")
 REMEMBERED_FAILURES = ("failed", "timeout")  # a script's own failure at boot, remembered with its cost (0.24.0)
 # How long a remembered failure is honoured (0.24.1): its cause may lie outside the fingerprint (machine load, a
 # data file it does not list), and a failing boot costs at most BOOT_TIMEOUT_S once an hour.
@@ -210,6 +210,58 @@ def worker(argv: list[str]) -> int:
     mpl = sys.modules.get("matplotlib")
     send({"ready": True, "protocol": PROTOCOL, "version": __version__, "panels": sorted(kept),
           "seconds": round(seconds, 3), "matplotlib": getattr(mpl, "__version__", None), "peak_mb": _peak_mb()})
+
+    def one(pid: str, d: Path, render: tuple | None = None) -> dict:
+        """Save ``pid`` from its live figure into ``d``: from its files, or — a render, ``(raw, size_mm)`` — from
+        ``raw`` (style.json's bytes as an edit would write them; None: no style) at ``size_mm`` (None: its place's).
+        A refusal is ``{code, reason}``."""
+        raw, size_mm = render or (None, None)
+        from .fsutil import write_atomic
+
+        if pid not in kept:
+            return {"code": "not-saved", "reason": "its script did not save it in this worker"}
+        ctx, fig, where = kept[pid]
+        path = ctx.project.panel_dir(ctx.figure_id, pid) / "style.json"
+        try:
+            before = path.read_bytes() if path.is_file() else None
+            style = S.load_style(path) if render is None else S.parse_style(path, raw)
+            entry = S.panel_entry(S.load_figure(ctx.project.figure_json(ctx.figure_id)), pid)
+        except Exception as exc:  # noqa: BLE001 — an invalid file: the run of the script says so
+            return {"code": "unreadable", "reason": f"cannot read its files ({exc})"}
+        known = kinds_of(pid, ctx)
+        kind = lambda a: None if "*" in a else known.get(a, "")  # noqa: E731
+        gone = sorted(f"{a}.{b}" for a, b in applied[pid] - _keys(style) if not styling.reversible(kind(a), b))
+        if gone:
+            # The live figure still draws what a removed override set: previewing it would be wrong.
+            return {"code": "removed-override", "reason": (
+                f"style overrides were removed ({', '.join(gone[:4])}), which a live figure keeps drawing: it is "
+                "shown once the script runs")}
+        if render is not None:  # a render sets nothing a later save could not put back
+            sticky = sorted(f"{a}.{b}" for a, b in _keys(style) - applied[pid] if not styling.reversible(kind(a), b))
+            if sticky:
+                return {"code": "not-reversible", "reason": (
+                    f"{', '.join(sticky[:4])} would stay set on the live figure after the render: render it by saving")}
+        w_mm, h_mm = size_mm or (entry["place"]["w"], entry["place"]["h"])
+        t = time.perf_counter()
+        try:
+            fig._idofig["size_in"] = (mm_to_in(w_mm), mm_to_in(h_mm))
+            _restore(where)
+            styling.revert_overrides()
+            svg, manifest = draw._save_one(ctx, pid, fig, rep := draw.SaveReport(), *(() if render is None else (raw,)))
+            kinds_of(pid, ctx, manifest)
+        except Exception as exc:  # noqa: BLE001
+            return {"code": "error", "reason": f"the warm save failed ({type(exc).__name__}: {exc})"}
+        after = path.read_bytes() if path.is_file() else None
+        d.mkdir(parents=True, exist_ok=True)
+        write_atomic(d / "panel.svg", svg)
+        write_atomic(d / "manifest.json", manifest)
+        applied[pid] = _keys(style)  # every key removed since was put back (else refused above)
+        return {"seconds": round(time.perf_counter() - t, 3), "svg_sha": _sha(svg.encode("utf-8")),
+                # which style and size it drew: a run of the script is compared with it only for these
+                "style": rep.drew[pid]["style"], "size": [  # the bytes it applied (0.26.3)
+                    round(float(w_mm), 3), round(float(h_mm), 3)],
+                "raced": before != after}
+
     parent = os.getppid()
     inp = os.fdopen(rfd, "r", encoding="utf-8")
     idle_since = time.monotonic()
@@ -231,53 +283,16 @@ def worker(argv: list[str]) -> int:
         if req.get("quit"):
             return 0
         idle_since = time.monotonic()
+        if "render" in req:  # 0.31.0: a hypothetical size or style, drawn by the code a save runs, written nowhere
+            pid = req["render"]
+            raw = None if req["style"] is None else req["style"].encode("utf-8")
+            got = one(pid, Path(req["out"]), (raw, req.get("size")))
+            send({"rendered": got} if "code" not in got else {"refused": got})
+            continue
         saved, refused = {}, {}
         for pid in req["save"]:
-            if pid not in kept:
-                refused[pid] = {"code": "not-saved", "reason": "its script did not save it in this worker"}
-                continue
-            ctx, fig, where = kept[pid]
-            path = ctx.project.panel_dir(ctx.figure_id, pid) / "style.json"
-            try:
-                before = path.read_bytes() if path.is_file() else None
-                style = S.load_style(path)
-                entry = S.panel_entry(S.load_figure(ctx.project.figure_json(ctx.figure_id)), pid)
-            except Exception as exc:  # noqa: BLE001 — an invalid file: the run of the script says so
-                refused[pid] = {"code": "unreadable", "reason": f"cannot read its files ({exc})"}
-                continue
-            known = kinds_of(pid, ctx)
-            gone = sorted(f"{a}.{b}" for a, b in applied[pid] - _keys(style)
-                          if not styling.reversible(None if "*" in a else known.get(a, ""), b))
-            if gone:
-                # The live figure still draws what a removed override set: previewing it would be wrong.
-                refused[pid] = {"code": "removed-override", "reason": (
-                    f"style overrides were removed ({', '.join(gone[:4])}), which a live figure keeps drawing: it is "
-                    "shown once the script runs")}
-                continue
-            size = (mm_to_in(entry["place"]["w"]), mm_to_in(entry["place"]["h"]))
-            t = time.perf_counter()
-            try:
-                fig._idofig["size_in"] = size
-                _restore(where)
-                styling.revert_overrides()
-                svg, manifest = draw._save_one(ctx, pid, fig, rep := draw.SaveReport())
-                kinds_of(pid, ctx, manifest)
-            except Exception as exc:  # noqa: BLE001
-                refused[pid] = {"code": "error", "reason": f"the warm save failed ({type(exc).__name__}: {exc})"}
-                continue
-            after = path.read_bytes() if path.is_file() else None
-            d = Path(req["out"]) / pid
-            d.mkdir(parents=True, exist_ok=True)
-            from .fsutil import write_atomic
-
-            write_atomic(d / "panel.svg", svg)
-            write_atomic(d / "manifest.json", manifest)
-            applied[pid] = _keys(style)  # every key removed since was put back (else refused above)
-            saved[pid] = {"seconds": round(time.perf_counter() - t, 3), "svg_sha": _sha(svg.encode("utf-8")),
-                          # which style and size it drew: a run of the script is compared with it only for these
-                          "style": rep.drew[pid]["style"], "size": [  # the bytes it applied (0.26.3)
-                              round(float(entry["place"]["w"]), 3), round(float(entry["place"]["h"]), 3)],
-                          "raced": before != after}
+            got = one(pid, Path(req["out"]) / pid)
+            (refused if "code" in got else saved)[pid] = got
         send({"saved": saved, "refused": refused})
 
 
@@ -861,6 +876,117 @@ class Warm:
                 return
             w.waiting = [e for e in w.waiting if e is not entry]
         self._deliver(w.fid, [entry], {p: {"state": "starting"} for p in entry[1]}, {})
+
+    # -- rendering what an edit would draw (0.31.0)
+    def render(self, rid, fid: str, pid: str, size: dict | None, edits: list | None) -> None:
+        """Answer ``rid`` with ``pid`` drawn at ``size`` ({w, h} mm) and with ``edits`` ([{part, props}], merged as
+        ``update_styles`` merges them) — what the committed edit would show, by the code a warm save runs — written
+        only under the server's warm directory: no style.json, figure.json or undo is touched, nothing confirmed."""
+        try:
+            self._render(rid, fid, pid, size, edits)
+        except Exception as exc:  # noqa: BLE001 — never an unanswered request
+            self.reply(rid, error=exc)
+
+    def _render(self, rid, fid: str, pid: str, size: dict | None, edits: list | None) -> None:
+        from . import props as P
+        from . import spec as S
+        from .errors import IdofigError, SpecError
+        from .fsutil import dump_json, read_json
+
+        if size is not None and not (isinstance(size, dict) and set(size) == {"w", "h"} and all(
+                isinstance(size[k], (int, float)) and not isinstance(size[k], bool) and 1 <= size[k] <= 2000
+                for k in ("w", "h"))):
+            raise IdofigError("size is {w, h} in mm, each from 1 to 2000")
+        if edits is not None and not (isinstance(edits, list) and all(
+                isinstance(e, dict) and set(e) <= {"part", "props"} and isinstance(e.get("part"), str)
+                and (e.get("props") is None or isinstance(e["props"], dict)) for e in edits)):
+            raise IdofigError("props is a list of {part, props} (props an object, or null to reset the part)")
+        doc = S.load_figure(self.project.figure_json(fid))
+        pr = S.producer_of(doc, pid)
+        head = {"figure": fid, "panel": pid}
+        if pr is None:
+            return self.reply(rid, {**head, **_refused("no-producer", "no producer draws it")})
+        path = self.project.panel_dir(fid, pid) / "style.json"
+        raw = path.read_text(encoding="utf-8") if path.is_file() else None
+        if edits:
+            try:
+                parts = read_json(self.project.panel_dir(fid, pid) / "manifest.json").get("parts", {})
+            except (FileNotFoundError, ValueError):
+                parts = {}
+            style, problems = S.load_style(path), []
+            for e in edits:
+                part, props = e["part"], e.get("props")
+                if props is not None and part in parts:
+                    problems += [f"{part}: {q}" for q in P.validate_part(
+                        parts, part, {k: v for k, v in props.items() if v is not None})]
+                elif props is not None and "*" not in part:
+                    problems.append(f"{part}: panel {pid!r} has no part {part!r}")
+                style = S.merge_style(style, part, props)
+            problems += S.validate_style(style)
+            if problems:
+                raise SpecError(pid, problems)
+            raw = dump_json(style)  # the bytes update_styles would write
+        _, _, shared = self._producer(fid, pr["id"])
+        kinds = diverged(self.project, fid, pr["id"], shared, extra=self.mem)
+        for kind, asked in (("size", size is not None), ("style", bool(edits))):
+            if asked and (pid, kind) in kinds:  # its script reads its size or state: a render would mislead
+                return self.reply(rid, {**head, **_refused("diverged", f"not rendered: {kinds[(pid, kind)]['reason']}")})
+        state, code = self.start(fid, pr["id"], priority=EDIT_PRIORITY)
+        if code is not None:
+            return self.reply(rid, {**head, **_refused(code, state)})
+        with self.lock:
+            w = self.workers[(fid, pr["id"])]
+        if w.state != "ready":  # a drag or a hover moves on: it is not kept waiting for a boot
+            return self.reply(rid, {**head, "state": w.state})
+        req = {"render": pid, "style": raw, "size": None if size is None else [size["w"], size["h"]],
+               "out": str(self.dir / fid / "render" / pid)}
+        threading.Thread(target=self._render_on, args=(rid, w, req), daemon=True).start()
+
+    def _render_on(self, rid, w: _Worker, req: dict) -> None:
+        from .fsutil import rel
+
+        head = {"figure": w.fid, "panel": req["render"]}
+        try:
+            with w.lock:  # one request at a time on its pipe; saves asked meanwhile are served after
+                with self.lock:
+                    live = w.state == "ready"
+                    w.reading = live
+                if not live:
+                    return self.reply(rid, {**head, **_refused(w.code or "stopped", f"not warm: {w.reason}")})
+                try:
+                    w.used = time.monotonic()
+                    try:
+                        os.write(w.wfd, (json.dumps(req) + "\n").encode("utf-8"))
+                        msg = self._read(w, SAVE_TIMEOUT_S)
+                    except (OSError, TypeError):
+                        msg = self._read(w, 1.0)  # exited idle: it said so before it went
+                finally:
+                    self._done_reading(w)
+            if isinstance(msg, dict) and "bye" in msg:
+                self._again(w, [], f"it was idle for {IDLE_S:g} s")
+                return self.reply(rid, {**head, "state": "starting"})
+            if msg is _TIMEOUT:
+                self._failed(w, f"a warm render took longer than {SAVE_TIMEOUT_S:g} s", "timeout")
+                return self.reply(rid, {**head, **_refused("timeout", f"not warm: a render took longer than "
+                                                                      f"{SAVE_TIMEOUT_S:g} s")})
+            if not isinstance(msg, dict):
+                self._failed(w, "the worker ended (it may have run out of memory)", "failed")
+                return self.reply(rid, {**head, **_refused("failed", f"not warm: {w.reason}")})
+            if "refused" in msg:
+                why = msg["refused"]
+                return self.reply(rid, {**head, **_refused(why.get("code") if why.get("code") in CODES else "error",
+                                                           str(why.get("reason", "")))})
+            d = Path(req["out"])
+            self.reply(rid, {**head, "state": "rendered", "svg": rel(d / "panel.svg", self.project.root),
+                             "manifest": rel(d / "manifest.json", self.project.root),
+                             "seconds": msg["rendered"]["seconds"], "size": msg["rendered"]["size"]})
+        except Exception as exc:  # noqa: BLE001
+            self.reply(rid, error=exc)
+        finally:
+            with self.lock:
+                again = bool(w.waiting) and w.state == "ready"
+            if again:
+                self._serve_waiting(w)
 
     def _kind(self, fid: str, pid: str, doc: dict) -> str:
         """What changed since the panel was last built: its ``size`` (place w/h), else its ``style``."""
