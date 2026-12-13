@@ -43,10 +43,6 @@ idf.save(p)                   # names parts, applies style.json, writes SVG + ma
 * [docs/agents.md](docs/agents.md): for AI agents (`idofig docs`, `idofig skill install`)
 * [CHANGELOG.md](CHANGELOG.md): what changed, and what each upgrade makes stale
 
-## Credits
-
-idofig builds on ideas from [fluxplot](https://github.com/fluxsci/fluxplot) by fluxsci.
-
 ## License
 
 See [LICENSE](LICENSE).

@@ -2,7 +2,7 @@
 
 Every part a canvas or an agent may address gets a name derived from what it *is*,
 not from where it happens to be in the drawing, so the name survives new data, a new
-matplotlib version and a reworked layout. The grammar (inspired by fluxplot):
+matplotlib version and a reworked layout. The grammar:
 
 ====================================  ==============================================  ============
 Part                                  Name                                            Stability
